@@ -27,7 +27,7 @@ Tekken is tiktoken: byte-level BPE over a rank table, behind a regex pre-tokenis
     and user text never does (Radiance tokenises caller-supplied spans as text). `[THINK]` and
     `[/THINK]` are `is_control: false` in tekken.json; they are still added tokens, and the reply
     parser declares them as markers so the decoder renders them
-    (plugin/nemochonk/arch/mistrallarge5/chat.h).
+    (arch/mistrallarge5/chat.h).
   * post-processor. `<s> $A`: a plain encode prepends BOS once, as mistral_common's encode does
     for a completion (the /v1/completions text path). The chat template writes its own `<s>`
     and is encoded without add_special, so it still has exactly one. The config's

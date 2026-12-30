@@ -68,8 +68,8 @@
 #include "rad_block_gdp.h"
 #include "rad_block_sdsa.h"
 #include "rad_block_latent_moe.h"
-#include "chat.h"
-#include "rad_block_vision.h"
+#include "../../../../arch/mistrallarge5/chat.h"
+#include "../../../../arch/mistrallarge5/rad_block_vision.h"
 #include "rad_block_ml5_mtp.h"
 #include <arch/rad_block_dflash2.h>
 

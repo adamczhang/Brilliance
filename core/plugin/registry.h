@@ -101,6 +101,11 @@ struct Plugin {
         bool        serves_imports = true;
     };
     std::vector<ArchClaim> arch_claims;
+#if defined(_WIN32)
+    // A packaged declaration is immutable. Its first selection owns the real DLL
+    // until the last engine releases this set, even across fleet model changes.
+    std::shared_ptr<struct DeferredArch> deferred;
+#endif
     int  (*arch_declare)(RadBuilder*, const RadModelMeta*, const RadBuildCtx*) = nullptr;
     void (*arch_step)(RadCtx*, const RadBatch*) = nullptr;
     uint64_t (*arch_pass_key)(RadCtx*, const RadBatch*, const int32_t*) = nullptr;
@@ -201,7 +206,12 @@ public:
     /* The same over several directories (a $RADIANCE_HOME search path) as one set: the hierarchy
      * orders plugins across all of them, and a file name an earlier directory holds shadows later
      * ones. */
-    int load_dirs(const std::vector<std::string>& dirs, const std::vector<std::string>& hierarchy);
+    int load_dirs(const std::vector<std::string>& dirs, const std::vector<std::string>& hierarchy,
+                  std::string_view arch_index = {});
+#if defined(_WIN32)
+    static std::string make_arch_index(const std::vector<std::string>& dirs);
+    static std::string packaged_arch_index();
+#endif
 
     /* The options every plugin `load_dirs(dirs, hierarchy)` would load declares, read without
      * opening any of them (no rad_plugin_open, nothing registered, every library closed again), so
@@ -339,7 +349,7 @@ public:
      * geometry (the query plus the winner's derived keys, so rad_kv_block_size() and RadArgs.p
      * both see them). Does not call init(); see init_instance(). */
     Resolved resolve(std::string_view op, const Geometry& g, int domain, SelectionTrace* why = nullptr,
-                     const RowFilter* accept = nullptr);
+                     const RowFilter* accept = nullptr, bool record = true);
 
     /* ---------------------------------------------------------- bucket tables (§2.2) */
     /* Resolve a ranged parameter into a bucket table: one resolution per band per domain, built
@@ -413,6 +423,9 @@ private:
         void*                handle = nullptr;
         std::string          path, file, name;
         const RadPluginInfo* info = nullptr;
+#if defined(_WIN32)
+        std::shared_ptr<Plugin> indexed;
+#endif
         /* The device backend's fat-binary registrations before and after this plugin's dlopen:
          * [code_from, code_to) is the device code it brought in. */
         size_t               code_from = 0, code_to = 0;
@@ -475,6 +488,7 @@ private:
 
     int  stage_(const std::string& path, Staged* out);
     int  commit_(Staged& s, int order);
+    int  check_arch_(const Plugin& p);
     void unstage_(Staged& s);
     void index_rows_();
     bool probe_plugin_device_(const Plugin& p, int device, std::string* why) const;
@@ -506,5 +520,11 @@ const char* param_kind_name(int kind);
 std::string weight_refusal(const RadKernelInfo* ki, const Geometry& g, int operand,
                            const RadEncoding& enc, const int* sel, const RadTensor* planes,
                            int n_sel, std::string_view name);
+
+/* Why a trellis weight of `rows` rows, `parts` equal parts of them, does not divide into the runs
+ * of rows its encoding states: "its 384 rows are not whole trellis runs of 256 (tcq_rows); 128
+ * fits". "" when it does, or `enc` is no trellis. The card kernels read whole runs only (the last
+ * run's first codes take their state from its end); the host's also read a short last one. */
+std::string trellis_run_refusal(const RadEncoding& enc, int64_t rows, int64_t parts);
 
 }  /* namespace rad */

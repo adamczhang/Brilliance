@@ -12,7 +12,7 @@
  *   1. `vision_config.use_ij_pos_encoding=true` matches Radiance's `grid_embed_pad` kernel
  *      bit-for-bit (row over H, col over W, half-pixel centers, out-of-range taps weighted zero).
  *   2. `vision_config.video_compression_ratio=4` (2x2 spatial average pooling in f32 after ln_post
- *      and before pixel shuffle on RAD_MM_VIDEO passes) uses stock ABI 52 ops (`pixtral_merge` ->
+ *      and before pixel shuffle on RAD_MM_VIDEO passes) uses stock ABI 53 ops (`pixtral_merge` ->
  *      `pool_cols(k=4)` -> staged pooled coordinates `v.vcrd` -> `pixtral_merge`), requiring zero
  *      extra kernel ops.
  */
@@ -425,9 +425,12 @@ inline int MuseTowerKTQ::declare(RadBuilder* b, const RadModelMeta* m, const Rad
     b_ff  = decl_b(b, nm.f("v.ff"),  RAD_BF16, { P, ff });
     b_idx = decl_b(b, nm.f("v.idx"), RAD_I32,  { P });
     b_inv = decl_b(b, nm.f("v.inv"), RAD_I32,  { P });
-    b_pos = decl_b(b, nm.f("v.pos"), RAD_I32,  { 2, P });
+    /* Keep non-row extent 1 invariant during shape_probe so Radiance lends the activation arena. */
+    const int64_t P_max = ctx->max_enc_patches;
+    const int64_t R_max = P_max / mm;
+    b_pos = decl_b(b, nm.f("v.pos"), RAD_I32,  { 2, P_max });
     b_cuw  = decl_b(b, nm.f("v.cuw"),  RAD_I32,  { P + 1 });
-    b_vcrd = video_pool > 1 ? decl_b(b, nm.f("v.vcrd"), RAD_I32, { 4, R }) : 0;
+    b_vcrd = video_pool > 1 ? decl_b(b, nm.f("v.vcrd"), RAD_I32, { 4, R_max }) : 0;
     b_mh   = decl_b(b, nm.f("v.mh"),   RAD_BF16, { R, mm * width });
     b_m1   = decl_b(b, nm.f("v.m1"),   RAD_BF16, { R, proj_ff });
     b_m2   = decl_b(b, nm.f("v.m2"),   RAD_BF16, { R, proj_ff });
@@ -580,10 +583,8 @@ inline int MuseTowerKTQ::declare(RadBuilder* b, const RadModelMeta* m, const Rad
 inline void MuseTowerKTQ::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t Pn = batch->enc_n_patch, S = batch->enc_n_seg;
     const int64_t mm = merge * merge;
-    /* Radiance v2.11.0 still sets encoder.modalities = RAD_MM_IMAGE | RAD_MM_VIDEO and passes
-     * that combined mask on image passes; upstream PR #1433 splits per-pass modalities in the next
-     * release. Keep compressed video pooling restricted to batch->enc == RAD_MM_VIDEO on v2.11.0
-     * so Muse 1.5 still images continue using the 2x2 merge path. */
+    /* Restrict compressed video pooling to RAD_MM_VIDEO passes so Muse Glimmer 1.5
+     * still images always use the 2x2 merge path even when an encoder passes a combined mask. */
     const bool vpool = video_pool > 1 && batch->enc == RAD_MM_VIDEO;
     const int64_t row_div = vpool ? (mm * video_compression_ratio) : mm;
     if (!on || Pn <= 0 || Pn > P || Pn % row_div || S <= 0 || !batch->enc_coord || !batch->enc_cu ||

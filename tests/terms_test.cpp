@@ -83,7 +83,11 @@ TEST(the_template_carries_the_ltx_restrictions_and_the_policies_by_address) {
     CHECK(has(t, "machine generated"));
     CHECK(has(t, "CreativeML Open RAIL++-M"));
     CHECK(has(t, "https://ai.google.dev/gemma/prohibited_use_policy"));
-    CHECK(has(t, "not legal\n> advice"));
+    // Reflowing a Markdown quote must leave the disclaimer intact.
+    std::string prose = t;
+    for (auto pos = prose.find("\n> "); pos != std::string::npos; pos = prose.find("\n> ", pos + 1))
+        prose.replace(pos, 3, " ");
+    CHECK(has(prose, "This template is not legal advice."));
 }
 
 /* ------------------------------------------------------------------ operator */

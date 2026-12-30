@@ -62,7 +62,7 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
         gi.scatter = reg->resolve("scatter_rows", q, RAD_DOMAIN_DEVICE);
         /* On the host backend "device" memory is host memory, so a host library's rows are the
          * device's, as Ctx takes them for a step's ops where no device kernel serves one
-         * (Ctx::bind_weights). Without this a served engine there has no transfer at all, and
+         * (Ctx::bind_ops). Without this a served engine there has no transfer at all, and
          * nothing built on it (the tiers, a handoff's parcel) can be tested without a card. */
         if ((!gi.gather || !gi.scatter) && device_is_host()) {
             gi.gather  = reg->resolve("gather_rows",  q, RAD_DOMAIN_HOST);
@@ -227,7 +227,7 @@ TierExec::Sizes TierExec::sizes(int64_t entry_bytes, int64_t max_ctx, int64_t bl
     return s;
 }
 
-/* What device_init() allocates, each allocation rounded to the VRAM pool granule. */
+/* What alloc_device() allocates, each allocation rounded to the VRAM pool granule. */
 int64_t TierExec::device_bytes(int64_t entry_bytes, int n_groups, const Sizes& s) {
     if (entry_bytes <= 0 || n_groups <= 0 || s.max_batch <= 0) return 0;
     const int64_t idx_n = (int64_t)n_groups * (s.max_copy + (int64_t)kRing * s.max_chain);
@@ -274,6 +274,12 @@ void TierExec::release_device() {
     if (ev_restore_) { rad_event_destroy(ev_restore_); ev_restore_ = nullptr; }
     copy_out_ = false;
     restore_out_ = false;
+}
+
+void TierExec::release_job_blocks(TierJob& j) {
+    for (size_t k = 0; k < gi_.size() && k < j.blocks.size(); ++k)
+        if (j.blocks[k] >= 0) kv_->release_block(gi_[k].g, j.blocks[k]);
+    j.blocks.clear();
 }
 
 /* Brilliance (issue #4). The buffers used to be built here too, on the first copy out after a
@@ -403,18 +409,10 @@ int TierExec::run_rows(const Resolved& r, bool scatter, const GroupInfo& gi, int
 
 /* ------------------------------------------------------------------ RADIANCE_DEBUG_TIER_VERIFY */
 
-/* FNV-1a, continued from `h` so one sum can run over the two windows of a slot. */
-static uint64_t tier_fnv_from(uint64_t h, const void* p, int64_t n) {
-    return fnv1a64(p, (size_t)n, h);
-}
-static uint64_t tier_fnv(const void* p, int64_t n) {
-    return fnv1a64(p, (size_t)n);
-}
-
 /* One sum over the entry as the slot holds it: the replicated window, then this rank's own. */
 uint64_t TierExec::entry_sum(const char* slot) const {
-    const uint64_t h = tier_fnv(slot, rep_bytes_);
-    return tier_fnv_from(h, slot + slot_off_, own_bytes_);
+    const uint64_t h = fnv1a64(slot, (size_t)rep_bytes_);
+    return fnv1a64(slot + slot_off_, (size_t)own_bytes_, h);
 }
 
 void TierExec::verify_note(const BlockHash& key, const char* slot) {
@@ -446,7 +444,7 @@ bool TierExec::verify_replicated(const TierJob& j, int rank, uint64_t follower_s
     const char* slot = (const char*)tiers_->arena().at(j.host_slot);
     if (!slot) return false;
     ++st_.rep_checked;
-    const uint64_t mine = tier_fnv(slot, rep_bytes_);
+    const uint64_t mine = fnv1a64(slot, (size_t)rep_bytes_);
     if (mine == follower_sum) return true;
     ++st_.rep_mismatch;
     RAD_ERR("kv tiers: the replicated groups of %s differ between rank 0 (%016llx) and rank %d "
@@ -495,7 +493,7 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
     if (!p2p_out && !p2p_in && (out || !slice)) {
         /* Route bulk host <-> staging transfers through SDMA (rad_memcpy_list_async with
          * RAD_COPY_YIELD) instead of 2048-block compute blits (rad_memcpy_2d_async), avoiding
-         * compute CU starvation during X-01 host KV tiering while yielding to TP2 collectives. */
+         * compute CU starvation during host KV tiering while yielding to TP collectives. */
         copy_segs_.clear();
         auto push_seg = [&](const void* src, void* dst, int64_t bytes) {
             if (bytes <= 0) return;
@@ -517,9 +515,10 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
             char* dev = (char*)stage_ + k * entry_bytes_;
             if (out) {
                 /* The replicated window is the leader's to write; a verifying follower keeps its
-                 * own gather beside the copy, indexed by the job's place in the pass. */
+                 * own gather beside the copy only for tier writebacks (parcel exports are not
+                 * hashed and may exceed max_copy_). */
                 if (rep_bytes_ > 0 && writes_rep_) push_seg(dev, host, rep_bytes_);
-                if (verify_rep_ && vrep_)
+                if (verify_rep_ && vrep_ && tiers_ && arena == &tiers_->arena())
                     push_seg(dev, vrep_ + (int64_t)(first + (size_t)k) * rep_bytes_, rep_bytes_);
                 if (own_bytes_ > 0) push_seg(dev + rep_bytes_, host + slot_off_, own_bytes_);
             } else {
@@ -617,6 +616,11 @@ int TierExec::issue_copy(std::vector<TierJob>& jobs, RadStream compute, HostAren
     }
     TIER_TRY(rad_dev_set(device_), "selecting the rank device");
     TIER_TRY(device_init(), "taking the transfer stream");
+    /* Drain any still-active copy out before overwriting idx_host_, stage_, and ev_copy_. */
+    if (copy_out_) {
+        const int ws = wait_copy();
+        if (ws < 0) return ws;
+    }
     const int st = enqueue_copy(jobs, compute, into, p2p_out, compute_ev);
     /* Drain a partly enqueued copy before its host slots are freed by the report, or a queued
      * transfer would land on the slot's next owner. */
@@ -699,7 +703,7 @@ int TierExec::copy_state() {
             if (writes_rep_)
                 verify_note(v.key, (const char*)tiers_->arena().at(v.host_slot));
             else if (verify_rep_ && vrep_ && v.ord >= 0)
-                rep_sum_[v.key] = tier_fnv(vrep_ + v.ord * rep_bytes_, rep_bytes_);
+                rep_sum_[v.key] = fnv1a64(vrep_ + v.ord * rep_bytes_, (size_t)rep_bytes_);
         }
     }
     verify_pending_.clear();
@@ -762,11 +766,7 @@ void TierExec::reserve_restore(std::vector<TierJob>& jobs) {
 
 void TierExec::unreserve(std::vector<TierJob>& jobs) {
     if (!enabled_ || !leader_) return;
-    for (TierJob& j : jobs) {
-        for (size_t k = 0; k < gi_.size() && k < j.blocks.size(); ++k)
-            if (j.blocks[k] >= 0) kv_->release_block(gi_[k].g, j.blocks[k]);
-        j.blocks.clear();
-    }
+    for (TierJob& j : jobs) release_job_blocks(j);
 }
 
 int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
@@ -812,11 +812,7 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
      * may run followers concurrently on copies of `jobs`, so it drains every rank's transfer
      * stream before releasing any block ids via release_jobs(). */
     if (leader_ && !reserved) {
-        for (size_t i = m; i < jobs.size(); ++i) {
-            for (size_t k = 0; k < ng && k < jobs[i].blocks.size(); ++k)
-                if (jobs[i].blocks[k] >= 0) kv_->release_block(gi_[k].g, jobs[i].blocks[k]);
-            jobs[i].blocks.clear();
-        }
+        for (size_t i = m; i < jobs.size(); ++i) release_job_blocks(jobs[i]);
     }
     if (m == 0) return RAD_OK;
 
@@ -979,11 +975,7 @@ int TierExec::report_pass(std::vector<TierJob>& jobs, const std::vector<char>& o
                 qst = quiesce();
                 if (qst == RAD_OK) quiet = true;
             }
-            if (quiet) {
-                for (size_t k = 0; k < gi_.size() && k < j.blocks.size(); ++k)
-                    if (j.blocks[k] >= 0) kv_->release_block(gi_[k].g, j.blocks[k]);
-                j.blocks.clear();
-            }
+            if (quiet) release_job_blocks(j);
         }
         tiers_->report(j, qst == RAD_OK && good, now_ns);
     }
@@ -997,9 +989,7 @@ int TierExec::release_jobs(std::vector<TierJob>& jobs, const std::vector<char>& 
         TierJob& j = jobs[i];
         if ((i < ok.size() && ok[i]) || j.blocks.empty()) continue;
         if (!quiet) { RAD_TRY(quiesce()); quiet = true; }
-        for (size_t k = 0; k < gi_.size() && k < j.blocks.size(); ++k)
-            if (j.blocks[k] >= 0) kv_->release_block(gi_[k].g, j.blocks[k]);
-        j.blocks.clear();
+        release_job_blocks(j);
     }
     return RAD_OK;
 }

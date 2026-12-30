@@ -309,7 +309,7 @@ __device__ __forceinline__ void r4d_ar_twoshot_coded_body(
     int4* __restrict__ out4, unsigned int* __restrict__ seq_ctrs, int n16,
     int slot_stride16, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr) {
-  if (CHAIN) r4d_chain_wait_vec();
+  if (CHAIN) r4d_chain_wait();
   constexpr int NPEERS = WS - 1;
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
@@ -595,7 +595,7 @@ void r4d_ar_twoshot_4rank_exact_w(long long peer_scratch0, long long peer_scratc
 /* The coded form's conditions: bf16, a message that shards evenly into whole waves' 32 chunks
  * (256 values) a rank, and a slot that holds two coded regions. */
 int r4d_ar_twoshot_coded_ok(long long n_elem, long long dtype, long long world, long long slot_stride16) {
-  if (dtype != 0 || world <= 0 || n_elem % (world * 256) != 0) return 0;
+  if (n_elem <= 0 || dtype != 0 || world <= 0 || n_elem % (world * 256) != 0) return 0;
   const long long SL = n_elem / 8 / world;
   return 2 * r4d_arc_region_bytes(SL) <= (size_t)slot_stride16 * 16 ? 1 : 0;
 }

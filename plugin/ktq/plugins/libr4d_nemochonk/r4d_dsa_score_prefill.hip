@@ -59,7 +59,7 @@ struct DsaScoreFastArgs {
     int64_t qr, qh, qsr, qsc, gr, gc, kp, kt, btr, btc, cur, pos_s, op;
     int     rows, cols, seqs, pages, bs, window, row0, kiter;
     float   norm;
-    uint32_t _pad;
+    uint32_t gx;
 };
 static_assert(sizeof(DsaScoreFastArgs) == 208 && (sizeof(DsaScoreFastArgs) % 8) == 0,
               "DsaScoreFastArgs tail padding must be explicit");
@@ -135,7 +135,7 @@ void dsa_fast_rebase_cu_kernel(const int32_t* __restrict__ cu, int32_t* __restri
 }
 
 template <int HEADS, bool BS16_FAST>
-__global__ __launch_bounds__(kFThreads)
+__global__ __launch_bounds__(kFThreads) __attribute__((amdgpu_waves_per_eu(8)))
 void dsa_token_score_fast_kernel(DsaScoreFastArgs a) {
     static_assert(HEADS == 4 || HEADS == 8, "HEADS must be 4 or 8");
     constexpr int kHShift = (HEADS == 8) ? 3 : 2;
@@ -154,8 +154,11 @@ void dsa_token_score_fast_kernel(DsaScoreFastArgs a) {
     const int wave  = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int row_w = wave >> 1;  /* 0..3 */
     const int key_w = wave & 1;   /* 0..1 */
-    const int lr0   = (int)blockIdx.y * kFNr;
-    const int tb    = (int)blockIdx.x * a.kiter * kFKeys;
+    const uint32_t lin = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const uint32_t by  = lin / a.gx;
+    const uint32_t bx  = lin - by * a.gx;
+    const int lr0   = (int)by * kFNr;
+    const int tb    = (int)bx * a.kiter * kFKeys;
     if (lr0 >= a.rows || tb >= a.cols) return;
     const int tend = min(a.cols, tb + a.kiter * kFKeys);
 
@@ -533,7 +536,7 @@ void dsa_token_score_fast_kernel(DsaScoreFastArgs a) {
             }
             lds_barrier();
 
-#pragma unroll
+#pragma nounroll
             for (int sub = 0; sub < 2; ++sub) {
                 const int key_tile = key_w * 2 + sub;
                 const int tok = t0 + key_tile * 16 + col;
@@ -718,20 +721,23 @@ int dsa_token_score_launch(const RadArgs* a, RadStream s, int64_t want_h) {
     args.row0   = (int)row0;
     args.kiter  = kiter;
     args.norm   = 1.0f / std::sqrt((float)(h * n));
-    args._pad   = 0u;
+    args.gx     = gx;
+    const long long gtot = (long long)gx * (long long)gy_launch;
+    if (gtot < 1 || gtot > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+    const dim3 grid((uint32_t)gtot);
     const bool bs16_fast = (bs == 16) && (((uintptr_t)cache.data & 3u) == 0u) &&
                            ((cache.stride[0] & 3) == 0) && ((cache.stride[2] & 3) == 0);
     if (h == 8) {
         if (bs16_fast)
-            return R4D_EMIT(st, (dsa_token_score_fast_kernel<8, true>), dim3(gx, gy_launch),
+            return R4D_EMIT(st, (dsa_token_score_fast_kernel<8, true>), grid,
                             dim3(kFThreads), 0, args);
-        return R4D_EMIT(st, (dsa_token_score_fast_kernel<8, false>), dim3(gx, gy_launch),
+        return R4D_EMIT(st, (dsa_token_score_fast_kernel<8, false>), grid,
                         dim3(kFThreads), 0, args);
     }
     if (bs16_fast)
-        return R4D_EMIT(st, (dsa_token_score_fast_kernel<4, true>), dim3(gx, gy_launch),
+        return R4D_EMIT(st, (dsa_token_score_fast_kernel<4, true>), grid,
                         dim3(kFThreads), 0, args);
-    return R4D_EMIT(st, (dsa_token_score_fast_kernel<4, false>), dim3(gx, gy_launch),
+    return R4D_EMIT(st, (dsa_token_score_fast_kernel<4, false>), grid,
                     dim3(kFThreads), 0, args);
 }
 
@@ -743,8 +749,4 @@ extern "C" int r4d_rad_nemo_dsa_token_score_h4(const RadArgs* a, RadStream s) {
 
 extern "C" int r4d_rad_nemo_dsa_token_score_h8(const RadArgs* a, RadStream s) {
     return dsa_token_score_launch(a, s, 8);
-}
-
-extern "C" int r4d_rad_nemo_dsa_token_score_fast(const RadArgs* a, RadStream s) {
-    return dsa_token_score_launch(a, s, 0);
 }

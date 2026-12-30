@@ -7,10 +7,10 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-const [chrome, url, profile, firstChat, secondChat, only] = process.argv.slice(2);
+const [chrome, url, profile, only] = process.argv.slice(2);
 // Every step starts from its own page state, so one can run alone (dashboard_races_test.py's
 // DASHBOARD_RACE_STEPS), for example to show each one fails on the code before the fix.
-const steps = new Set((only || "scan,picker,review,estimate,plan,history,sandbox,status,catalog,view").split(","));
+const steps = new Set((only || "scan,picker,review,estimate,plan,chat,status,catalog,view").split(","));
 const extras = steps.has("extras");
 if (extras) {
   assert.equal(only, "extras", "Use the standalone static fixture for extras");
@@ -99,7 +99,6 @@ try {
     const real = window.fetch.bind(window);
     const holds = new Map();
     window.__log = [];
-    window.__chat = null;
     window.__hold = (pattern) => holds.set(pattern, []);
     window.__waiting = (pattern) => holds.get(pattern)?.length || 0;
     window.__release = (pattern, fail) => {
@@ -120,7 +119,6 @@ try {
         }
       }
       if (canned) return canned;
-      if (window.__chat && address.startsWith("/api/chat?")) return window.__chat(await real(input, init));
       if (address === "/api/download-review") return Response.json({ files: [], free_bytes: 1024,
         destination: "fixture", confirmation: "test" });
       if (window.__engine && address === "/api/status") {
@@ -134,7 +132,7 @@ try {
   if (!extras) await evalPage(hooks);
 
   if (steps.has("scan")) {
-    // 1. Detect local models, then Sandbox, before the preference and catalog reads return.
+    // 1. Detect local models, then Chat, before the preference and catalog reads return.
     //    Live defect: the scan dialog opened over #chat 29 ms after the click.
     await go("#models", "models");
     await hold("^/api/preferences$");
@@ -144,7 +142,7 @@ try {
     await release("^/api/preferences$");
     await wait(() => evalPage("!" + $("#scan-settings-open") + ".disabled"), "scan opener settles");
     await delay(150);
-    assert.equal(await evalPage($("#scan-settings") + ".open"), false, "Scan settings opened over Sandbox");
+    assert.equal(await evalPage($("#scan-settings") + ".open"), false, "Scan settings opened over Chat");
     assert.equal(await evalPage("location.hash"), "#chat");
     // Staying on Local Models still opens it, and closing returns focus to the opener.
     await go("#models", "models");
@@ -180,8 +178,8 @@ try {
 
   if (steps.has("review")) {
     await go("#models", "models");
-    await evalPage($('[data-filter="all"]') + ".click()");
-    const absent = $('#model-list [data-profile="absent"]');
+    await evalPage($('[data-filter="verified"]') + ".click()");
+    const absent = $('#model-list [data-verified="absent"]');
     await wait(() => evalPage(`Boolean(${absent})`), "absent profile");
     await evalPage(absent + ".click()");
     await wait(() => evalPage("!" + $("#review-download") + ".disabled"), "review available");
@@ -202,9 +200,9 @@ try {
 
   if (steps.has("estimate")) {
     // 2. A finished, then a pending, memory estimate survives engine-port and API-mode edits.
-    await evalPage($('[data-filter="all"]') + ".click()");
-    await wait(() => evalPage("Boolean(" + $('#model-list [data-profile="tiny"]') + ")"), "tiny profile row");
-    await evalPage($('#model-list [data-profile="tiny"]') + ".click()");
+    await evalPage($('[data-filter="local"]') + ".click()");
+    await wait(() => evalPage("Boolean(" + $('#model-list [data-file$="tiny.rad"]') + ")"), "tiny profile row");
+    await evalPage($('#model-list [data-file$="tiny.rad"]') + ".click()");
     await evalPage(`(() => { const buses = ${$("#buses")}; buses.value = "3";
       buses.dispatchEvent(new Event("input", { bubbles: true })); })()`);
     const estimateShown = "!" + $("#estimate-figures") + ".hidden && " +
@@ -244,9 +242,9 @@ try {
     //    formats, freshness at its exact thresholds and one below, and late memory readings. The page clock
     //    is frozen so the 600 s threshold is exact. Load must never change because of any of it.
     await go("#models", "models");
-    await evalPage($('[data-filter="all"]') + ".click()");
-    await wait(() => evalPage("Boolean(" + $('#model-list [data-profile="tiny"]') + ")"), "tiny profile row");
-    await evalPage($('#model-list [data-profile="tiny"]') + ".click()");
+    await evalPage($('[data-filter="local"]') + ".click()");
+    await wait(() => evalPage("Boolean(" + $('#model-list [data-file$="tiny.rad"]') + ")"), "tiny profile row");
+    await evalPage($('#model-list [data-file$="tiny.rad"]') + ".click()");
     const edit = (selector, value) => evalPage(`(() => { const field = ${$(selector)};
       if (field.type === "checkbox") field.checked = ${JSON.stringify(Boolean(value))}; else field.value = ${JSON.stringify(String(value))};
       field.dispatchEvent(new Event("input", { bubbles: true }));
@@ -369,6 +367,7 @@ try {
       "Parallel requests: 4 requested, 2 planned (the engine lowered it because other programs use memory on this card).",
       "Engine: other programs hold 2.0 GiB on this card: serving 2 concurrent requests instead of 4"]);
     assert.equal(shown.age, "Measured 21 s ago · memory checked 16 s ago");
+    assert.match(await evalPage($("#estimate-streaming") + ".textContent"), /ordinary RAM/);
     assert.deepEqual(shown.reasons, []);
     assert.deepEqual(shown.tiers, ["GPU memory", "2,048 experts · 16 GiB", "Pinned RAM pool", "896 experts · 7 GiB",
       "RAM store", "192 experts · 1.5 GiB", "Drive", "0 experts · 0 bytes", "Mapped from the model file", "0 experts · 0 bytes"]);
@@ -697,7 +696,9 @@ try {
     // Phone and narrow widths in the dark theme: everything readable, details open, nothing scrolls sideways.
     await setNow(700_000);
     await queue(sample({ available: required - 1, growth: 256 * MiB }));
-    await estimate(budget(`plan_state: "ok", plan: ${facts()}`), "narrow");
+    const drivePlan = facts("ranks: [{ rank: 0, planned: true, units: { drive: 100 }, bytes: { drive: 104857600 } }]");
+    await estimate(budget(`plan_state: "ok", plan: ${drivePlan}`), "narrow drive fallback");
+    assert.match(await evalPage($("#estimate-streaming") + ".textContent"), /model file can slow each token/);
     await wait(async () => (await panel()).reasons.length === 3, "every stale reason");
     await evalPage($("#estimate-figures") + ".open = true");
     const layoutAt = async (width) => {
@@ -795,6 +796,7 @@ try {
     // Dense: fresh readings keep "Current" (the age and RAM thresholds are unchanged), but never in the fit style,
     // and the minimum note and the checkpoint unknown are shown.
     shown = await showCapture("dense");
+    assert.equal(await evalPage($("#estimate-streaming") + ".hidden"), true);
     assert.equal(shown.state, "fresh");
     assert.doesNotMatch(await badgeClass(), /\bfits\b/, "freshness took the fit style");
     assert.equal(await badgeClass(), "fit-badge current");
@@ -912,100 +914,23 @@ try {
     await edit("#buses", "");
   }
 
-  if (steps.has("history")) {
-    // 3. History: while the second chat's detail loads (and after it fails), nothing targets the first.
+  if (steps.has("chat")) {
+    await go("#models", "models");
+    await evalPage(`window.__tick = 0; window.__canned = address => address === "/api/chat" ?
+      Response.json({ running: true, error: "", messages: [
+        { role: "assistant", content: "Streaming token " + ++window.__tick }] }) : null`);
     await go("#chat", "chat");
-    await evalPage($("#open-history") + ".click()");
-    const row = (chat) => $(`#history-list [data-chat="${chat}"]`);
-    await wait(() => evalPage(`Boolean(${row(firstChat)} && ${row(secondChat)})`), "saved chat rows");
-    await evalPage(row(firstChat) + ".click()");
-    await wait(() => evalPage("!" + $("#history-detail") + ".hidden && " + $("#saved-title") +
-      ".textContent === 'Race chat 1'"), "first chat detail");
-    assert.equal(await evalPage($("#rename-saved-chat") + ".disabled"), false);
-    await evalPage($("#delete-chat") + ".click()");
-    assert.equal(await evalPage($("#delete-chat") + ".textContent"), "Confirm delete");
-    const detail = "^/api/goose/history/detail\\?id=" + secondChat;
-    await hold(detail);
-    await evalPage(row(secondChat) + ".click()");
-    await wait(async () => await held(detail) === 1, "held second detail");
-    const inert = async (label) => {
-      const state = await evalPage(`({
-        hidden: ${$("#history-detail")}.hidden, title: ${$("#saved-title")}.textContent,
-        resume: ${$("#resume-chat")}.disabled, remove: ${$("#delete-chat")}.disabled,
-        removeText: ${$("#delete-chat")}.textContent, rename: ${$("#rename-saved-chat")}.disabled,
-        exported: ${$("#export-saved-chat")}.disabled, first: ${row(firstChat)}.getAttribute("aria-pressed"),
-        second: ${row(secondChat)}.getAttribute("aria-pressed") })`);
-      assert.deepEqual(state, { hidden: true, title: "", resume: true, remove: true, removeText: "Delete chat",
-        rename: true, exported: true, first: "false", second: "true" }, label);
-    };
-    await inert("the first chat stayed actionable while the second loaded");
-    // A click that lands now must not send the first chat's ID anywhere.
-    const before = await evalPage("window.__log.length");
-    await evalPage($("#resume-chat") + ".click();" + $("#delete-chat") + ".click();" +
-      $("#export-saved-chat") + ".click();" + $("#rename-saved-chat") + ".click()");
-    await delay(150);
-    const sent = await evalPage(`window.__log.slice(${before}).filter(({ address, body }) =>
-      (address + (body || "")).includes(${JSON.stringify(firstChat)})).map(({ address }) => address)`);
-    assert.deepEqual(sent, [], "an action reached the previously shown chat");
-    assert.equal(await evalPage($("#history-transfer") + ".open || " + $("#history-rename") + ".open"), false);
-    await release(detail, true);
-    await wait(() => evalPage($("#history-status") + ".classList.contains('error')"), "failed detail reported");
-    await inert("the first chat became actionable again after the second failed to load");
-    await evalPage(row(secondChat) + ".click()");
-    await wait(() => evalPage($("#saved-title") + ".textContent === 'Race chat 2'"), "second chat detail");
-    assert.equal(await evalPage($("#rename-saved-chat") + ".disabled"), false);
-    await evalPage($("#close-history") + ".click()");
-    await wait(() => evalPage("!" + $("#history") + ".open"), "History closed");
-  }
-
-  if (steps.has("sandbox")) {
-    // 4. A reply streaming while Sandbox is hidden: state stays current, painting waits, polling slows.
-    await evalPage(`(() => {
-      let tick = 0;
-      window.__chat = async (response) => {
-        const real = response.status === 204 ? null : await response.json().catch(() => null);
-        tick += 1;
-        const chat = { ...(real || {}), revision: "race-" + tick, session: "race-session", state: "ready",
-          busy: true, model: real?.model || "", generation: 0, error: "",
-          messages: [{ id: "race-u", role: "user", text: "Stream please" },
-                     { id: "race-g", role: "goose", text: "Streaming token " + tick, literal: true }] };
-        window.__chatTick = tick;
-        return new Response(JSON.stringify(chat), { headers: { "Content-Type": "application/json" } });
-      };
-    })()`);
-    const streamed = `${$('#chat [data-sandbox-message="race-g"]')}?.closest("article")
-      ?.querySelector(".message-text")?.textContent || ""`;
-    await wait(async () => (await evalPage(streamed)).startsWith("Streaming token"), "streamed reply on Sandbox");
-    // Enter should cancel the pending first-match search, even on a streaming transcript.
-    await evalPage(`(() => {
-      window.__canned = address => address.includes("/history/find?")
-        ? Response.json({ selection: Number(new URL(address, location.href).searchParams.get("selection")), count: 3 })
-        : undefined;
-      [...document.querySelectorAll("#sandbox-history-actions button")].find(b => b.textContent === "Find in chat").click();
-      const query = document.querySelector("#sandbox-find-query");
-      query.value = "token";
-      query.dispatchEvent(new Event("input"));
-      query.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
-    })()`);
-    await wait(() => evalPage(`${$("#sandbox-find-status")}.textContent === "2 of 3 matches"`), "Find advances");
-    await delay(300);
-    assert.equal(await evalPage(`${$("#sandbox-find-status")}.textContent`), "2 of 3 matches");
+    await wait(() => evalPage("window.__tick >= 2"), "visible conversation polls");
+    await go("#models", "models");
+    await delay(350);
+    const snapshot = () => evalPage(`[window.__tick, ${$("#conversation")}.textContent]`);
+    const before = await snapshot();
+    await delay(1000);
+    assert.deepEqual(await snapshot(), before, "a hidden conversation must not poll or repaint");
+    await go("#chat", "chat");
+    await wait(async () => (await snapshot())[1] !== before[1], "latest reply on return");
     await evalPage("window.__canned = null");
     await go("#models", "models");
-    await delay(300);
-    const hidden = await evalPage(`({ text: ${streamed}, tick: window.__chatTick, stop: ${$("#cancel-chat")}?.hidden,
-      log: window.__log.length })`);
-    await delay(2_300);
-    const later = await evalPage(`({ text: ${streamed}, tick: window.__chatTick, stop: ${$("#cancel-chat")}?.hidden,
-      polls: window.__log.slice(${hidden.log}).filter(({ address }) => address.startsWith("/api/chat?")).length })`);
-    assert(later.tick > hidden.tick, "hidden Sandbox stopped refreshing chat state");
-    assert(later.polls <= 4, `hidden Sandbox polled ${later.polls} times in 2.3 s`);
-    assert.equal(later.text, hidden.text, "hidden Sandbox repainted the transcript");
-    assert.equal(later.stop, false, "Stop must stay current while Sandbox is hidden");
-    await go("#chat", "chat");
-    await wait(async () => (await evalPage(streamed)) === "Streaming token " + await evalPage("window.__chatTick") ||
-      (await evalPage(streamed)) !== later.text, "transcript catches up on return");
-    await evalPage("window.__chat = null");
   }
 
   if (steps.has("status")) {
@@ -1064,47 +989,17 @@ try {
   }
 
   if (steps.has("polling")) {
-    // Updates: navigating between unrelated views must not re-fetch /api/update, while #updates still does.
-    await wait(() => evalPage("Boolean(" + $("#app-version") + ".textContent.trim())"), "initial update read");
+    // Embedded updater removed: no update UI or /api/update reads on any navigation.
+    assert.equal(await evalPage(`!!document.querySelector('a[href="#updates"], #updates, #app-version, .update-icon')`), false,
+      "the page still renders embedded updater UI");
     const navStart = await evalPage("window.__log.length");
     await go("#models", "models");
-    await go("#recipes", "recipes");
     await go("#chat", "chat");
     await delay(150);
-    assert.equal(await evalPage(`window.__log.slice(${navStart}).filter(e => e.address === "/api/update").length`), 0,
-      "unrelated navigation triggered /api/update");
-    await go("#updates", "updates");
-    await wait(() => evalPage(`window.__log.slice(${navStart}).some(e => e.address === "/api/update")`),
-      "#updates refreshes /api/update");
-
-    // Closing and reopening provider access must invalidate the first request.
-    await evalPage(`(() => {
-      window.__canned = address => {
-        if (address === "/api/goose/schedules") {
-          return Response.json({ runtime: { available: true }, timezone: "UTC", jobs: [] });
-        }
-        if (address === "/api/goose/schedules/provider-access") {
-          const reply = name => Response.json({ providers: [{ name }] });
-          if (window.__oldAccess) return reply("Current provider");
-          return new Promise(resolve => { window.__oldAccess = () => resolve(reply("Previous provider")); });
-        }
-      };
-    })()`);
-    await go("#recipes", "recipes");
-    const access = '[data-recipes-mount="schedules"] > .panel-head .secondary';
-    const dialog = 'dialog[aria-label="Scheduled provider access"]';
-    await wait(() => evalPage(`!${$(access)}.disabled`), "provider access enabled");
-    await evalPage($(access) + ".click()");
-    await wait(() => evalPage("Boolean(window.__oldAccess)"), "first provider request");
-    await evalPage($(dialog) + ".close()");
-    await wait(() => evalPage("document.activeElement === " + $(access)), "provider dialog closed");
-    await evalPage($(access) + ".click()");
-    const providerName = $(dialog) + ".querySelector('strong')?.textContent";
-    await wait(async () => await evalPage(providerName) === "Current provider", "new provider list");
-    await evalPage("window.__oldAccess()");
-    await delay(100);
-    assert.equal(await evalPage(providerName), "Current provider");
-    await evalPage($(dialog) + ".close(); delete window.__oldAccess; window.__canned = null");
+    assert.equal(await evalPage(`window.__log.slice(${navStart}).filter(e => e.address.startsWith("/api/update")).length`), 0,
+      "navigation triggered an embedded update API read");
+    assert.equal(await evalPage(`window.__log.filter(e => e.address.startsWith("/api/update")).length`), 0,
+      "the page fetched the embedded update API");
 
     // Benchmarks: switching A -> B -> A while A's first result is still pending must not duplicate #bench-results.
     const runA = "a".repeat(32);
@@ -1187,8 +1082,8 @@ try {
     const notice = () => evalPage(`(() => { const node = ${$("#catalog-status")};
       return { text: node.textContent, error: node.classList.contains("error"),
                shown: !node.hidden && node.getClientRects().length > 0 }; })()`);
-    assert.deepEqual(await notice(), { text: "Loading the model list…", error: false, shown: true });
-    assert.equal(await evalPage($("#native-file") + ".hidden"), true, "Open .rad… before a catalog");
+    assert.deepEqual(await notice(), { text: "Loading models…", error: false, shown: true });
+    assert.equal(await evalPage($("#native-file") + ".disabled"), true, "Open .rad… before a catalog");
     assert.equal(await evalPage($("#model-list") + ".textContent"), "", "no empty-list hint while loading");
     await evalPage($('[data-filter="local"]') + ".click()");
     assert.equal(await evalPage($("#model-list") + ".textContent"), "", "My models claims no files while loading");
@@ -1200,8 +1095,8 @@ try {
     await hold("^/api/catalog$");
     await wait(async () => (await notice()).error, "catalog error shown");
     assert.deepEqual(await notice(), {
-      text: "The model list did not load: Failed to fetch. Brilliance keeps trying.", error: true, shown: true });
-    assert.equal(await evalPage($("#native-file") + ".hidden"), true);
+      text: "Could not load models. Retrying… Failed to fetch", error: true, shown: true });
+    assert.equal(await evalPage($("#native-file") + ".disabled"), true);
     await wait(async () => await held("^/api/catalog$") === 1, "catalog asked again", 6_000);
     assert.equal(await asked(), 2, "one catalog request at a time");
     assert.equal((await notice()).shown, true);
@@ -1212,7 +1107,7 @@ try {
     assert.equal(await notice().then((value) => value.text), "");
     const native = await evalPage(`fetch("/api/catalog", { headers: { "X-Brilliance-Dashboard": "1" } })
       .then((reply) => reply.json()).then((data) => Boolean(data.native_profile))`);
-    assert.equal(await evalPage($("#native-file") + ".hidden"), !native, "Open .rad… follows the catalog");
+    assert.equal(await evalPage($("#native-file") + ".disabled"), false, "Open .rad… enabled for a catalog with presets");
     // The machine reading finishes after the catalog: the page asks once for the new memory figures.
     const before = await asked();
     await evalPage('window.__engine = { memory_reading: "read" }');
@@ -1225,25 +1120,19 @@ try {
   }
 
   if (steps.has("view")) {
-    // 5. A navigation burst writes the view once, after it settles. Runs last: it sets the saved view.
+    // 5. Switching views should not persist a page from the old navigation scheme.
     await delay(600);
     const start = await evalPage("window.__log.length");
     await evalPage(`(async () => {
-      for (const hash of ["#models", "#recipes", "#chat", "#models", "#chat", "#recipes", "#models", "#recipes"]) {
+      for (const hash of ["#models", "#benchmarks", "#chat", "#models", "#chat", "#benchmarks", "#models", "#benchmarks"]) {
         location.hash = hash;
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
     })()`);
     await delay(1_000);
-    const writes = await evalPage(`window.__log.slice(${start})
-      .filter(({ address, method }) => address === "/api/preferences/view" && method === "POST")
-      .map(({ body }) => { const { view, sequence, client } = JSON.parse(body);
-        return { view, sequence, client: typeof client === "string" && client.length > 0 }; })`);
-    for (const write of writes) {
-      assert.equal(write.client, true);
-      delete write.client;
-    }
-    report.view_writes = writes.map(({ view, sequence }) => ({ view, sequence }));
+    report.view_writes = await evalPage(`window.__log.slice(${start})
+      .filter(({ address, method }) => address === "/api/preferences/view" && method === "POST")`);
+    report.current_view = await evalPage('document.querySelector(".nav-item[aria-current=page]").hash');
   }
   console.log(JSON.stringify(report));
 } finally {

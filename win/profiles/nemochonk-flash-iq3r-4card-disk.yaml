@@ -1,0 +1,40 @@
+# Brilliance profile: NemoChonk Flash IQ3R-S on four cards, disk overflow, dynamic placement.
+# Based on nemochonk-flash-iq3r-4card.yaml.
+# Read experts beyond VRAM and the pinned pool from the original .rad file.
+# No ordinary RAM expert store. File reads can make responses much slower.
+# Live promotion can move hot experts into VRAM as demand changes.
+# Mistral 5 Ecosystem Open-Weight License. See docs/NEMOCHONK.md.
+# SHA-256 f501b567b596517bed9800bd04776d04fcb2ac37c88e020aa5042aab4c95f1a6
+# brilliance-fetch: Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD ded7cfb2b05b68c09e4198e7480dbb937a2c9e5c nemochonk-flash-422b-iq3r-s.rad
+# brilliance-plugin: tp4lab
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: nano_r4d,libr4d,libgeneric,libavx,libref
+  process-per-card: false
+memory:
+  gpu-headroom-mib: 1536
+scheduler:
+  load-timeout: 1200s
+models:
+  nemochonk-flash-iq3r:
+    model: D:/models/hf/Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD/nemochonk-flash-422b-iq3r-s.rad
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 12288
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    max-model-len: 16384
+    max-num-seqs: 1
+    max-num-batched-tokens: 256
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 0
+    mm-max-patches: 0
+    temp: 0.7
+    top-p: 0.95
+    reasoning-effort: low
+    reasoning-effort-budgets: {"low":{"max-tokens":128}}

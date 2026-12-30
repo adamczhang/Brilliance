@@ -32,7 +32,7 @@ typedef struct {
     int form;     /* 0 = auto, 1 = decode, 2 = prefill */
     int i8_wide;
     int bm128_mult; /* default 64 when i8_wide != 0; KTQI_MOE_BM128_MULT=0 disables */
-    int up_rw;      /* 0 = default (64), or explicit 64|96|128 */
+    int up_rw;      /* 0 = auto (96 for E>=256 and T/E in [65,105], else 64), or explicit 64|96|128 */
     int h_a8;     /* 1 = fuse compact a8g128 into I8 prefill h_rot=1 epilogue (default 1; 0 disables) */
     int shared_suh; /* 1 = auto-detect layer-shared suh fast path (default 1; KTQI_MOE_SHARED_SUH=0 disables) */
     int ksn_set;
@@ -80,7 +80,7 @@ static void moe_env_load_now(KtqiMoeEnv* out) {
     }
 
     /* KTQI_MOE_UP_RW=64|96|128: override prefill rows/unit for moe_ktq_up / moe_ktq_up_ragged I8 wide mode
-     * (unset/0 defaults to 64). */
+     * (unset/0 auto-selects 96 for E >= 256 with T/E in [65, 105], else 64). */
     const char* ur = getenv("KTQI_MOE_UP_RW");
     if (ur && *ur) {
         const int v = atoi(ur);
@@ -171,17 +171,19 @@ typedef struct {
     int i8_wide_set;  /* 1 if option.moe-i8-wide-mult was delivered */
     int i8_wide_mult; /* default 16; 0 disables wide i8 tiles */
     int bm128_mult;   /* from KTQI_MOE_BM128_MULT (default 64 when i8_wide; 0 disables) */
-    int up_rw;        /* from KTQI_MOE_UP_RW (0 = default 64, or explicit 64|96|128) */
+    int up_rw;        /* from KTQI_MOE_UP_RW (0 = auto, or explicit 64|96|128) */
     int ksn_set;      /* 1 if option.moe-ksn != "auto" */
     int ksn_val;
+    int world_size;   /* rank group size from ktqi_moe_init (0/1 = single rank) */
 } KtqiMoeInst;
 
 int ktqi_moe_init(const RadParam* p, int n_p, int rank, int world_size, void** out) {
-    (void)rank; (void)world_size;
+    (void)rank;
     if (!out) return RAD_E_INVAL;
     KtqiMoeInst* inst = (KtqiMoeInst*)calloc(1, sizeof *inst);
     if (!inst) return RAD_E_NOMEM;
     inst->i8_wide_mult = 16;
+    inst->world_size = world_size > 1 ? world_size : 1;
     const char* opt_mode = rad_param_gets(p, n_p, RAD_OPTION_PARAM_PREFIX "moe-mode", "auto");
     if (opt_mode && strcmp(opt_mode, "auto") != 0) {
         if (!strcmp(opt_mode, "f16"))      { inst->mode_set = 1; inst->mode = KTQI_MOE_MODE_F16; }
@@ -241,6 +243,7 @@ static void moe_resolve_opts(const RadArgs* a, KtqiMoeInst* out) {
         out->ksn_set = 1;
         out->ksn_val = inst->ksn_val;
     }
+    out->world_size = inst->world_size;
 }
 
 /* Select the KTQI_MOE_MODE_AUTO backend from (W_moe, hidden, T, n_expert, is_prefill), independent of gate_up and m.
@@ -259,40 +262,53 @@ static int moe_auto_pick(int64_t W_moe, int64_t hidden, int64_t T, int64_t n_exp
     return T < 128 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_I8;
 }
 
+/* Codebook cub: keep decode (!is_prefill) on 100% lossless FP16 WMMA and route prefill
+ * through 1-pass fixed-grid INT8 WMMA (KTQI_CUB_A8_WS) once density crosses the I8 threshold. */
+static int moe_cub_auto_pick(int64_t W_moe, int64_t hidden, int64_t T, int64_t n_expert, int is_prefill) {
+    if (!is_prefill) return KTQI_MOE_MODE_F16;
+    return moe_auto_pick(W_moe, hidden, T, n_expert, 1);
+}
+
 /* Decode K-split slice count (1, 2, 4, or 8) for gate_up/up and narrow-N/EP down moe_pass/dot_run.
  * Caps total launched workgroups by the single-wave residency ceiling (256 WGs for MATS=2 gate_up
  * at 16 KiB LDS and 8 waves/WG = 2048 waves; 512 WGs for MATS=1 up/down at 8 KiB LDS and 4 waves/WG = 2048 waves).
  * Enables ksn = 4 (base_wgs <= 32) and ksn = 2 (base_wgs <= 96) for nkb >= 16 (Qwen 4 K = 2048),
  * plus ksn = 2 for MATS=1 up / narrow-N down (base_wgs <= 96, nkb >= 12) and sparse EP down (n_expert <= 128, nkb >= 6). */
 static int moe_ks_slices_opt(int64_t ncb, int64_t max_units, int64_t K, int mats, int ksn_set, int ksn_val,
-                             int is_dn_narrow, int is_dn_ep) {
+                             int is_dn_narrow, int is_dn_ep, int ep_world) {
     const int64_t nkb = K / 128;
-    const int64_t base_wgs = ncb * max_units;
+    const int64_t eff_units = (is_dn_ep && ep_world > 1) ? ((max_units + ep_world - 1) / ep_world) : max_units;
+    const int64_t base_wgs = ncb * eff_units;
+    const int64_t full_wgs = ncb * max_units;
     const int64_t max_wgs = mats == 2 ? KTQI_MOE_KS_MAX_WGS_GU : KTQI_MOE_KS_MAX_WGS;
+    const int64_t part_cap = is_dn_ep ? KTQI_MOE_KS_MAX_WGS_EP : max_wgs;
     if (base_wgs <= 0 || base_wgs >= max_wgs || nkb < 4) return 1;
     if (ksn_set) {
         const int v = ksn_val;
         if (v <= 1) return 1;
-        if ((v == 2 || v == 4 || v == 8) && nkb >= 2 * v && base_wgs * v <= max_wgs) return v;
+        if ((v == 2 || v == 4 || v == 8) && nkb >= 2 * v && base_wgs * v <= max_wgs && full_wgs * v <= part_cap)
+            return v;
         return 1;
     }
     if (is_dn_ep && !is_dn_narrow) {
-        return (nkb >= 6 && base_wgs <= 176 && base_wgs * 2 <= max_wgs) ? 2 : 1;
+        return (nkb >= 6 && base_wgs <= 176 && base_wgs * 2 <= max_wgs && full_wgs * 2 <= part_cap) ? 2 : 1;
     }
     if (nkb >= 20) {
-        if (base_wgs * 8 <= max_wgs && base_wgs <= 48) return 8;
-        if (base_wgs * 4 <= max_wgs && base_wgs <= 96) return 4;
-        if (base_wgs * 2 <= max_wgs && base_wgs <= (is_dn_narrow ? 256 : 128)) return 2;
+        if (base_wgs * 8 <= max_wgs && base_wgs <= 48 && full_wgs * 8 <= part_cap) return 8;
+        if (base_wgs * 4 <= max_wgs && base_wgs <= 96 && full_wgs * 4 <= part_cap) return 4;
+        if (base_wgs * 2 <= max_wgs && base_wgs <= (is_dn_narrow ? 256 : 128) && full_wgs * 2 <= part_cap) return 2;
         return 1;
     }
     if (nkb >= 16) {
-        if (base_wgs <= 32 && base_wgs * 4 <= max_wgs) return 4;
-        if (base_wgs <= 96 && base_wgs * 2 <= max_wgs) return 2;
+        if (base_wgs <= 32 && base_wgs * 4 <= max_wgs && full_wgs * 4 <= part_cap) return 4;
+        if (base_wgs <= 96 && base_wgs * 2 <= max_wgs && full_wgs * 2 <= part_cap) return 2;
         return 1;
     }
-    if (base_wgs <= 16 && nkb >= 8 && base_wgs * 4 <= max_wgs) return 4;
-    if (base_wgs <= 32 && base_wgs * 2 <= max_wgs) return 2;
-    if ((is_dn_narrow || mats == 1) && base_wgs <= 96 && nkb >= 12 && base_wgs * 2 <= max_wgs) return 2;
+    if (base_wgs <= 16 && nkb >= 8 && base_wgs * 4 <= max_wgs && full_wgs * 4 <= part_cap) return 4;
+    if (base_wgs <= 32 && base_wgs * 2 <= max_wgs && full_wgs * 2 <= part_cap) return 2;
+    if ((is_dn_narrow || mats == 1) && base_wgs <= 96 && nkb >= 12 && base_wgs * 2 <= max_wgs &&
+        full_wgs * 2 <= part_cap)
+        return 2;
     return 1;
 }
 
@@ -320,15 +336,19 @@ int ktqi_moe_auto_pick_hidden_for_test(int64_t W_moe, int64_t hidden, int64_t T,
 }
 int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K) {
     const KtqiMoeEnv* env = moe_env();
-    return moe_ks_slices_opt(ncb, max_units, K, 2, env->ksn_set, env->ksn_val, 0, 0);
+    return moe_ks_slices_opt(ncb, max_units, K, 2, env->ksn_set, env->ksn_val, 0, 0, 1);
 }
 int ktqi_moe_ks_slices_dn_for_test(int64_t ncb, int64_t max_units, int64_t K) {
     const KtqiMoeEnv* env = moe_env();
-    return moe_ks_slices_opt(ncb, max_units, K, 1, env->ksn_set, env->ksn_val, 1, 0);
+    return moe_ks_slices_opt(ncb, max_units, K, 1, env->ksn_set, env->ksn_val, 1, 0, 1);
 }
 int ktqi_moe_ks_slices_dn_ep_for_test(int64_t ncb, int64_t max_units, int64_t K) {
     const KtqiMoeEnv* env = moe_env();
-    return moe_ks_slices_opt(ncb, max_units, K, 1, env->ksn_set, env->ksn_val, 0, 1);
+    return moe_ks_slices_opt(ncb, max_units, K, 1, env->ksn_set, env->ksn_val, 0, 1, 1);
+}
+int ktqi_moe_ks_slices_dn_ep_world_for_test(int64_t ncb, int64_t max_units, int64_t K, int is_dn_narrow, int ep_world) {
+    const KtqiMoeEnv* env = moe_env();
+    return moe_ks_slices_opt(ncb, max_units, K, 1, env->ksn_set, env->ksn_val, is_dn_narrow, 1, ep_world);
 }
 #endif
 
@@ -349,7 +369,12 @@ static int64_t ks_scratch_bytes(const KtqiMoeGeom* g, int mode, int ksn_set) {
     const int dn_ks = dn_narrow || dn_ep;
     if ((is_dn && !dn_ks) || g->K < 512) return 0;
     const int64_t mats = is_gu ? 2 : 1;
-    const int64_t max_wgs = is_gu ? KTQI_MOE_KS_MAX_WGS_GU : KTQI_MOE_KS_MAX_WGS;
+    const int64_t max_wgs = is_gu ? KTQI_MOE_KS_MAX_WGS_GU : (dn_ep ? KTQI_MOE_KS_MAX_WGS_EP : KTQI_MOE_KS_MAX_WGS);
+    if (g->cb == KTQI_CB_CUB) {
+        if (mode == KTQI_MOE_MODE_AUTO || mode == KTQI_MOE_MODE_F16)
+            return KTQI_MOE_F16_KS_PART_BYTES(mats, max_wgs);
+        return 0;
+    }
     const int64_t W_moe = is_gu ? g->N / 2 : (is_up ? g->N : g->K);
     const int auto_f16_ok = (W_moe <= 512) || (W_moe >= 1024 ? (2 * g->n_expert < 512)
                                                              : (2 * g->n_expert < 128));
@@ -361,6 +386,8 @@ static int64_t ks_scratch_bytes(const KtqiMoeGeom* g, int mode, int ksn_set) {
     return 0;
 }
 
+static int64_t down_decode_max_T(const KtqiMoeGeom* g, int64_t T);
+
 static int64_t region_bytes(const KtqiMoeGeom* g, int64_t T, int mode) {
     const int is_gu = g->op == KTQI_MOE_GATE_UP || g->op == KTQI_MOE_GATE_UP4;
     const int is_up = g->op == KTQI_MOE_UP || g->op == KTQI_MOE_UP4 || g->op == KTQI_MOE_UP_RK;
@@ -370,6 +397,16 @@ static int64_t region_bytes(const KtqiMoeGeom* g, int64_t T, int mode) {
     const int64_t mats = is_gu ? 2 : 1;
     const int64_t W_moe = is_gu ? g->N / 2 : (is_up ? g->N : g->K);
     const int64_t hidden = is_dn ? g->N : g->K;
+    if (g->cb == KTQI_CB_CUB && mode == KTQI_MOE_MODE_AUTO) {
+        const int64_t t_dec = down_decode_max_T(g, T);
+        const int64_t f16_cap = (W_moe <= 512 && hidden >= 2560) ? 95 : (W_moe >= 1024 ? 511 : 127);
+        const int64_t cap = t_dec > f16_cap ? t_dec : f16_cap;
+        const int64_t tf = T < cap ? T : cap;
+        const int64_t b_f16 = (is_dn && g->h_rot) ? 0 : tf * mats * g->K * 2;
+        const int64_t b_i8 = T * mats * KTQI_A8_ROW_BYTES(g->K);
+        const int64_t b = b_f16 > b_i8 ? b_f16 : b_i8;
+        return (b + 255) / 256 * 256;
+    }
     if (mode == KTQI_MOE_MODE_AUTO && W_moe <= 512) {
         const int64_t t_dot = (int64_t)KTQI_MOE_DOT_ROWS * g->n_expert;
         const int64_t T_f16 = hidden >= 2560 ? 95 : (t_dot > 127 ? t_dot : 127);
@@ -435,12 +472,18 @@ static int64_t scratch_bytes(const KtqiMoeGeom* g, int64_t T, const KtqiMoeInst*
     const int is_gu = g->op == KTQI_MOE_GATE_UP || g->op == KTQI_MOE_GATE_UP4;
     const int is_dn = g->op == KTQI_MOE_DOWN || g->op == KTQI_MOE_DOWN4 || g->op == KTQI_MOE_DN_RK;
     const int pre_mt = is_gu ? KTQI_MOE_GU_MT : KTQI_MOE_MT;
-    const int64_t u16 = ktqi_moe_unit_bytes(T, g->n_expert, 16);
+    const int64_t u16 = g->op == KTQI_MOE_UP_RK
+        ? ktqi_moe_rk_unit_bytes(T, g->n_expert, 16, g->y_cols / 128)
+        : ktqi_moe_unit_bytes(T, g->n_expert, 16);
     const int64_t upre = g->op == KTQI_MOE_UP_RK
         ? ktqi_moe_rk_unit_bytes(T, g->n_expert, 16 * pre_mt, g->y_cols / 128)
         : ktqi_moe_unit_bytes(T, g->n_expert, 16 * pre_mt);
     if (g->op == KTQI_MOE_DOWN_GATHER || g->op == KTQI_MOE_DN_RKG) {
-        int64_t reg_b = region_bytes(g, T, KTQI_MOE_MODE_I8);
+        if (g->cb == KTQI_CB_CUB && opt->mode == KTQI_MOE_MODE_F16) {
+            const int64_t reg_b = region_bytes(g, T, KTQI_MOE_MODE_F16);
+            return (u16 > upre ? u16 : upre) + reg_b + ktqi_moe_acc_bytes(g->M, g->y_cols) + ktqi_moe_ovf_bytes();
+        }
+        int64_t reg_b = region_bytes(g, T, g->cb == KTQI_CB_CUB ? opt->mode : KTQI_MOE_MODE_I8);
         if (g->h_rot && opt->h_a8) {
             const int64_t t_dec = down_decode_max_T(g, T);
             if (opt->mode == KTQI_MOE_MODE_I8) {
@@ -469,6 +512,9 @@ static int dnrkg_geom_parse(const RadParam* p, int n_p, KtqiMoeGeom* g) {
     for (int i = 0; i < (int)(sizeof req / sizeof req[0]); ++i)
         if (!rad_param_find(p, n_p, req[i])) return RAD_E_SCHEMA;
     g->op = KTQI_MOE_DN_RKG;
+    const RadParam* pcb = rad_param_find(p, n_p, "codebook");
+    if (pcb && (pcb->kind != RAD_P_STR || !pcb->sval || strcmp(pcb->sval, "mad") != 0))
+        return RAD_E_DTYPE;
     const int64_t mv = rad_param_geti(p, n_p, "m", 0);
     if (mv < 2 || mv > 128 || (mv % 2) != 0) return RAD_E_DTYPE;
     g->m = (int)mv;
@@ -623,11 +669,17 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     KtqiMoeInst opt;
     moe_resolve_opts(a, &opt);
     const int raw_mode = opt.mode;
+    if (g.cb == KTQI_CB_CUB && raw_mode == KTQI_MOE_MODE_DOT)
+        return RAD_E_UNSUPPORTED;
     const int64_t W_moe = gate_up ? g.N / 2 : (is_up ? g.N : g.K);
     const int64_t hidden = is_dn ? g.N : g.K;
     int rw = form_rw(T, g.top_k, g.n_expert, gate_up);
     const int is_prefill = rw != 16;
-    const int prod_mode = raw_mode == KTQI_MOE_MODE_AUTO ? moe_auto_pick(W_moe, hidden, T, g.n_expert, is_prefill) : raw_mode;
+    const int prod_mode = raw_mode == KTQI_MOE_MODE_AUTO
+                        ? (g.cb == KTQI_CB_CUB
+                               ? moe_cub_auto_pick(W_moe, hidden, T, g.n_expert, is_prefill)
+                               : moe_auto_pick(W_moe, hidden, T, g.n_expert, is_prefill))
+                        : raw_mode;
     int mode = prod_mode;
     /* Decode down with pre-rotated F16 h (h_rot=1) on high-expert sparse MoE (E >= 256):
      * F16 WMMA skips prep and reads h in place, beating AUTO/dot_run by 8-25% for W_moe <= 4096
@@ -653,8 +705,8 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     /* the int8 tile alone: wide rw=64 tiles when T >= moe-i8-wide-mult * n_expert (default 16;
      * 0 or KTQI_MOE_I8_WIDE=0 disables). For down (MATS=1, !up), switch to BM=128 (rw=128, NPW=1, MT=8)
      * when min_cols >= 768, T >= bm128_mult * n_expert (default 64; KTQI_MOE_BM128_MULT=0 disables),
-     * and unchained. For up (MATS=1, RELU2), default stays rw=64; opt in to NPW=1 rw=96 (MT=6)
-     * or rw=128 (MT=8) via KTQI_MOE_UP_RW=64|96|128 when unchained. */
+     * and unchained. For up (MATS=1, RELU2), auto-select rw=96 (CBG=2 NPW=2 MT=6 when ncb is even, else
+     * NPW=1 MT=6) when E >= 256 and T/E is in [65, 105]; explicit KTQI_MOE_UP_RW=64|96|128 overrides. */
     const int chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
     const int64_t M_est = (T + g.top_k - 1) / g.top_k;
     if (is_prefill && mode == KTQI_MOE_MODE_I8 && opt.i8_wide_mult > 0 &&
@@ -670,6 +722,9 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
         } else if (is_up && allow_wide_rw) {
             if (opt.up_rw == 96) rw = ktqi_moe_rw_i8_up_mt6();
             else if (opt.up_rw == 128) rw = ktqi_moe_rw_i8_bm128();
+            else if (opt.up_rw == 0 && g.n_expert >= 256 &&
+                     T >= 65 * g.n_expert && T <= 105 * g.n_expert)
+                rw = ktqi_moe_rw_i8_up_mt6();
         }
     }
     const int64_t max_u = ktqi_moe_max_units(T, g.n_expert, rw);
@@ -678,9 +733,11 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     const int allow_dn_ks = dn_narrow || dn_ep;
     /* In explicit F16 mode, keep unsplit unless ksn is overridden so decode==prefill stays bit-exact. */
     const int allow_f16_ks = (mode == KTQI_MOE_MODE_F16) &&
-        ((raw_mode == KTQI_MOE_MODE_AUTO && (W_moe <= 512 || allow_dn_ks)) || opt.ksn_set);
+        ((raw_mode == KTQI_MOE_MODE_AUTO && (W_moe <= 512 || allow_dn_ks || g.cb == KTQI_CB_CUB)) || opt.ksn_set);
+    const int ep_world = a->world_size > 1 ? a->world_size : (opt.world_size > 1 ? opt.world_size : 1);
     int ksn = ((tok_in || allow_dn_ks) && rw == 16 && (can_dot || allow_f16_ks))
-                  ? moe_ks_slices_opt(g.y_cols / 128, max_u, g.K, (int)mats, opt.ksn_set, opt.ksn_val, dn_narrow, dn_ep)
+                  ? moe_ks_slices_opt(g.y_cols / 128, max_u, g.K, (int)mats, opt.ksn_set, opt.ksn_val,
+                                      dn_narrow, dn_ep, ep_world)
                   : 1;
     /* Decouple compact a8g128 h buffer to I8 prefill only so decode stays on F16 h across both
      * producer (gate_up/up) and consumer (down/down_gather) at every T. Require prod_mode == I8
@@ -844,7 +901,8 @@ static int fill_dng(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
     if (sh) {
         if (sh->rank < 2 || sh->stride[sh->rank - 1] != 1 || sg->rank < 1 || sg->stride[sg->rank - 1] != 1)
             return RAD_E_STRIDE;
-        if (rad_tensor_rows(sh) < M || rad_tensor_lastdim(sh) != g.y_cols || rad_tensor_rows(sg) < M) return RAD_E_SHAPE;
+        const int64_t sg_rows = sg->rank >= 2 ? rad_tensor_rows(sg) : sg->shape[0];
+        if (rad_tensor_rows(sh) < M || rad_tensor_lastdim(sh) != g.y_cols || sg_rows < M) return RAD_E_SHAPE;
         shp = rad_tensor_row_pitch(sh);
         sgp = sg->rank >= 2 ? rad_tensor_row_pitch(sg) : 1;
         if (!rad_ptr_aligned(sh->data, 16) || (shp * 2) % 16) return RAD_E_ALIGN;
@@ -882,9 +940,18 @@ static int fill_dng(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
 
     KtqiMoeInst opt;
     moe_resolve_opts(a, &opt);
+    const int is_cub = g.cb == KTQI_CB_CUB;
+    if (is_cub && opt.mode == KTQI_MOE_MODE_DOT)
+        return RAD_E_UNSUPPORTED;
     int rw = form_rw(T, g.top_k, g.n_expert, 0);
     const int is_prefill = rw != 16;
-    if (is_prefill && opt.i8_wide_mult > 0 && T >= (int64_t)opt.i8_wide_mult * g.n_expert) {
+    const int raw_mode = opt.mode;
+    const int dng_mode = is_cub
+                       ? ((raw_mode == KTQI_MOE_MODE_I8 || (raw_mode == KTQI_MOE_MODE_AUTO && is_prefill))
+                              ? KTQI_MOE_MODE_I8
+                              : KTQI_MOE_MODE_F16)
+                       : KTQI_MOE_MODE_I8;
+    if (dng_mode == KTQI_MOE_MODE_I8 && is_prefill && opt.i8_wide_mult > 0 && T >= (int64_t)opt.i8_wide_mult * g.n_expert) {
         rw = ktqi_moe_rw_i8(0);
         if (g.K >= 768 && opt.bm128_mult > 0 && g.n_expert > 0 &&
             T >= (int64_t)opt.bm128_mult * g.n_expert)
@@ -893,13 +960,13 @@ static int fill_dng(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
     const int64_t max_u = ktqi_moe_max_units(T, g.n_expert, rw);
     /* Match fill()'s producer mode resolution: gate_up / up only wrote compact a8g128 into h
      * during I8 prefill (never on decode, F16, or DOT). */
-    const int raw_mode = opt.mode;
     const int prod_mode = raw_mode == KTQI_MOE_MODE_AUTO
-        ? moe_auto_pick(g.K, g.y_cols, T, g.n_expert, is_prefill)
-        : raw_mode;
-    const int down_h_a8 = opt.h_a8 && g.h_rot && is_prefill && prod_mode == KTQI_MOE_MODE_I8;
+                        ? (is_cub ? moe_cub_auto_pick(g.K, g.y_cols, T, g.n_expert, is_prefill)
+                                  : moe_auto_pick(g.K, g.y_cols, T, g.n_expert, is_prefill))
+                        : raw_mode;
+    const int down_h_a8 = opt.h_a8 && g.h_rot && is_prefill && prod_mode == KTQI_MOE_MODE_I8 && dng_mode == KTQI_MOE_MODE_I8;
     const int64_t ub = ktqi_moe_unit_bytes(T, g.n_expert, rw);
-    const int64_t reg_b = down_h_a8 ? 0 : region_bytes(&g, T, KTQI_MOE_MODE_I8);
+    const int64_t reg_b = down_h_a8 ? 0 : region_bytes(&g, T, dng_mode);
     const int64_t acc_b = ktqi_moe_acc_bytes(M, g.y_cols);
     const int64_t ovf_b = ktqi_moe_ovf_bytes();
     const int64_t need = ub + reg_b + acc_b + ovf_b;
@@ -916,7 +983,7 @@ static int fill_dng(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
     q->max_units = (int32_t)max_u;
     q->rot = !g.h_rot;
     q->inv_k = g.top_k > 1 ? (uint32_t)(((1ull << 32) + (uint32_t)g.top_k - 1u) / (uint32_t)g.top_k) : 0u;
-    q->moe_mode = KTQI_MOE_MODE_I8;
+    q->moe_mode = dng_mode;
     q->h_a8 = down_h_a8;
 
     d->x = x->data;
@@ -925,7 +992,22 @@ static int fill_dng(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
     d->off = (const int32_t*)to->data;
     d->x_pitch = xp;
     d->y_pitch = y ? yp : g.y_cols;
-    if (down_h_a8) {
+    if (dng_mode == KTQI_MOE_MODE_F16) {
+        if (q->rot) {
+            const int64_t xrs = g.K * 2;
+            if (xrs > 0xFFFFFFFFLL) return RAD_E_UNSUPPORTED;
+            q->xr_stride = (uint32_t)xrs;
+            d->xr = (char*)a->scratch + ub;
+            d->xr_pitch = g.K;
+            if ((int64_t)T * d->xr_pitch * 2 + 4 * g.K >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;
+        } else {
+            const int64_t xrs = xp * 2;
+            q->xr_stride = xrs <= 0xFFFFFFFFLL ? (uint32_t)xrs : 0u;
+            d->xr = (void*)x->data;
+            d->xr_pitch = xp;
+            if ((int64_t)T * d->xr_pitch * 2 + 4 * g.K >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;
+        }
+    } else if (down_h_a8) {
         if (!rad_ptr_aligned(x->data, 16) || (xp * 2) % 16) return RAD_E_ALIGN;
         const int64_t xrs = xp * 2;
         if (xrs <= 0 || xrs > 0xFFFFFFFFLL) return RAD_E_UNSUPPORTED;
@@ -1070,11 +1152,17 @@ static int fill_rk(const RadArgs* a, int op, KtqiMoe* q) {
     KtqiMoeInst opt;
     moe_resolve_opts(a, &opt);
     const int raw_mode = opt.mode;
+    if (g.cb == KTQI_CB_CUB && raw_mode == KTQI_MOE_MODE_DOT)
+        return RAD_E_UNSUPPORTED;
     const int64_t W_moe = is_up ? g.N : g.K;
     const int64_t hidden = is_dn ? g.N : g.K;
     int rw = form_rw(T, g.top_k, g.n_expert, 0);
     const int is_prefill = rw != 16;
-    const int prod_mode = raw_mode == KTQI_MOE_MODE_AUTO ? moe_auto_pick(W_moe, hidden, T, g.n_expert, is_prefill) : raw_mode;
+    const int prod_mode = raw_mode == KTQI_MOE_MODE_AUTO
+                        ? (g.cb == KTQI_CB_CUB
+                               ? moe_cub_auto_pick(W_moe, hidden, T, g.n_expert, is_prefill)
+                               : moe_auto_pick(W_moe, hidden, T, g.n_expert, is_prefill))
+                        : raw_mode;
     int mode = prod_mode;
     /* Decode down_ragged with pre-rotated h (h_rot=1): zero-prep F16 WMMA reads b_xih in place
      * without a prep launch or scratch write for T <= 80 (covers M=1..8, spec=4 M=5/T=50). */
@@ -1083,7 +1171,7 @@ static int fill_rk(const RadArgs* a, int op, KtqiMoe* q) {
     }
     if (a->instance && ((const KtqiMoeInst*)a->instance)->mode_set &&
         (mode == KTQI_MOE_MODE_DOT || mode == KTQI_MOE_MODE_F16) && a->scratch) {
-        const int64_t ub_try = (is_up && is_prefill)
+        const int64_t ub_try = is_up
             ? ktqi_moe_rk_unit_bytes(T, g.n_expert, rw, g.y_cols / 128)
             : ktqi_moe_unit_bytes(T, g.n_expert, rw);
         const int64_t reg_try = region_bytes(&g, T, mode);
@@ -1104,6 +1192,9 @@ static int fill_rk(const RadArgs* a, int op, KtqiMoe* q) {
         } else if (is_up && allow_wide_rw) {
             if (opt.up_rw == 96) rw = ktqi_moe_rw_i8_up_mt6();
             else if (opt.up_rw == 128) rw = ktqi_moe_rw_i8_bm128();
+            else if (opt.up_rw == 0 && g.n_expert >= 256 &&
+                     T >= 65 * g.n_expert && T <= 105 * g.n_expert)
+                rw = ktqi_moe_rw_i8_up_mt6();
         }
     }
     const int64_t max_u = ktqi_moe_max_units(T, g.n_expert, rw);
@@ -1111,15 +1202,17 @@ static int fill_rk(const RadArgs* a, int op, KtqiMoe* q) {
     moe_dn_ks_flags(&g, is_dn, M_est, 1, &dn_narrow, &dn_ep);
     const int allow_dn_ks = dn_narrow || dn_ep;
     const int allow_f16_ks = (mode == KTQI_MOE_MODE_F16) &&
-        ((raw_mode == KTQI_MOE_MODE_AUTO && (W_moe <= 512 || allow_dn_ks)) || opt.ksn_set);
+        ((raw_mode == KTQI_MOE_MODE_AUTO && (W_moe <= 512 || allow_dn_ks || g.cb == KTQI_CB_CUB)) || opt.ksn_set);
+    const int ep_world = a->world_size > 1 ? a->world_size : (opt.world_size > 1 ? opt.world_size : 1);
     int ksn = ((is_up || allow_dn_ks) && rw == 16 && (can_dot || allow_f16_ks))
-                  ? moe_ks_slices_opt(g.y_cols / 128, max_u, g.K, 1, opt.ksn_set, opt.ksn_val, dn_narrow, dn_ep)
+                  ? moe_ks_slices_opt(g.y_cols / 128, max_u, g.K, 1, opt.ksn_set, opt.ksn_val,
+                                      dn_narrow, dn_ep, ep_world)
                   : 1;
     /* Cap automatic ragged down K-split to ksn <= 2 so pruned experts (W_e < max_W) do not over-split. */
     if (is_dn && !opt.ksn_set && ksn > 2) ksn = 2;
     const int h_a8 = opt.h_a8 && g.h_rot && is_prefill && prod_mode == KTQI_MOE_MODE_I8 && mode == KTQI_MOE_MODE_I8;
     const int down_h_a8 = h_a8 && is_dn;
-    const int64_t ub = (is_up && is_prefill)
+    const int64_t ub = is_up
         ? ktqi_moe_rk_unit_bytes(T, g.n_expert, rw, g.y_cols / 128)
         : ktqi_moe_unit_bytes(T, g.n_expert, rw);
     const int64_t reg_b = down_h_a8 ? 0 : region_bytes(&g, T, mode);
@@ -1275,7 +1368,8 @@ static int fill_dnrkg(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
     }
     if (sg) {
         if (sg->rank < 1 || sg->stride[sg->rank - 1] != 1) return RAD_E_STRIDE;
-        if (rad_tensor_rows(sg) < M) return RAD_E_SHAPE;
+        const int64_t sg_rows = sg->rank >= 2 ? rad_tensor_rows(sg) : sg->shape[0];
+        if (sg_rows < M) return RAD_E_SHAPE;
         sgp = sg->rank >= 2 ? rad_tensor_row_pitch(sg) : 1;
     }
     if (inj) {
@@ -1421,7 +1515,8 @@ static int op_launch(const RadArgs* a, RadStream s, int op) {
     const int rc = (op == KTQI_MOE_UP_RK || op == KTQI_MOE_DN_RK) ? fill_rk(a, op, &q) : fill(a, op, &q);
     if (rc != RAD_OK) return rc;
     if (q.q.cb == KTQI_CB_MAD) return ktqi_launch_moe_mad(&q, s);
-    return RAD_E_UNSUPPORTED;   /* a new codebook: its translation unit's launch here (README "The codebook hook") */
+    if (q.q.cb == KTQI_CB_CUB) return ktqi_launch_moe_cub(&q, s);
+    return RAD_E_UNSUPPORTED;
 }
 int ktqi_moe_gu_launch(const RadArgs* a, RadStream s) { return op_launch(a, s, KTQI_MOE_GATE_UP); }
 int ktqi_moe_dn_launch(const RadArgs* a, RadStream s) { return op_launch(a, s, KTQI_MOE_DOWN); }
@@ -1436,8 +1531,9 @@ int ktqi_moe_dng_launch(const RadArgs* a, RadStream s) {
     KtqiMoeFinalize fin;
     const int rc = fill_dng(a, &q, &fin);
     if (rc != RAD_OK) return rc;
-    if (q.q.cb != KTQI_CB_MAD) return RAD_E_UNSUPPORTED;
-    const int lrc = ktqi_launch_moe_mad(&q, s);
+    int lrc = RAD_E_UNSUPPORTED;
+    if (q.q.cb == KTQI_CB_MAD) lrc = ktqi_launch_moe_mad(&q, s);
+    else if (q.q.cb == KTQI_CB_CUB) lrc = ktqi_launch_moe_cub(&q, s);
     if (lrc != RAD_OK) return lrc;
     return ktqi_launch_moe_finalize(&fin, s);
 }
@@ -1446,8 +1542,9 @@ int ktqi_moe_dnrkg_launch(const RadArgs* a, RadStream s) {
     KtqiMoeFinalize fin;
     const int rc = fill_dnrkg(a, &q, &fin);
     if (rc != RAD_OK) return rc;
-    if (q.q.cb != KTQI_CB_MAD) return RAD_E_UNSUPPORTED;
-    const int lrc = ktqi_launch_moe_mad(&q, s);
+    int lrc = RAD_E_UNSUPPORTED;
+    if (q.q.cb == KTQI_CB_MAD) lrc = ktqi_launch_moe_mad(&q, s);
+    else if (q.q.cb == KTQI_CB_CUB) lrc = ktqi_launch_moe_cub(&q, s);
     if (lrc != RAD_OK) return lrc;
     return ktqi_launch_moe_finalize(&fin, s);
 }
@@ -1465,18 +1562,18 @@ static int check(int op, int operand, const RadParam* p, int n_p, const RadEncod
     if (pl < 0) return RAD_E_UNSUPPORTED;
     if (ktqi_moe_geom_parse(op, p, n_p, &g) != RAD_OK) return RAD_E_SHAPE;
     if (ktqi_encoding_read_r16(enc, &em, &ecb, &stacked, &er, &ec, &o16) != RAD_OK) return RAD_E_DTYPE;
-    if (o16 || ecb != g.cb) return RAD_E_DTYPE;
+    if (o16) return RAD_E_DTYPE;
     if (n_planes != 1 || !sel || !planes || sel[0] < 0 || sel[0] >= (int)enc->n_planes) return RAD_E_SHAPE;
     if (strcmp(enc->plane[sel[0]].role, ktqi_moe_role(pl)) != 0) return RAD_E_SHAPE;
     if (planes[0].rank != 2) return RAD_E_SHAPE;
     const int gate_up = op == KTQI_MOE_GATE_UP || op == KTQI_MOE_GATE_UP4;
     const int64_t Nc = g.N_q[cls], Kc = g.K_q[cls], yc = gate_up ? Nc / 2 : Nc;
-    if (pl == KTQI_MP_DN_SUH) {   /* down's suh: a plane of the DOWN weight [hidden, yc]; its rate is down's own */
+    if (pl == KTQI_MP_DN_SUH) {   /* down's suh: a plane of the DOWN weight [hidden, yc]; its rate and codebook are down's own */
         if (yc > ec || ec % 128 != 0 || planes[0].dtype != RAD_F16 ||
             planes[0].shape[0] * planes[0].shape[1] != yc)
             return RAD_E_SHAPE;
     } else {
-        if (em != g.m) return RAD_E_DTYPE;
+        if (em != g.m || ecb != g.cb) return RAD_E_DTYPE;
         if (Nc > er || Kc > ec || er % 128 != 0 || ec % 128 != 0 || stacked != gate_up)
             return RAD_E_SHAPE;
         if (pl == KTQI_MP_RECORD) {

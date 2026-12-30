@@ -1,0 +1,44 @@
+# Brilliance profile: ERNIE 5.5 Flash u21 on two cards, RAM streaming, fixed placement.
+# Uses the budgets and model files of ernie55-u21-2card.yaml.
+# Stage overflow from ordinary RAM, then read any missing experts from the .rad file.
+# Copies can slow decoding. File reads can be much slower.
+# Fixed placement disables live expert promotion and cache loans.
+# The original ERNIE-5.5 licence applies. Use the eniga chat template below.
+# SHA-256 12cd69d098a2dc52c3ce2ddc78d746bed637d95019ba7b6a58cc62f60d9af4a0
+# brilliance-fetch: Changlang1/ernie55-u21 458a41567d506a18b56c614bc4849909e3f85ccf
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d_ernie55,libr4d,spechub
+scheduler:
+  load-timeout: 1200s
+models:
+  ernie-5.5-flash-u21:
+    model: D:/models/hf/Changlang1/ernie55-u21/ernie55-u21.rad
+    override-chat-template: D:/models/hf/eniga/ernie-5.5-flash-iqr-v4/ernie55-chat-template.jinja
+    # brilliance-fetch-template: eniga/ernie-5.5-flash-iqr-v4 4bc4c697c62567188c59dd3d77f0566039d6f695 ernie55-chat-template.jinja
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    shard-trunk: on
+    shard-attn: on
+    host-pool-mib: 40960
+    weights-disk-tier: true
+    expert-ram-mib: 36864
+    deterministic: true
+    embedding-placement: ram
+    kv-cache-dtype: bf16
+    max-num-seqs: 1
+    max-model-len: 199936
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 4096
+    prefill-span: 2
+    prefix-cache-mib: 0
+    num-speculative-tokens: 7
+    draft-hybrid: on
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.65
+    weight-prefetch: off

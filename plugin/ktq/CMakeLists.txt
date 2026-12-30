@@ -21,7 +21,7 @@
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(ktqi LANGUAGES C CXX)
-  find_package(radiance 53 CONFIG REQUIRED)
+  find_package(radiance 54 CONFIG REQUIRED)
   if(RAD_HIP_FOUND)
     enable_language(HIP)
   endif()
@@ -29,6 +29,10 @@ if(NOT COMMAND rad_add_plugin)
   set(KTQ_BUILD_TESTS OFF)
 else()
   set(KTQ_BUILD_TESTS ${RAD_BUILD_TESTS})
+endif()
+if(BRL_IN_TREE)
+  set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME brl-ktq)
+  set(RAD_PLUGIN_INSTALL_HOME "${CMAKE_INSTALL_DATADIR}/radiance-ktq")
 endif()
 set(KTQ_OOT_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 # keptn's rules register their tests with add_test; the root enables testing only after this
@@ -49,11 +53,8 @@ endif()
 
 # 1. The KTQ wire format, schemas and C99 reference decoder. -ffp-contract=off everywhere (plugin and
 #    tests) so FMA contraction never moves the Hadamard decode off the reference.
-add_library(ktq_import_headers INTERFACE)
-target_include_directories(ktq_import_headers INTERFACE
-  ${KTQ_OOT_ROOT}/common/ktqimport/include
-  ${KTQ_OOT_ROOT}/common/ktqimport/common)
-target_link_libraries(ktq_import_headers INTERFACE radiance::abi)
+include("${CMAKE_CURRENT_LIST_DIR}/sdk.cmake")
+brl_ktq_headers()
 
 add_library(ktq_import_c OBJECT
   ${KTQ_OOT_ROOT}/common/ktqimport/common/ktq_hpack.c
@@ -71,10 +72,6 @@ target_link_libraries(ktq_import_c PUBLIC ktq_import_headers)
 #    ktqi_moe_cohort_arch_test links both when they exist (as his root CMakeLists.txt orders them).
 #    keptn's PP2xTP2 shm relay left his main at ktq-2.11.0-r0.7.0 (archived to his exp/pp2xtp2
 #    branch), so the KTQ_ENABLE_PP2XTP2 switch and its relay test are gone here too.
-find_package(Threads REQUIRED)
-add_library(ktq_arch_common INTERFACE)
-target_include_directories(ktq_arch_common INTERFACE ${KTQ_OOT_ROOT}/common/ktq_arch)
-target_link_libraries(ktq_arch_common INTERFACE ktq_import_headers Threads::Threads)
 add_library(ktq_test_headers INTERFACE)
 target_include_directories(ktq_test_headers INTERFACE ${KTQ_OOT_ROOT}/common/tests)
 target_link_libraries(ktq_test_headers INTERFACE radiance::abi)
@@ -96,26 +93,34 @@ endif()
 #    qwen4, each at quant `ktq` and `exl3`), and his Bailing one (`bailing_ktq`, Ling). Load them with
 #    `kernels: libr4d,libavx,ktqi,spechub`; libr4d_qwen4moe and libr4d_qwen4_prefill (his delta
 #    kernels) are not built here.
-# keptn's cmake/KtqOotHelpers.cmake: a claim test loads the plugin through its exported stubs, which
-# needs a host that exports an executable's symbols to a dlopen'd module; not on Windows.
+# Claim tests load plugins through the executable's exported stubs. On Windows only
+# metadata-only probes are wired here. ENABLE_EXPORTS would request the full host ABI.
 function(ktq_add_claim_test target source)
-  if(WIN32)
+  cmake_parse_arguments(C "META_ONLY" "" "PLUGIN_TARGETS" ${ARGN})
+  if(WIN32 AND NOT C_META_ONLY)
     return()
   endif()
-  cmake_parse_arguments(C "" "" "PLUGIN_TARGETS" ${ARGN})
   add_executable(${target} ${source} ${KTQ_OOT_ROOT}/common/tests/oot_claim_stubs.cpp)
-  set_target_properties(${target} PROPERTIES ENABLE_EXPORTS ON)
+  if(WIN32)
+    target_link_options(${target} PRIVATE
+      "LINKER:/EXPORT:rad_meta_geti" "LINKER:/EXPORT:rad_meta_getf" "LINKER:/EXPORT:rad_meta_gets")
+  else()
+    set_target_properties(${target} PROPERTIES ENABLE_EXPORTS ON)
+  endif()
   target_include_directories(${target} PRIVATE ${KTQ_OOT_ROOT}/common/tests)
   target_link_libraries(${target} PRIVATE radiance::abi ${CMAKE_DL_LIBS})
   set(_files "")
   foreach(_pt IN LISTS C_PLUGIN_TARGETS)
     list(APPEND _files $<TARGET_FILE:${_pt}>)
+    add_dependencies(${target} ${_pt})
   endforeach()
   add_test(NAME ${target} COMMAND ${target} ${_files})
   set_tests_properties(${target} PROPERTIES LABELS "host;unit;fast")
 endfunction()
 
 add_subdirectory(plugins/qwen4_ktq)
+add_subdirectory(plugins/gemma4_ktq)
+add_subdirectory(plugins/nemotron35_embed_ktq)
 add_subdirectory(plugins/bailing_ktq)
 add_subdirectory(plugins/nemochonk_ktq)
 add_subdirectory(plugins/libr4d_nemochonk)

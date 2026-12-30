@@ -50,7 +50,7 @@ CAUSES = (
                        r"API key file could not be read|is not set in this shell, so there is no key", re.I),
      "The local API key couldn't be used.",
      "Check the API key reference under Advanced, or turn the local API off."),
-    # A plugin the profile needs is not in this Brilliance: serve.ps1's checks before the start (a kernels:
+    # A plugin the profile needs is not in this Brilliance: the manager's checks before the start (a kernels:
     # name with no DLL, the ERNIE-5.5 or Looper plugin home, the Looper adapter), the engine's warning for a
     # kernels: name that matches no library, and its refusal of a plugin built for another ABI.
     ("plugin", re.compile(r"needs the kernel plugin (?P<plugin>[\w.-]+)|"
@@ -59,12 +59,12 @@ CAUSES = (
                           r"(?P<adapter>Looper adapter) .* is not there|"
                           r"plugin '(?P<plugin4>[^']+)' was built against ABI version", re.I),
      "This model needs the {plugin}, which this Brilliance is missing.",
-     "Extract the whole Brilliance ZIP again into a new folder (security software can remove a plugin file), "
-     "or check Updates. The startup log below names the file."),
+     "Extract the full Brilliance Server ZIP into a new folder. Check the startup log for the missing file "
+     "and see whether security software quarantined it."),
     ("architecture", re.compile(r"no architecture plugin claims|architecture plugin '[^']*' is not loaded|"
                                 r"no plugin named", re.I),
      "This Brilliance has no architecture plugin for this model.",
-     "Choose a model from the Recommended list, or check Updates for a newer Brilliance."),
+     "Choose a model supported by the connected Brilliance Server."),
     ("commit", re.compile(r"\berror\s+1455\b", re.I),
      "Windows could not commit memory for this load (error 1455).", COMMIT_HELP),
     ("commit", re.compile(r"commit is what ran short", re.I),
@@ -99,7 +99,7 @@ CAUSES = (
                                 r"\bis not there\b|stopped: .* is missing|cannot open as safetensors|"
                                 r"no such file", re.I),
      "A model file is missing or can't be opened.",
-     "Download the model again or open Local Models, expand Model file and select Replace…"),
+     "Download the model again or open Models → Installed → Model file and select Replace…"),
     ("host-pool", POOL_FULL,
      "The model weights exceed the GPU and host pool capacity. Disk offload is disabled.",
      "Choose a smaller model or a profile that allows disk offload."),
@@ -131,9 +131,9 @@ def explain(log_text, limit=400, *, rank_errors=()):
     if not isinstance(log_text, str):
         return None
     lines = [line.strip() for line in log_text.splitlines()[-limit:] if line.strip()]
-    # A PowerShell exception prints its message, then "At <script>:<line> char:<n>".
+    # The manager prefixes errors with "Brilliance:". Older logs can contain wrapped script exceptions.
     errors = [line for n, line in enumerate(lines)
-              if ENGINE_ERROR.match(line) or ERROR_LINE.search(line) or PS_SCRIPT.match(line)
+              if line.startswith("Brilliance: ") or ENGINE_ERROR.match(line) or ERROR_LINE.search(line) or PS_SCRIPT.match(line)
               or (n + 1 < len(lines) and PS_AT.match(lines[n + 1]))]
     # serve.ps1 started by the app (-Background) writes a thrown message wrapped at the console's width,
     # one phrase split over several lines ("... needs" / "the kernel plugin ktqi ..."). Each such message

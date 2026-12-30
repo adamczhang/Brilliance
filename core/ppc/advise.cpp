@@ -150,7 +150,7 @@ const char* verdict_name(Verdict v) {
 }
 
 static std::string rank_line(const RankFigures& r) {
-    if (!r.planned) return "  rank " + std::to_string(r.rank) + ": not planned (refused before the planner)";
+    if (!r.planned) return "  rank " + std::to_string(r.rank) + ": no completed placement figures";
     std::string s = "  rank " + std::to_string(r.rank) + ": experts VRAM " + gib_text(r.vram) + ", pinned pool " +
                     gib_text(r.pool) + " of a " + gib_text(r.pool_budget) + " pool, RAM store " + gib_text(r.ram) +
                     ", drive " + gib_text(r.drive);

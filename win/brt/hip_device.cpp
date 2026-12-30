@@ -45,6 +45,7 @@
 #include "os/host_probe.h"
 #include "ppc/ctl.h"       /* Brilliance, PPC-1: the job-wide pin ledger */
 #include "brt/native_card.h"
+#include "brt/alloc_dxgi.h"
 #include "brt/card_attempt_monitor.h"
 #include "brt/card_granule.h"
 #include "brt/card_stall.h"
@@ -450,6 +451,41 @@ int64_t shared_budget(int device) {
     return (int64_t)mi.Budget;
 }
 
+namespace alloc_dxgi = ::brl::brt::alloc_dxgi;
+
+// Use the same cached, LUID-matched adapter throughout. Never enter HIP to
+// obtain a diagnostic reading, even if the room check had no DXGI adapter.
+struct AllocProbe {
+    IDXGIAdapter3* adapter;
+
+    alloc_dxgi::Usage read() const noexcept {
+        DXGI_QUERY_VIDEO_MEMORY_INFO local{}, shared{};
+        if (FAILED(observed_dxgi(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) ||
+            !local.Budget || local.CurrentUsage > INT64_MAX ||
+            FAILED(observed_dxgi(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared))) ||
+            !shared.Budget || shared.CurrentUsage > INT64_MAX)
+            return {};
+        return {int64_t(local.CurrentUsage), int64_t(shared.CurrentUsage)};
+    }
+
+    static auto now() noexcept { return std::chrono::steady_clock::now(); }
+    static void sleep_until(std::chrono::steady_clock::time_point t) { std::this_thread::sleep_until(t); }
+};
+
+void check_alloc_usage(int dev, int64_t bytes, AllocProbe probe, alloc_dxgi::Usage before) noexcept {
+    try {
+        const auto delta = alloc_dxgi::possible_spill(probe, bytes, before);
+        if (!delta) return;
+        RAD_WARN("device: card %d (PCI bus %d) hipMalloc(%s) succeeded. DXGI usage for this process "
+                 "rose by %s local and %s shared (system RAM). This allocation may be using system RAM, "
+                 "which can slow GPU work. Other allocations can also affect these counters.",
+                 dev, g_packet_bus[dev].load(std::memory_order_relaxed), humanb(bytes).c_str(),
+                 humanb(delta->local).c_str(), humanb(delta->non_local).c_str());
+    } catch (...) {
+        // Even a failure to format the warning must leave the successful allocation intact.
+    }
+}
+
 /* EVERY PROCESS'S use of the card's own memory, as the graphics kernel counts it: the bytes resident
  * in each of the adapter's memory segments, apertures (system memory the card sees through the
  * link) left out. The same figure Task Manager's "dedicated GPU memory" shows. A kernel thunk by
@@ -736,8 +772,12 @@ void* n_alloc_raw(int64_t bytes, int kind, bool readonly) {
                 return nullptr;
             }
             if (!card_has_room(dev, bytes, "rad_dev_alloc")) return nullptr;
+            AllocProbe probe{bytes >= alloc_dxgi::kMinBytes ? adapter_for(dev, false) : nullptr};
+            alloc_dxgi::Usage before;
+            if (probe.adapter && g_luid[dev].load(std::memory_order_acquire)) before = probe.read();
             e = hipMalloc(&p, (size_t)bytes);
             (void)observed("device_alloc", e);
+            if (e == hipSuccess && p && before.valid()) check_alloc_usage(dev, bytes, probe, before);
             break;
         }
         case RAD_MEM_HOST_PINNED:

@@ -1,5 +1,6 @@
 #include <hip/hip_runtime.h>
 #include "gen_common.h"
+#include "gen_chain.h"
 #include "gen_fwht.h"
 #include <climits>
 
@@ -12,8 +13,8 @@ namespace {
 /* Brilliance: I8 (dsa_query_i8, Hy4-flash's indexer): the Hadamard stays f32 (no bf16 boundary),
  * symmetric int8 codes at an f32 scale amax / 127 (libref's ref_dsa_query_i8). */
 template <bool I8>
-__global__ void dsa_query_kernel(const uint16_t* x, uint8_t* q, float* scale, long long xp, long long qp,
-                                 long long sp, int rows) {
+__device__ __forceinline__ void dsa_query_body(const uint16_t* x, uint8_t* q, float* scale,
+                                               long long xp, long long qp, long long sp, int rows) {
     const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (r >= rows) return;
     float v[4];
@@ -29,16 +30,22 @@ __global__ void dsa_query_kernel(const uint16_t* x, uint8_t* q, float* scale, lo
     }
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) am = fmaxf(am, __shfl_xor(am, mask, 32));
-    float sc;
-    if (I8) {
+    float sc = 1.0f, inv = 0.0f;
+    if constexpr (I8) {
         sc = am * (1.0f / 127.0f);
-    } else {
-        const uint32_t bits = __float_as_uint(am * (1.0f / 448.0f));
-        sc = __uint_as_float((bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0));
+        inv = 1.0f / sc;
+    } else if (isfinite(am)) {
+        const float q = am * (1.0f / 448.0f);
+        const uint32_t bits = __float_as_uint(q);
+        const uint32_t e = (bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0u);
+        if (e > 0u && e <= 0x7f000000u) {
+            sc = __uint_as_float(e);
+            inv = 1.0f / sc;
+        }
     }
     if (!lane) scale[(long long)r * sp] = sc;
-    const uint32_t packed = I8 ? gen_q8_pack4_i8(v[0], v[1], v[2], v[3], 1.0f / sc)
-                               : gen_e4m3_pack4(v[0], v[1], v[2], v[3], 1.0f / sc);
+    const uint32_t packed = I8 ? gen_q8_pack4_i8(v[0], v[1], v[2], v[3], inv)
+                               : gen_e4m3_pack4(v[0], v[1], v[2], v[3], inv);
     uint8_t* dst = q + (long long)r * qp + lane * 4;
     if (((uintptr_t)dst & 3) == 0)
         *(uint32_t*)dst = packed;
@@ -46,6 +53,13 @@ __global__ void dsa_query_kernel(const uint16_t* x, uint8_t* q, float* scale, lo
 #pragma unroll
         for (int d = 0; d < 4; ++d) dst[d] = (uint8_t)(packed >> (8 * d));
     }
+}
+template <bool I8, class CH = GenUnchained>
+__global__ void dsa_query_kernel(const uint16_t* x, uint8_t* q, float* scale, long long xp, long long qp,
+                                 long long sp, int rows) {
+    if constexpr (CH::on) gen_chain_wait();
+    dsa_query_body<I8>(x, q, scale, xp, qp, sp, rows);
+    if constexpr (CH::on) gen_chain_done();
 }
 int query_body(const RadArgs* a, RadStream stream, bool i8 = false) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
@@ -71,15 +85,20 @@ int query_body(const RadArgs* a, RadStream stream, bool i8 = false) {
         return GEN_EMIT(stream, (dsa_query_kernel<true>), dim3((x.shape[0] + 3) / 4), dim3(128), 0,
                         (const uint16_t*)x.data, (uint8_t*)q.data, (float*)s.data, x.stride[0],
                         q.stride[0], s.stride[0], (int)x.shape[0]);
-    return GEN_EMIT(stream, (dsa_query_kernel<false>), dim3((x.shape[0] + 3) / 4), dim3(128), 0,
+    /* Chain at decode/verify heights (up to 32 tokens x 64 index heads = 2048 rows). */
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && x.shape[0] <= 2048;
+    return GEN_EMIT(stream,
+                    (chain ? dsa_query_kernel<false, r4dchain> : dsa_query_kernel<false, GenUnchained>),
+                    dim3((x.shape[0] + 3) / 4), dim3(128), 0,
                     (const uint16_t*)x.data, (uint8_t*)q.data, (float*)s.data, x.stride[0],
                     q.stride[0], s.stride[0], (int)x.shape[0]);
 }
 
 /* One wave per pool: all softmax channels and the full Hadamard stay in registers. */
-__global__ void dsa_pool_kernel(const uint16_t* kg, const float* ape, uint8_t* q, float* scale,
-                                const int* page, uint8_t* cache, long long kp, long long ap, long long qp, long long sp,
-                                long long pp, long long cp, int rows, int pages) {
+__device__ __forceinline__ void dsa_pool_body(const uint16_t* kg, const float* ape, uint8_t* q,
+                                              float* scale, const int* page, uint8_t* cache,
+                                              long long kp, long long ap, long long qp, long long sp, long long pp, long long cp,
+                                              int rows, int pages) {
     const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (r >= rows) return;
     float v[4];
@@ -95,11 +114,11 @@ __global__ void dsa_pool_kernel(const uint16_t* kg, const float* ape, uint8_t* q
         float num = 0, den = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float p = expf(g[j] - mx);
+            const float p = isinf(mx) ? ((mx > 0.0f && g[j] == mx) ? 1.0f : 0.0f) : expf(g[j] - mx);
             num += p * bf16_to_f32(kg[((long long)r * 4 + j) * kp + col]);
             den += p;
         }
-        v[d] = bf16_to_f32(f32_to_bf16(num / den));
+        v[d] = bf16_to_f32(f32_to_bf16(den > 0.0f ? num / den : 0.0f));
     }
     gen_fwht_wave<128>(v, lane);
     float am = 1e-4f;
@@ -110,10 +129,18 @@ __global__ void dsa_pool_kernel(const uint16_t* kg, const float* ape, uint8_t* q
     }
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) am = fmaxf(am, __shfl_xor(am, mask, 32));
-    const uint32_t bits = __float_as_uint(am * (1.0f / 448.0f));
-    const float sc = __uint_as_float((bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0));
+    float sc = 1.0f, inv = 0.0f;
+    if (isfinite(am)) {
+        const float q = am * (1.0f / 448.0f);
+        const uint32_t bits = __float_as_uint(q);
+        const uint32_t e = (bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0u);
+        if (e > 0u && e <= 0x7f000000u) {
+            sc = __uint_as_float(e);
+            inv = 1.0f / sc;
+        }
+    }
     if (!lane) scale[(long long)r * sp] = sc;
-    const uint32_t packed = gen_e4m3_pack4(v[0], v[1], v[2], v[3], 1.0f / sc);
+    const uint32_t packed = gen_e4m3_pack4(v[0], v[1], v[2], v[3], inv);
     uint8_t* dst = q + (long long)r * qp + lane * 4;
     if (((uintptr_t)dst & 3) == 0)
         *(uint32_t*)dst = packed;
@@ -129,6 +156,14 @@ __global__ void dsa_pool_kernel(const uint16_t* kg, const float* ape, uint8_t* q
             if (!lane) *(float*)(out + 128) = sc;
         }
     }
+}
+template <class CH = GenUnchained>
+__global__ void dsa_pool_kernel(const uint16_t* kg, const float* ape, uint8_t* q, float* scale,
+                                const int* page, uint8_t* cache, long long kp, long long ap, long long qp, long long sp,
+                                long long pp, long long cp, int rows, int pages) {
+    if constexpr (CH::on) gen_chain_wait();
+    dsa_pool_body(kg, ape, q, scale, page, cache, kp, ap, qp, sp, pp, cp, rows, pages);
+    if constexpr (CH::on) gen_chain_done();
 }
 int pool_body(const RadArgs* a, RadStream stream) {
     if (gen_geti_or(a, "block_size", 4) != 4) return RAD_E_SHAPE;
@@ -153,8 +188,10 @@ int pool_body(const RadArgs* a, RadStream stream) {
         q.stride[1] != 1 || s.stride[1] != 1 || kg.stride[0] < 256 || ape.stride[0] < 128 ||
         q.stride[0] < 128 || s.stride[0] < 1)
         return RAD_E_SHAPE;
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(q.shape[0]);
     return GEN_EMIT(
-        stream, dsa_pool_kernel, dim3((q.shape[0] + 3) / 4), dim3(128), 0, (const uint16_t*)kg.data,
+        stream, (chain ? dsa_pool_kernel<r4dchain> : dsa_pool_kernel<GenUnchained>),
+        dim3((q.shape[0] + 3) / 4), dim3(128), 0, (const uint16_t*)kg.data,
         (const float*)ape.data, (uint8_t*)q.data, (float*)s.data,
         page ? (const int*)page->data : nullptr, cache ? (uint8_t*)cache->data : nullptr,
         kg.stride[0], ape.stride[0], q.stride[0], s.stride[0], page ? page->stride[0] : 0,

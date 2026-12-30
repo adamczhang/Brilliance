@@ -10,8 +10,8 @@
 (win/tools/gate-runner.ps1 is the same command from PowerShell.) How it works, the plan and inputs
 formats, the verdicts and the two extension points are in win/tools/GATE-RUNNER.md.
 
-The candidate is the ZIP. Its identity (the ZIP's SHA-256 and MANIFEST.json's source commit) is
-established first, and every gate result in the record is tied to it: the runner ran the gate
+The release candidate is Full, Server and the legacy bootstrap on one commit. Their hashes are
+established first, and every gate result in the record is tied to them: the runner ran the gate
 against it ("run"), a log names it ("verified"), or the inputs file only says so ("declared").
 Every gate gets one verdict: pass, fail, skip, carryover, blocked or error. A skip and a carryover
 each carry a reason, never pass silently, and only pass or an accepted carryover counts toward a
@@ -54,7 +54,8 @@ CLASSES = ("C", "D", "F", "M", "S")
 CREATE_NO_WINDOW = 0x08000000
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # One package for every chip (0.4.5 on); the gfx1200 preview ZIP's "-gfx1200-preview" suffix is retired.
-ZIP_NAME_RE = re.compile(r"^Brilliance-(?P<ver>.+)-(?P<short>[0-9a-f]{7,12})-win64\.zip$")
+ZIP_NAME_RE = re.compile(r"^Brilliance-(?P<ver>.+)-(?P<short>[0-9a-f]{7,12})-win64-(?P<edition>full|server)\.zip$")
+COMPANION_HASHES = ("server_zip_sha256", "bootstrap_zip_sha256")
 
 
 class UsageError(Exception):
@@ -176,6 +177,52 @@ class Candidate:
              "upstream": m.get("upstream"), "pkg": self.pkg or None, "source_tree": self.source or None}
         d.update(self.facts)
         return d
+
+    def identity(self):
+        return {"zip_sha256": self.zip_sha256, "source_commit": self.commit,
+                **{k: self.facts[k] for k in COMPANION_HASHES if k in self.facts}}
+
+
+def checksum_matches(path, digest):
+    if not os.path.isfile(path + ".sha256"):
+        return False
+    with open(path + ".sha256", "rb") as f:
+        return f.read() == f"{digest}  {os.path.basename(path)}\n".encode("utf-8")
+
+
+def check_release_archives(c, problems, details):
+    """Bind the two companions to Full, including the commit beyond the filename prefix."""
+    stem = f"Brilliance-{c.manifest.get('brilliance')}-{c.commit[:7]}-win64"
+    if c.zip_name != stem + "-full.zip" or c.manifest_name != "MANIFEST.json":
+        problems.append("the primary release ZIP must be Full")
+        return
+    hashes = {c.zip_sha256}
+    for role, suffix in (("server", "-server.zip"), ("bootstrap", ".zip")):
+        key = role + "_zip_sha256"
+        name = stem + suffix
+        path = os.path.join(os.path.dirname(c.zip), name)
+        if not os.path.isfile(path):
+            problems.append("missing release ZIP " + name)
+            continue
+        digest = sha256_file(path)
+        c.facts[key] = digest
+        details.append(f"{name} SHA-256 {digest}")
+        if c.vars.get(key) != digest:
+            problems.append(f"vars.{key} must match {name}")
+        if not checksum_matches(path, digest):
+            problems.append(f"missing or incorrect {name}.sha256")
+        if digest in hashes:
+            problems.append(f"{name} duplicates another release ZIP")
+        hashes.add(digest)
+        with zipfile.ZipFile(path) as archive:
+            manifest_name, raw, m = manifest_from_zip(archive)
+        if (manifest_name != "MANIFEST.json" or not m or raw.startswith(b"\xef\xbb\xbf")
+                or m.get("source_commit") != c.commit or not m.get("files")
+                or m.get("source_dirty") is not False or m.get("brilliance") != c.manifest["brilliance"]
+                or m.get("package") != name[:-4] or "variant" in m
+                or (role == "server" and (m.get("edition") != "server" or "handoff" in m))
+                or (role == "bootstrap" and (m.get("handoff") != "legacy-to-full" or "edition" in m))):
+            problems.append(f"{name} has the wrong MANIFEST identity for {role}")
 
 
 def manifest_from_zip(zf):
@@ -504,7 +551,7 @@ class Runner:
         verdict = "fail" if failed else ("incomplete" if not_ready else "ready")
         return {"verdict": verdict, "counts": counts, "failed": failed, "not_ready": not_ready,
                 "waived": waived, "waivers_unmatched": unmatched, "waivers_not_judged": not_judged,
-                "candidate": {"zip_sha256": self.cand.zip_sha256, "source_commit": self.cand.commit}}
+                "candidate": self.cand.identity()}
 
     # --- waivers (a recorded, approved acceptance of one exact known failure; see load_waivers)
     def gate_waivers(self, gate):
@@ -559,7 +606,7 @@ class Runner:
              "class": gate.get("class", "D"), "required": bool(gate.get("required", True)),
              "verdict": verdict, "reason": reason, "binding": kw.pop("binding", "none"),
              "min_binding": gate.get("min_binding", "verified" if gate["kind"] == "log" else "run"),
-             "candidate": {"zip_sha256": self.cand.zip_sha256, "source_commit": self.cand.commit},
+             "candidate": self.cand.identity(),
              "gate_sha256": sha256_bytes(json.dumps(gate, sort_keys=True).encode()),
              "started": None, "finished": None, "seconds": None, "log": None, "evidence": [],
              "details": [], "counts": {}}
@@ -650,7 +697,8 @@ class Runner:
         g, cand = prev
         if g.get("verdict") != "pass" or g.get("gate_sha256") != self.result(gate, "pass", "")["gate_sha256"]:
             return None
-        if cand.get("zip_sha256") != self.cand.zip_sha256 or cand.get("source_commit") != self.cand.commit:
+        identity = self.cand.identity()
+        if g.get("candidate") != identity or any(cand.get(k) != v for k, v in identity.items()):
             return None
         for e in g.get("evidence", []):
             if e.get("missing") or not os.path.isfile(e["path"]) or sha256_file(e["path"]) != e["sha256"]:
@@ -683,9 +731,13 @@ class Runner:
         if m.get("source_dirty") is not False:
             problems.append("MANIFEST source_dirty is %r, not false" % m.get("source_dirty"))
         mm = ZIP_NAME_RE.match(c.zip_name)
+        edition = m.get("edition")
+        if edition not in ("full", "server") or "handoff" in m or (mm and mm["edition"] != edition):
+            problems.append("MANIFEST edition disagrees with ZIP name")
+        c.facts["edition"] = edition
         if gate.get("check_name", True):
             if not mm:
-                problems.append("ZIP name %s is not Brilliance-<version>-<commit>-win64.zip" % c.zip_name)
+                problems.append("ZIP name %s is not Brilliance-<version>-<commit>-win64-(full|server).zip" % c.zip_name)
             else:
                 if not commit.startswith(mm.group("short")):
                     problems.append("ZIP name's commit %s is not MANIFEST's %s" % (mm.group("short"), commit[:12]))
@@ -693,7 +745,7 @@ class Runner:
                     problems.append("ZIP name's version %s is not MANIFEST's %s" % (mm.group("ver"), m.get("brilliance")))
                 if "variant" in m:
                     problems.append("MANIFEST names a package variant %r; one package covers every chip" % m.get("variant"))
-                if m.get("package") and m["package"] + ".zip" != c.zip_name:
+                if m.get("package") != c.zip_name[:-4]:
                     problems.append("MANIFEST package %s does not name this ZIP" % m["package"])
         exp = self.inputs.get("expect", {})
         for key, field in (("commit", "source_commit"), ("version", "brilliance"), ("upstream", "upstream")):
@@ -701,15 +753,13 @@ class Runner:
                 problems.append("expected %s %s, MANIFEST says %s" % (key, exp[key], m.get(field)))
         if exp.get("zip_sha256") and exp["zip_sha256"].lower() != c.zip_sha256:
             problems.append("expected ZIP SHA-256 %s, the file is %s" % (exp["zip_sha256"], c.zip_sha256))
-        side = c.zip + ".sha256"
-        if os.path.isfile(side):
-            t = read_text(side).split()
-            ok = bool(t) and t[0].lower() == c.zip_sha256
-            c.facts["sidecar_sha256"] = "match" if ok else "MISMATCH"
-            if not ok:
-                problems.append("%s does not hold the ZIP's hash" % os.path.basename(side))
-        else:
-            c.facts["sidecar_sha256"] = "none beside the ZIP"
+        ok = checksum_matches(c.zip, c.zip_sha256)
+        c.facts["sidecar_sha256"] = "match" if ok else "MISMATCH"
+        if not ok:
+            problems.append(f"missing or incorrect {c.zip_name}.sha256")
+        # The kit also invokes the release plan for read-only checks on a single unpack.
+        if gate.get("release_archives") and not self.a.parallel_package:
+            check_release_archives(c, problems, details)
         if c.source:
             rc, head, err = git(c.source, "rev-parse", "HEAD")
             c.facts["source_head"] = head if rc == 0 else None
@@ -1323,6 +1373,7 @@ def render_md(rec):
          "| Verdict | **%s** |" % s["verdict"].upper(),
          "| ZIP | `%s` |" % c.get("zip_name"),
          "| ZIP SHA-256 | `%s` |" % c.get("zip_sha256"),
+         *["| %s ZIP SHA-256 | `%s` |" % (k.split("_")[0].title(), c[k]) for k in COMPANION_HASHES if k in c],
          "| Source snapshot | `%s` (dirty: %s) |" % (c.get("source_commit"), c.get("source_dirty")),
          "| Version | %s |" % c.get("version"),
          "| Plan | %s (`%s`) |" % (rec["runner"].get("plan_name"), rec["runner"]["plan"].get("sha256", "")[:16]),

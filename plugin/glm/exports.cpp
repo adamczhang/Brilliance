@@ -17,6 +17,11 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <unistd.h>
+
+#ifndef RAD_GLM_BUILD_TARGET
+#define RAD_GLM_BUILD_TARGET "host"
+#endif
 
 #ifdef RAD_GLM_WITH_DEVICE
 #include "../../libr4d/r4d_emit.h"   /* only for the three globals it declares */
@@ -26,10 +31,6 @@
 const void** r4d_dispatch_log = nullptr;
 int          r4d_dispatch_cap = 0;
 int          r4d_dispatch_n   = 0;
-#endif
-
-#ifndef RAD_GLM_BUILD_TARGET
-#define RAD_GLM_BUILD_TARGET "gfx1201"
 #endif
 
 namespace {
@@ -73,9 +74,15 @@ extern "C" int rad_glm_machine_check(const char* root) {
         const std::string path = std::string(root) + "/" + e->d_name + "/properties";
         FILE* f = std::fopen(path.c_str(), "r");
         if (!f) continue;
-        char key[64];
-        unsigned long long v = 0;
-        while (std::fscanf(f, "%63s %llu", key, &v) == 2) {
+        char line[256];
+        while (std::fgets(line, sizeof line, f)) {
+            if (!std::strchr(line, '\n')) {
+                int ch;
+                while ((ch = std::fgetc(f)) != EOF && ch != '\n') {}
+            }
+            char key[64];
+            unsigned long long v = 0;
+            if (std::sscanf(line, "%63s %llu", key, &v) != 2) continue;
             if (std::strcmp(key, "gfx_target_version") || v == 0) continue;   /* 0: a CPU node */
             card = true;
             if (v >= 120000ull && v < 130000ull) gfx12 = true;
@@ -87,6 +94,7 @@ extern "C" int rad_glm_machine_check(const char* root) {
 }
 
 extern "C" int rad_plugin_open(void) {
+    if (::access("/dev/kfd", R_OK | W_OK) != 0) return RAD_OK;
     return rad_glm_machine_check("/sys/class/kfd/kfd/topology/nodes");
 }
 

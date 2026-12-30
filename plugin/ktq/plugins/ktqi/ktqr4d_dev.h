@@ -32,7 +32,7 @@ extern "C" {
  * weight geometry. A table is the engine's pointer array when its *_s0 is 0, else a stacked base
  * with *_s0 bytes an entry (the form a tool holding plain buffers passes). */
 typedef struct Ktqr4dCls {
-    const void* codes;      /* the stored trellis record (layout.c), one entry an expert */
+    const void* codes;      /* the stored trellis record (nt.c / moe.c), one entry an expert */
     const void* suh;        /* f16 [cols] */
     const void* suh1;       /* f16 [cols], gate_up only (the up half's input scales) */
     const void* svh;        /* f16 [rows] */

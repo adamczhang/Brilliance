@@ -71,8 +71,6 @@ ALLOW = {
     ('win/tests/CMakeLists.txt', 'win/tools/speedcard.py'): 'registered only if(EXISTS) beside the harness',
     ('win/tests/CMakeLists.txt', 'win/tools/speedcard_test.py'): 'registered only if(EXISTS) beside the harness',
     ('win/tests/serve_sandbox_test.ps1', 'win/profiles/red/'): 'Test-Path first; the public branch asserts the refusal',
-    ('win/serve.ps1', 'win/profiles/red/'): 'run-time fallback after Test-Path; never at build or test',
-    ('win/tools/serve-pipe.ps1', 'win/profiles/red/'): 'run-time fallback after Test-Path; never at build or test',
     ('win/tools/upstream_inventory.py', 'win/investigations/'): 'the private audit (UPSTREAMS.md, the private '
         'ledger); upstream_inventory_test skips it in the public snapshot, whose history lacks the pin',
     ('win/tools/docs_check.py', 'win/investigations/'): 'a pattern that refuses internal citations',

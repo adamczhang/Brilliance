@@ -1,8 +1,9 @@
-"""Desktop density: profile titles and families over the checkout's own profiles, the pipeline command,
-the shorter buttons and scan line, glossary marks beside their fields, and History's model titles and
-one-click load. Host only: no GPU, no network, no radiance process (launches are faked in the page)."""
+"""Profile labels, installed files, load controls and shared BetterBench settings.
+Host only. The browser fakes launches and benchmarks."""
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,10 +16,20 @@ from unittest.mock import patch
 
 WIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(WIN / "dashboard"))
-from catalog import Catalog, canonical_profile, fallback_title, family_and_variant  # noqa: E402
+from catalog import (FETCH, Catalog, Profile, canonical_profile, fallback_title, family_and_variant,
+                     versioned_local_dir)  # noqa: E402
+from engine.model_files import fetch_dest  # noqa: E402
 
 GIB = 1024 ** 3
 CHROME = os.getenv("BRILLIANCE_COMPOSER_TEST_CHROME")
+
+
+def isolated_profile_info(path, root):
+    """Read a built-in profile with its configured path redirected into a temporary store."""
+    source = path.read_text(encoding="utf-8-sig").replace("D:/models/hf/", root.as_posix() + "/hf/")
+    return Profile(path, "Muse Glimmer 1.5 30B", "Built-in", 26.68).info([root], WIN, source=source)
+
+
 CARDS = [{"bus": b, "name": "AMD Radeon AI PRO R9700", "bytes": int(31.86 * GIB), "integrated": False}
          for b in (3, 6, 9, 32)] + [{"bus": 33, "name": "AMD Radeon(TM) Graphics", "bytes": 2 * GIB, "integrated": True}]
 
@@ -49,6 +60,16 @@ class CatalogFamilyTests(unittest.TestCase):
         self.assertEqual(canonical_profile("experimental/hy4-2card-m300-batch2048"), "hy4-2card-m300-batch2048-legacy")
         self.assertEqual(canonical_profile("custom/other"), "custom/other")
 
+    def test_builtin_providers_and_extension_roles(self):
+        rows = {item["profile"]: item for item in self.items if item["source"] == "Built-in"}
+        self.assertEqual({item.get("provider") for item in rows.values()}, {"radiance", "ktq"})
+        self.assertNotIn("flashnext-coder-gguf-1card", rows)
+        self.assertEqual(rows["hy41-ktq-2card"]["provider"], "ktq")
+        self.assertEqual(rows["minicpm5-2b-1card"]["provider"], "radiance")
+        self.assertEqual(rows["qwen4-35b-1card-df2"]["optional_extensions"], ["qwen4"])
+        self.assertIn("looper", rows["flashnext-2card-looper"]["required_extensions"])
+        self.assertFalse(any("gguf-coder" in row["experimental_modes"] for row in rows.values()))
+
     def test_no_profile_shows_its_file_name(self):
         raw = [item["profile"] for item in self.items
                if item["title"] == item["profile"].split("/")[-1] and item["profile"] != "sandbox"]
@@ -65,6 +86,21 @@ class CatalogFamilyTests(unittest.TestCase):
         for family, rows in families.items():
             with self.subTest(family=family):
                 self.assertEqual([row for row, n in Counter(rows).items() if n > 1], [])
+
+    def test_stream_companions_keep_their_source_family_and_model(self):
+        by = {item["profile"]: item for item in self.items}
+        for path in (WIN / "profiles").rglob("*-stream.yaml"):
+            name = path.relative_to(WIN / "profiles").with_suffix("").as_posix()
+            with self.subTest(profile=name):
+                stream = by[name]
+                base = by[name.removesuffix("-stream")]
+                self.assertEqual(stream["stream_base"], base["profile"])
+                self.assertFalse(stream["recommended"])
+                for key in ("source", "family", "title", "gpus", "downloads"):
+                    self.assertEqual(stream[key], base[key], key)
+                self.assertEqual(stream["entries"][0]["configured"], base["entries"][0]["configured"])
+                self.assertEqual(stream["variant"], " · ".join(filter(None, (
+                    base["variant"], "Optional expert streaming"))))
 
     def test_mistral_family(self):
         rows = {item["profile"]: (item["title"], item.get("variant"))
@@ -92,6 +128,18 @@ class CatalogFamilyTests(unittest.TestCase):
                           "muse-glimmer-1.5-30b-ktq-v1-m555-dflash2.rad"))
         self.assertTrue(model["configured"].endswith("/" + download["file"]))
 
+    def test_glimmer_qad_is_a_separate_one_card_choice(self):
+        rows = {item["profile"]: item for item in self.items if item["family"] == "Muse Glimmer 1.5 30B"}
+        stem = "muse-glimmer-1.5-30b-qad-iq4r-1card"
+        item = rows[stem]
+        self.assertEqual((item["variant"], item["provider"], item["gpus"], item["download_gib"]),
+                         ("QAD · IQ4R", "radiance", 1, 18.97))
+        entry, = item["entries"]
+        download, = item["downloads"]
+        self.assertEqual(entry["id"], "muse-glimmer-1.5")
+        self.assertEqual(entry["defaults"], {"tp": "1", "max-model-len": "32768", "max-num-seqs": "1"})
+        self.assertEqual(entry["configured"], f"D:/models/hf/{download['repo']}/{download['file']}")
+
     def test_glimmer_m595_shared_download(self):
         rows = {item["profile"]: item for item in self.items if item["family"] == "Muse Glimmer 1.5 30B"}
         for cards in (1, 2):
@@ -104,6 +152,160 @@ class CatalogFamilyTests(unittest.TestCase):
                              ("ktquant/muse-glimmer-1.5-30b-ktq", "a2ace7fe31e40f991c7fb1d3c4606fa56e6c86c4",
                               "muse-glimmer-1.5-30b-ktq-v1-m595-dflash2.rad"))
             self.assertTrue(entry["configured"].endswith("/" + download["file"]))
+
+    def test_glimmer_m595_v23_additional_production_profiles(self):
+        rows = {item["profile"]: item for item in self.items}
+        repo = "ktquant/muse-glimmer-1.5-30b-ktq"
+        rev = "e2166990a64c2cd77a291304dcf4b59078b74210"
+        remote = "muse-glimmer-1.5-30b-ktq-v1-m595-dflash2.rad"
+        for card in (1, 2):
+            old = f"muse-glimmer-1.5-30b-ktq-{card}card-m595"
+            new = f"{old}-v23"
+            self.assertIn(old, rows)
+            self.assertIn(new, rows)
+            prev, item = rows[old], rows[new]
+            # v2.2 stays recommended; v2.3 is an additional, non-recommended choice.
+            self.assertTrue(prev["recommended"])
+            self.assertFalse(item["recommended"])
+            self.assertEqual((item["family"], item["title"]), ("Muse Glimmer 1.5 30B", "Muse Glimmer 1.5 30B"))
+            self.assertEqual((prev["variant"], item["variant"]), ("", "KTQ · M595 v2.3"))
+            self.assertEqual(item["gpus"], card)
+            self.assertEqual((prev["download_gib"], item["download_gib"]), (26.68, 26.68))
+            download, = item["downloads"]
+            self.assertEqual(download["kind"], "model")
+            self.assertEqual((download["repo"], download["revision"], download["file"]), (repo, rev, remote))
+            self.assertEqual(download["url"], f"https://huggingface.co/{repo}/tree/{rev}")
+            configured = item["entries"][0]["configured"].replace("\\", "/")
+            self.assertTrue(configured.endswith("/v2.3/" + remote), configured)
+            self.assertEqual(versioned_local_dir(download), "v2.3")
+            self.assertEqual(prev["entries"][0]["defaults"], item["entries"][0]["defaults"])
+            # Production settings only: the v2.3 YAML differs from v2.2 solely in the
+            # release header, fetch identity and nested model path (no scratch limits).
+            def settings(name):
+                text = (WIN / "profiles" / f"{name}.yaml").read_text(encoding="utf-8-sig")
+                return [line for line in text.splitlines()
+                        if line.startswith("    ") and not line.strip().startswith("model:")]
+            self.assertEqual(settings(new), settings(old))
+            text = (WIN / "profiles" / f"{new}.yaml").read_text(encoding="utf-8-sig")
+            self.assertIn("Requires radiance-ktq r0.7.9 minimum", text)
+            self.assertIn("28,646,641,664 bytes", text)
+            self.assertIn("SHA-256 a074ffba77df6706760271af22e193e408ae12b71141e629cb095c979df83270", text)
+            for limit in ("max-num-seqs: 8", "max-model-len: 1048576", "prefix-cache-mib: 4096",
+                          "checkpoint-slots: 32", "default-max-tokens: 16384"):
+                self.assertIn("    " + limit, text)
+
+    def test_glimmer_m595_same_filename_different_paths(self):
+        rows = {item["profile"]: item for item in self.items}
+        name = "muse-glimmer-1.5-30b-ktq-v1-m595-dflash2.rad"
+        old = rows["muse-glimmer-1.5-30b-ktq-2card-m595"]
+        new = rows["muse-glimmer-1.5-30b-ktq-2card-m595-v23"]
+        # The remote file is bare at both revisions; only the local v2.3 folder isolates the releases.
+        self.assertEqual(old["downloads"][0]["file"], name)
+        self.assertEqual(new["downloads"][0]["file"], name)
+        self.assertNotEqual(old["downloads"][0]["revision"], new["downloads"][0]["revision"])
+        self.assertIsNone(versioned_local_dir(old["downloads"][0]))
+        self.assertEqual(versioned_local_dir(new["downloads"][0]), "v2.3")
+        self.assertIsNone(versioned_local_dir({**new["downloads"][0], "revision": old["downloads"][0]["revision"]}))
+        self.assertIsNone(versioned_local_dir({**new["downloads"][0], "repo": "other/repo"}))
+        self.assertIsNone(versioned_local_dir({**new["downloads"][0], "file": "other.rad"}))
+        self.assertTrue(old["entries"][0]["configured"].endswith("/" + name))
+        self.assertTrue(new["entries"][0]["configured"].endswith("/v2.3/" + name))
+        self.assertNotEqual(old["entries"][0]["configured"], new["entries"][0]["configured"])
+        # With both releases on disk, each profile finds its own file (and byte count).
+        # Tiny fixtures plus a selective stat override: never allocate 26 GiB test files.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as user:
+            root = Path(user) / "store"
+            folder = root / "ktquant" / "muse-glimmer-1.5-30b-ktq"
+            (folder / "v2.3").mkdir(parents=True)
+            (folder / name).write_bytes(b"v22")
+            (folder / "v2.3" / name).write_bytes(b"v23")
+            sizes = {str(folder / name).casefold(): 28646588416,
+                     str(folder / "v2.3" / name).casefold(): 28646641664}
+            real_stat = Path.stat
+
+            class StubStat:
+                def __init__(self, real, size):
+                    self._real = real
+                    self.st_size = size
+
+                def __getattr__(self, key):
+                    return getattr(self._real, key)
+
+            def stat(self, *args, **kwargs):
+                result = real_stat(self, *args, **kwargs)
+                size = sizes.get(str(self).casefold())
+                return StubStat(result, size) if size is not None else result
+
+            with patch.object(Path, "stat", stat):
+                for card in (1, 2):
+                    for suffix, expected, size in (("", folder / name, 28646588416),
+                                                   ("-v23", folder / "v2.3" / name, 28646641664)):
+                        filename = f"muse-glimmer-1.5-30b-ktq-{card}card-m595{suffix}.yaml"
+                        info = isolated_profile_info(WIN / "profiles" / filename, root)
+                        entry = info["entries"][0]
+                        self.assertEqual(Path(entry["detected"]), expected, filename)
+                        self.assertEqual(entry["detected_bytes"], size, filename)
+                        self.assertEqual(info["download_gib"], 26.68, filename)
+
+    def test_glimmer_m595_v23_does_not_match_loose_v22_file(self):
+        name = "muse-glimmer-1.5-30b-ktq-v1-m595-dflash2.rad"
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as user:
+            root = Path(user) / "store"
+            repo_folder = root / "ktquant" / "muse-glimmer-1.5-30b-ktq"
+            repo_folder.mkdir(parents=True)
+            (root / name).write_bytes(b"v22")
+            (repo_folder / name).write_bytes(b"v22")
+            for card in (1, 2):
+                v23 = isolated_profile_info(
+                    WIN / "profiles" / f"muse-glimmer-1.5-30b-ktq-{card}card-m595-v23.yaml", root)
+                self.assertIsNone(v23["entries"][0]["detected"])
+                v22 = isolated_profile_info(
+                    WIN / "profiles" / f"muse-glimmer-1.5-30b-ktq-{card}card-m595.yaml", root)
+                self.assertEqual(Path(v22["entries"][0]["detected"]), repo_folder / name)
+
+    def test_fetch_v23_remote_and_cli_mapping(self):
+        line = ("# brilliance-fetch: ktquant/muse-glimmer-1.5-30b-ktq "
+                "e2166990a64c2cd77a291304dcf4b59078b74210 "
+                "muse-glimmer-1.5-30b-ktq-v1-m595-dflash2.rad")
+        match = FETCH.fullmatch(line)
+        self.assertIsNotNone(match)
+        self.assertEqual((match.group(2), match.group(3), match.group(4), match.group(5)),
+                         ("ktquant/muse-glimmer-1.5-30b-ktq", "e2166990a64c2cd77a291304dcf4b59078b74210",
+                          "muse-glimmer-1.5-30b-ktq-v1-m595-dflash2.rad", None))
+        # Use the launcher's strict, offline lookup in a schema-1 package. The two
+        # revisions have the same remote filename and must never overwrite one another.
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            catalog = root / "libexec/brilliance/model-catalog.json"
+            components = root / "engine/components.py"
+            catalog.parent.mkdir(parents=True)
+            components.parent.mkdir()
+            shutil.copyfile(WIN / "libexec/model-catalog.json", catalog)
+            shutil.copyfile(WIN / "engine/components.py", components)
+            repo, revision, name = match.group(2, 3, 4)
+
+            def lookup(rev=revision):
+                return fetch_dest(root, root / "store", repo, rev, name, strict=True)
+
+            v23 = lookup()
+            v22 = lookup("a2ace7fe31e40f991c7fb1d3c4606fa56e6c86c4")
+            self.assertEqual(v23.catalog["local_dir"], "v2.3")
+            self.assertEqual(v23.catalog["bytes"], 28646641664)
+            self.assertEqual(v23.catalog["sha256"],
+                             "a074ffba77df6706760271af22e193e408ae12b71141e629cb095c979df83270")
+            self.assertEqual(v23.catalog["min_ktq"], "r0.7.9")
+            self.assertEqual(v22.dest, root / "store" / repo)
+            self.assertEqual(v23.dest, v22.dest / "v2.3")
+            self.assertEqual(v23.path, v23.dest / name)
+            self.assertNotEqual(v22.path, v23.path)
+            catalog.write_text("not json", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "catalog is missing or invalid"):
+                lookup()
+            catalog.unlink()
+            with self.assertRaisesRegex(ValueError, "catalog is missing or invalid"):
+                lookup()
+            components.unlink()
+            self.assertEqual(lookup().dest, v23.dest)  # legacy packages use bundled metadata
 
     def test_pruned_flash_and_deepseek_v2(self):
         by = {row["profile"]: row for row in self.items}
@@ -121,6 +323,10 @@ class CatalogFamilyTests(unittest.TestCase):
     def test_16gb_and_pipeline_variants(self):
         by = {item["profile"]: item for item in self.items}
         self.assertEqual(by["qwen4-35b-1card-16g"]["variant"], "16 GB cards")
+        alternate = by["qwen4-35b-1card-16g-brad"]
+        self.assertEqual(alternate["variant"], "16 GB cards · 15 GiB GPU budget")
+        self.assertFalse(alternate["recommended"])
+        self.assertEqual(alternate["downloads"], by["qwen4-35b-1card-16g"]["downloads"])
         self.assertEqual(by["qwen4-35b-1card-df2"]["variant"], "")
         self.assertEqual(by["qwen4-35b-pp2tp2"]["variant"], "PP2xTP2 pipeline")
 
@@ -255,7 +461,7 @@ class DensityBrowserTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         app = Dashboard(SimpleNamespace(desktop=True, user_dir=root / "user", state_dir=root / "runs", observe=None,
-                                        engine_port=0, port=1, exe=None, goose=None, model_dir=[]))
+                                        engine_port=0, port=1, exe=None, upi=None, model_dir=[]))
         self.addCleanup(app.chat.shutdown)
         server = Server(0, app)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -270,11 +476,11 @@ class DensityBrowserTests(unittest.TestCase):
         print(call.stderr, file=sys.stderr)
         self.assertEqual(call.returncode, 0, call.stdout + call.stderr)
         report = json.loads(call.stdout.strip().splitlines()[-1])
-        self.assertIn("local-preset", report["results"])
-        self.assertIn("benchmark-patches", report["results"])
-        self.assertIn("reload", report["results"])
-        self.assertIn("shared-selection", report["results"])
-        self.assertEqual(len(report["results"]), 11, report)
+        self.assertCountEqual(report["results"], [
+            "installed-files", "short-buttons", "model-providers", "benchmark-patches",
+            "scan-line", "glossary-inline", "local-preset", "expert-settings", "reload", "shared-selection",
+            "visual-polish",
+        ])
         # Nothing was downloaded or started by the server.
         self.assertEqual(app.stage, "idle")
         self.assertFalse((root / "store").exists())

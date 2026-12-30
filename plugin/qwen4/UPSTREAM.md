@@ -4,12 +4,15 @@
 
 Source revision `7ccd5c4f8c1443404ada20cecf75f5e9c3b86052`. Updated the mapped hyper-connection kernel with Windows 64-bit indices. Regenerated the 23 private rows from the 2.10 stock table. Changes to the fork's engine and other stock libraries are outside this overlay.
 
-The current Windows SDK uses epoch 2 and Radiance ABI 53.
+## Radiance 2.14 integration
+
+Qwen4 keeps the fork's single `r4d_hc_bf16.hip` with its own tiled kernels. The stock split
+header and tiled unit stay out of this overlay. Both private int8 GEMM prefill launchers use
+a flat grid because the shared `r4d_gemm_8a8_prefill.h` tile now reads only `blockIdx.x`.
+
+Rebuild Windows plugins with the matching [Brilliance SDK ABI 2](../../win/PLUGINS.md) on Radiance ABI 54.
 
 ## Prior port notes
-
-The source pin below describes upstream, not DLL compatibility. Rebuild Windows plugins with
-the matching [Brilliance SDK ABI 2](../../win/PLUGINS.md) on Radiance ABI 53.
 
 Brilliance's port of Code000-211's Qwen4-35B-A3B work for RDNA4, kept as the fork keeps it so the next
 commit of the fork can be taken as a near drop-in (`win/PLUGINS.md`, section 5, "Rules for a new port").
@@ -47,7 +50,7 @@ commit of the fork can be taken as a near drop-in (`win/PLUGINS.md`, section 5, 
   31 files (+2213/-317).
 - **Base:** `67b9bd4f812dde6bc8bd355c4227886d4f1fcc94`, "base Radiance 2.9.0". Its tree (`fca1afa9`) is
   the tree of upstream `acd90986`, which is an ancestor of Brilliance's `main`.
-- **Radiance version and ABI:** 2.9.0, `RAD_ABI_VERSION` 50, the same as Brilliance.
+- **Radiance version and ABI:** 2.9.0, `RAD_ABI_VERSION` 50 at the original port.
 
 ## What this folder holds
 

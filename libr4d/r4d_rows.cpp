@@ -25,6 +25,9 @@
 #include "r4d_plugin.h"
 #include "r4d_log.h"   /* Brilliance */
 #include "r4d_attn_gqa3.h"
+#ifdef R4D_HAVE_MUSE_QAD
+#include "r4d_muse_qad.h"
+#endif
 #include "rad_op_schemas.h"
 #include "rad_abi_layout.h"
 #include "rad_row_macros.h"
@@ -722,6 +725,18 @@ static const RadConstraint cAttnDecodeH128Gqa8wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+/* Muse Glimmer's sliding-window layers at decode and verify heights: head_dim 128, 16 queries per kv
+ * head (32 over 2), window 2048 (r4d_attn_paged_h128_gqa16w.hip). Decode is q_len <= 16 (q_len*gqa
+ * <= 256, sixteen waves: a DFlash2 verify of 15 drafts); longer queries stay on the windowed kernel
+ * (attn_window_h128_gqa16_*, R4D_PRIO_ATTN_WINDOW), which these rows rank above. */
+static const RadConstraint cAttnDecodeH128Gqa16wI8[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH128Gqa16wBf16[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
 /* Head_dim 128, 3 queries per kv head (NemoChonk DFlash2: 24 over 8, 4x sliding 4096 + 1x full).
  * Decode covers q_len * 3 <= 64 (q_len <= 21); window >= 0 covers both sliding and full layers. */
 static const RadConstraint cAttnDecodeH128Gqa3I8[] = {
@@ -1381,6 +1396,7 @@ static const RadConstraint cGdnChunkScan[] = {
 };
 static const RadConstraint cGdnKktSolve[] = {
     C_EQ("head_k", 128), C_EQ("chunk", 64),
+    C_IN("head_ratio", "1 2 3 4 6 8"),      /* the instances the launch has (KK_LAUNCH) */
 };
 static const RadConstraint cGdnRecurrentUpdate[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128),
@@ -2260,6 +2276,10 @@ static const RadConstraint cDequantFp8[] = {
 static const RadConstraint cQuantActFp8G32[] = {
     C_DIV("n", 32), C_EQ("group", 32), C_IN("dtype", "bf16"),
 };
+/* had_rotate (r4d_had_rotate.hip): the block widths r4d_fwht_wave is instantiated at. */
+static const RadConstraint cHadRotate[] = {
+    C_IN("block", "128 256 512 1024"), C_DIV("n", 128), C_IN("dtype", "bf16"),
+};
 /* The rotated form needs n divisible by the group, not just by 4: a rotation block cannot
  * straddle the end of a row (a zero-padded ragged tail would mix real values and padding in one
  * butterfly, matching no rotated weight block). */
@@ -2957,6 +2977,12 @@ static const RadConstraint cSampleCand[] = { C_GE("n_cand", 1), C_LE("n_cand", 4
 static const RadConstraint cSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1), C_LE("k", 64) };
 /* The activation width the column loop vectorises over; M is unbounded -- the kernel chunks rows. */
 static const RadConstraint cLogitsGemm[] = { C_DIV("n_embd", 8), C_IN("dtype", "bf16") };
+#ifdef R4D_HAVE_MUSE_QAD
+static const RadConstraint cMuseQad[] = {
+    C_EQ("n_embd", r4d_muse_qad::cols), C_IN("dtype", "bf16"),
+    C_GE("n_vocab", 1), C_LE("n_vocab", r4d_muse_qad::max_rows), C_GE("M", 1)
+};
+#endif
 static const RadConstraint cLogitsGemmWmma[] = { C_GE("M", 17), C_LE("M", 64), C_DIV("n_embd", 16),
                                                  C_IN("dtype", "bf16") };
 static const RadConstraint cLogitsGemmCols[] = { C_IN("n_embd", "256 4096 5120"),
@@ -3311,7 +3337,7 @@ ROW_DEV_NOTUNE("embed_attn_h64_bf16", "embed_attn", "attn",
     "bf16",
     50, cNemotronAttn64, r4d_rad_embed_attn, r4d_nemotron_scratch),
 ROW_DEV_NOTUNE("embed_attn_h128_bf16", "embed_attn", "attn",
-    "Three-pass BF16 eager whole-segment attention",
+    "1-pass BF16/F16 WMMA FlashAttention (three-pass scalar fallback for unaligned pitches)",
     "head_dim 128, pitched active rows",
     "bf16",
     50, cNemotronAttn128, r4d_rad_embed_attn, r4d_nemotron_scratch),
@@ -3622,6 +3648,22 @@ ROW_DEV_NOTUNE("kv_store_streamed_fp8ds", "kv_store_streamed", "attn",
  * kv_store_bf16 writes them. */
 
 
+#ifdef R4D_HAVE_MUSE_QAD
+ROW_DEV_NOTUNE("embed_lookup_muse_qad256", "embed_lookup", "vocab",
+    "gather the rank's Muse QAD256 rows, writing zero for non-local token IDs",
+    "6656 columns, one FP16 scale and fractional offset per 256 columns",
+    "low nibble first, BF16((U4 + offset) * scale)",
+    R4D_PRIO_ONLY, cMuseQad, r4d_rad_muse_qad_embed, nullptr,
+    r4d_rad_layout_muse_qad, r4d_rad_relayout_muse_qad, nullptr, r4d_rad_unrelayout_muse_qad),
+
+ROW_DEV_NOTUNE("logits_gemm_muse_qad256", "logits_gemm", "vocab",
+    "project onto the rank's Muse QAD256 vocabulary rows",
+    "6656 columns, one FP16 scale and fractional offset per 256 columns",
+    "BF16 input and BF16((U4 + offset) * scale) weights, F32 accumulation and logits",
+    R4D_PRIO_LOGITS_8BIT, cMuseQad, r4d_rad_muse_qad_logits, nullptr,
+    r4d_rad_layout_muse_qad, r4d_rad_relayout_muse_qad, nullptr, r4d_rad_unrelayout_muse_qad),
+#endif
+
 ROW_DEV_NOTUNE("logits_gemm_bf16", "logits_gemm", "vocab",
     "the lm_head projection: C[M, n_vocab] f32 = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T",
     "any M and any vocabulary; n_embd a multiple of 8. One workgroup a vocabulary column",
@@ -3806,6 +3848,18 @@ ROW_DEV("attn_decode_h128_gqa8w_bf16kv", "attn_paged", "attn",
     "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 128, window >= 1 from the launch argument",
     D_7,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa8wBf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8w_bf16, r4d_rad_attn_decode_h128_gqa8w_scratch, nullptr, nullptr, r4d_shape_attn_paged),
+
+ROW_DEV("attn_decode_h128_gqa16w_i8", "attn_paged", "attn",
+    D_20,
+    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 256, window >= 1 from the launch argument",
+    D_1,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa16wI8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16w_i8, r4d_rad_attn_decode_h128_gqa16w_i8_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_decode_h128_gqa16w_bf16kv", "attn_paged", "attn",
+    D_20,
+    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 256, window >= 1 from the launch argument",
+    D_7,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa16wBf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16w_bf16, r4d_rad_attn_decode_h128_gqa16w_scratch, nullptr, nullptr, r4d_shape_attn_paged),
 
 { "attn_prefill_h128_gqa3_i8", "attn_paged", "attn",
   "paged causal attention (full or sliding window), query-tiled (prefill / chunked prefill)",
@@ -5056,7 +5110,7 @@ ROW_DEV_NOTUNE("gdp_chunk_k128_c64_bf16", "gdp_chunk", "gdn",
 
 ROW_DEV_NOTUNE("gdn_kkt_solve_k128_c64_bf16", "gdn_kkt_solve", "gdn",
     "gdn chunk preamble: A = (I + strict_lower(diag(beta) K K^T e^dg))^-1, gram never in HBM",
-    "head_k 128, chunk 64, varlen; one gram per k head, applied to every v head of the group",
+    "head_k 128, chunk 64, 1, 2, 3, 4, 6 or 8 v heads a k head, varlen; one gram per k head, applied to every v head of the group",
     "bf16 k and A out, fp32 beta / gate / gram / inverse",
     R4D_PRIO_ONLY, cGdnKktSolve, r4d_rad_gdn_kkt_solve),
 
@@ -5677,6 +5731,12 @@ ROW_DEV_NOTUNE("relu2_clamped_had_quant_i8g", "relu2_clamped_had_quant_i8g", "qu
     "bf16 in, int8 codes + f32 scale per (row, 128 columns), optional unrotated bf16 out; matches relu2_clamped + had_quant_act_i8g",
     R4D_PRIO_ONLY, cHadQuantActFp8, r4d_rad_relu2_clamped_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_relu2_clamped_had_quant_i8g),
 
+ROW_DEV_NOTUNE("relu2_clamped_had_quant_iq8r", "relu2_clamped_had_quant_i8g", "quant",
+    "relu2_clamped_had_quant_i8g at IQ8R's 256-column scale group (each 128-column half rotated independently, one int8 scale per pair)",
+    "n a multiple of 256 and group 256; one wave32 per 256-column group, zero LDS, flat grid-stride over (row, group_256)",
+    "bf16 in, int8 codes + f32 scale per (row, 256 columns), optional unrotated bf16 out; matches relu2_clamped + had_quant_act_i8g(group=256)",
+    R4D_PRIO_ONLY, cHadQuantActIq8r, r4d_rad_relu2_clamped_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_relu2_clamped_had_quant_i8g),
+
 #ifndef BRL_NEMOCHONK_PLUGIN /* Brilliance: the nano_r4d plugin claims this op on Windows */
 ROW_DEV_NOTUNE("wres_read_bf16", "wres_read", "norm",
     "NemoChonk's wide-residual read port: y = sum_k round(sigmoid(r_k)) s_k over the packed streams, f32 sum in stream order, one rounding",
@@ -5959,6 +6019,12 @@ ROW_DEV_NOTUNE("had_quant_act_iq8r", "had_quant_act_i8g", "quant",
     "n a multiple of 256 and group 256",
     "bf16 in, int8 out in PLAIN ROW-MAJOR order with an f32 scale of amax/127 per (row, 256 columns); the factor of 128 is left to the weight's stored scale",
     R4D_PRIO_ONLY, cHadQuantActIq8r, r4d_rad_had_quant_act_i8g),
+
+ROW_DEV_NOTUNE("had_rotate_bf16", "had_rotate", "quant",
+    "the orthonormal Walsh-Hadamard rotation of prism-ml's basis, the signs before it (or after it, inverse); libref's bits",
+    "any M; block 128/256/512/1024 dividing n; a wave a (row, block), r4d_fwht_wave in registers; y may be x",
+    "bf16 x and y, each [rows..., n] or a per-head [rows, heads, n / heads] at any row pitch (r4d_had_rotate.h), i8 signs, f32 inside",
+    R4D_PRIO_ONLY, cHadRotate, r4d_rad_had_rotate, nullptr, nullptr, nullptr, r4d_shape_had_rotate),
 
 ROW_DEV_NOTUNE("dflash_conv_had_quant_i8g_bf16", "dflash_conv_had_quant_i8g", "dflash",
     "fused DFlash2 prepare conv, 128-wide FWHT and symmetric int8 activation quantisation",
@@ -7122,6 +7188,9 @@ extern "C" int rad_kernel_chain(int i) {
     }
     static const char* const kChained[] = {
         "gemm_w4a8_nt_m64", "qkv_norm_rope_bf16",
+        /* the four-bit asymmetric weight's decode GEMM (a Glimmer or Gemma a4 trunk, HYV3's w4),
+         * as one launch of up to 32 rows */
+        "gemm_w4a16_asym_nt_m64",
         "qkv_norm_rope_kv_store_i8", "qkv_norm_rope_kv_store_bf16",
         /* the split-KV decode and its merge (r4d_decode_launch_win); their prefill kernel stays
          * plain, and the backend chains only the kernels named r4dchain* */
@@ -7203,7 +7272,7 @@ extern "C" int rad_kernel_chain(int i) {
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
         "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
         "hc_read_e4m3", "hc_write_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
-        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g", "gated_quant_fp8_g32",
+        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_quant_fp8", "gated_had_quant_i8g", "gate_had_quant_i8g", "gated_quant_fp8_g32",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and their tree verify forms (TREE instances, the same launch shape) */
         "gdn_conv_recurrent_update_tree_k128_v128_bf16",
@@ -7255,6 +7324,7 @@ extern "C" int rad_kernel_chain(int i) {
         "hc_enter_bf16", "rope_table_f32",
         "add_bf16", "mul_bf16",
         "relu2_clamped_bf16", "relu2_clamped_quant_fp8_g32", "relu2_clamped_had_quant_i8g",
+        "relu2_clamped_had_quant_iq8r",
         "wres_read_bf16", "wres_read_had_quant_i8g", "wres_read_had_quant_i8g_dual",
         "wres_read_had_quant_iq8r", "wres_read_had_quant_iq8r_dual",
         "gdp_gate_norm_had_quant_i8g", "wres_write_bf16",
@@ -7284,6 +7354,8 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_window_h128_gqa1_bf16kv", "attn_window_h128_gqa1_i8kv",
         "attn_window_h128_gqa16_bf16kv", "attn_window_h128_gqa16_i8kv",
         "attn_decode_h128_gqa16_bf16kv", "attn_decode_h128_gqa16_i8",
+        /* ...and the sliding layers' decode and verify at the same geometry (Muse Glimmer) */
+        "attn_decode_h128_gqa16w_bf16kv", "attn_decode_h128_gqa16w_i8",
         "attn_qrow_h128_gqa1_bf16kv", "attn_qrow_h128_gqa1_i8kv",
         /* the routed experts' rows summed back to token order, where that is one launch. The gated
          * delta net's convolution and recurrent update as two ops (the plain-bf16 plugins) have

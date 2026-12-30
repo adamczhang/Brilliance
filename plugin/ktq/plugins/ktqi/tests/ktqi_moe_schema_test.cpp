@@ -109,7 +109,7 @@ int main() {
     }
     const RadOpSchema* drg = ktqi_moe_dnrkg_schema();
     if (!drg || std::strcmp(drg->op, "moe_ktq_down_ragged_gather") != 0 ||
-        drg->n_params != 12 || drg->n_operands != KTQI_DNRKG_N_OPD) {
+        drg->n_params != 13 || drg->n_operands != KTQI_DNRKG_N_OPD) {
         std::printf("FAIL: moe_ktq_down_ragged_gather schema count mismatch\n");
         ++fails;
     } else {
@@ -122,6 +122,12 @@ int main() {
                 std::printf("FAIL: moe_ktq_down_ragged_gather param %d mismatch\n", i);
                 ++fails;
             }
+        }
+        if (std::strcmp(drg->params[12].key, "codebook") != 0 ||
+            drg->params[12].type != RAD_P_STR ||
+            drg->params[12].required != RAD_OPTIONAL) {
+            std::printf("FAIL: moe_ktq_down_ragged_gather param 12 (codebook) mismatch\n");
+            ++fails;
         }
         static const char* const want_o[KTQI_DNRKG_N_OPD] = {
             "x", "sorted", "off", "ew",

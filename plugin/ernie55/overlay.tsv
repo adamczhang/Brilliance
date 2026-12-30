@@ -34,6 +34,8 @@ base	libr4d/r4d_gemm_bf16_nt_tiled.hip	Shared device unit
 base	libr4d/r4d_gemm_fp8a8.hip	Shared device unit
 base	libr4d/r4d_gram_accum.hip	Shared device unit
 base	libr4d/r4d_hc_bf16.hip	Shared device unit
+base	libr4d/r4d_hc_bf16_common.h	Shared declarations for both hyper-connection units
+base	libr4d/r4d_hc_bf16_tiled.hip	Tiled hyper-connection and MTP launchers used by r4d_hc_bf16
 base	libr4d/r4d_hc_fp8.h	Transitive header
 base	libr4d/r4d_hsimd.cpp	Host SIMD
 base	libr4d/r4d_hsimd.h	Transitive header

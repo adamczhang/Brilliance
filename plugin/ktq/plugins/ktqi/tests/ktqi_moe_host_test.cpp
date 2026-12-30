@@ -189,7 +189,7 @@ static void test_refusals() {
 //    (so token 0's sorted[] position moves within the run; a position-sensitive order would show).
 //    The reference computes a row from its own operands in a fixed order: every token-0 slot's h and
 //    y are bit-identical between the two passes (max |d| = 0). The dense op has no host row to check
-//    -- its rows are RAD_DOMAIN_DEVICE (plugin/ktqi/rows.c:142-165) -- so the dense half of the task
+//    -- its rows are RAD_DOMAIN_DEVICE (plugins/ktqi/rows.c) -- so the dense half of the task
 //    is decided on the card: KTQI_DEC_DOT=0 pins T = 1 to the WMMA form, KTQI_MAD_GEMV=0 to nt_pass.
 static void test_m_axis(int m) {
     const int64_t ne = 5, k = 2, W = 128, D = 256;
@@ -253,7 +253,7 @@ static void test_m_axis(int m) {
 }
 
 // E  the clip of the gated product (`limit`, the shared stock schema). The gate is clipped above and the up side on both
-//    sides BEFORE the activation, as `swiglu_clamped` does (radiance:docs/OPS.md:267-270, libref/ref_glm.cpp:157-175). One case
+//    sides BEFORE the activation, as `swiglu_clamped` does (radiance docs/OPS.md, libref/ref_glm.cpp). One case
 //    a rate runs twice: without the key, and with a limit; the key at 0 must give the first run's bits. The limit is
 //    half the largest |gate| the oracle measured in that case, so the clip bites in every case: measured here
 //    max |gate| is 56.4 at rate 4 and 47.8 at rate 2.5 (the printed line carries the number), so Hy4's own value of 10
@@ -911,6 +911,111 @@ static void test_ragged() {
     std::printf("K ragged: 2 chunks x 3 experts (W_e in {128,256,384}, m_up=32/m_dn=40, limit=16, h_rot=0/1, pitched h=512) == std bit-for-bit\n");
 }
 
+static void test_gather_refs() {
+    /* L: host reference rows for moe_ktq_down_gather and moe_ktq_down_ragged_gather vs
+     * moe_ktq_down / moe_ktq_down_ragged + host gather + shared + HyperConn. */
+    const int64_t ne = 4, k = 2, D = 128, W = 128, M = 3;
+    const int64_t T = M * k;
+    Case c = make_case(48, W, D, ne, k, M, 1, 1, 0, 0, 0);
+    std::vector<uint16_t> h((size_t)(T * W)), y_dn((size_t)(T * D));
+    HostOp o_gu, o_dn;
+    build_op(c, KTQI_MOE_GATE_UP, false, false, mat_t(c.a.data(), RAD_BF16, M, D), mat_t(h.data(), RAD_F16, T, W), &o_gu);
+    RadArgs agu = args_of(o_gu);
+    if (ktqi_moe_ref_gate_up(&agu, nullptr) != RAD_OK) { fail("L: gate_up ref failed"); return; }
+    build_op(c, KTQI_MOE_DOWN, false, false, mat_t(h.data(), RAD_F16, T, W), mat_t(y_dn.data(), RAD_BF16, T, D), &o_dn);
+    RadArgs adn = args_of(o_dn);
+    if (ktqi_moe_ref_down(&adn, nullptr) != RAD_OK) { fail("L: down ref failed"); return; }
+
+    std::vector<float> ew((size_t)(M * k), 0.35f);
+    std::vector<uint16_t> sh((size_t)(M * D)), sg((size_t)M), inj((size_t)(M * 2)), hc_in((size_t)(M * 2 * D));
+    for (auto& v : sh) v = f2bf(0.25f * rndn());
+    for (auto& v : sg) v = f2bf(rndn());
+    for (auto& v : inj) v = f2bf(0.3f * rndn());
+    for (auto& v : hc_in) v = f2bf(0.2f * rndn());
+    std::vector<uint16_t> hc_dng = hc_in, y_dng((size_t)(M * D), 0);
+
+    std::vector<RadParam> pdng = o_dn.p;
+    pdng.push_back(RAD_INT("hc", 2));
+    pdng.push_back(RAD_STR("act", "sigmoid"));
+    RadTensor tdng[KTQI_DNG_N_OPD] = {};
+    tdng[KTQI_DNG_H] = mat_t(h.data(), RAD_F16, T, W);
+    tdng[KTQI_DNG_RECORD] = o_dn.t[KTQI_DN_RECORD];
+    tdng[KTQI_DNG_SUH] = o_dn.t[KTQI_DN_SUH];
+    tdng[KTQI_DNG_SVH] = o_dn.t[KTQI_DN_SVH];
+    tdng[KTQI_DNG_SORTED] = o_dn.t[KTQI_DN_SORTED];
+    tdng[KTQI_DNG_OFFSET] = o_dn.t[KTQI_DN_OFFSET];
+    tdng[KTQI_DNG_RECORD_ODD] = o_dn.t[KTQI_DN_RECORD_ODD];
+    tdng[KTQI_DNG_SUH_ODD] = o_dn.t[KTQI_DN_SUH_ODD];
+    tdng[KTQI_DNG_SVH_ODD] = o_dn.t[KTQI_DN_SVH_ODD];
+    tdng[KTQI_DNG_EW] = mat_t(ew.data(), RAD_F32, M, k);
+    tdng[KTQI_DNG_Y] = mat_t(y_dng.data(), RAD_BF16, M, D);
+    tdng[KTQI_DNG_SH] = mat_t(sh.data(), RAD_BF16, M, D);
+    tdng[KTQI_DNG_SG] = vec_t(sg.data(), RAD_BF16, M);
+    tdng[KTQI_DNG_INJ] = mat_t(inj.data(), RAD_BF16, M, 2);
+    tdng[KTQI_DNG_HC_H] = mat_t(hc_dng.data(), RAD_BF16, M, 2 * D);
+    RadArgs adng{}; adng.p = pdng.data(); adng.n_p = (int)pdng.size(); adng.t = tdng; adng.n_t = KTQI_DNG_N_OPD;
+    if (ktqi_moe_ref_dng(&adng, nullptr) != RAD_OK) { fail("L: ref_dng failed"); return; }
+
+    /* Compare y_dng against ref_down + host gather + shared */
+    double max_err = 0.0, max_ref = 0.0;
+    for (int64_t tok = 0; tok < M; ++tok) {
+        const float gate = 1.0f / (1.0f + std::exp(-bf2f(sg[(size_t)tok])));
+        for (int64_t col = 0; col < D; ++col) {
+            float sum = 0.0f;
+            for (int64_t r = c.rt.off[0]; r < c.rt.off[(size_t)ne]; ++r) {
+                const int32_t sl = c.rt.sorted[(size_t)r];
+                if (sl >= 0 && sl / k == tok) sum += 0.35f * bf2f(y_dn[(size_t)(r * D + col)]);
+            }
+            const float p = bf2f(f2bf(bf2f(sh[(size_t)(tok * D + col)]) * gate));
+            const float want = bf2f(f2bf(p + bf2f(f2bf(sum))));
+            const float got = bf2f(y_dng[(size_t)(tok * D + col)]);
+            max_err = std::max(max_err, (double)std::fabs(want - got));
+            max_ref = std::max(max_ref, (double)std::fabs(want));
+        }
+    }
+    if (max_ref == 0.0 || max_err > max_ref / 64.0) { fail("L: ref_dng mismatch vs ref_down gather"); return; }
+
+    /* Ragged down_gather ref against ragged down */
+    std::vector<int32_t> widths((size_t)ne, (int32_t)W);
+    std::vector<const Expert*> ed_ptrs((size_t)ne);
+    for (int64_t e = 0; e < ne; ++e) ed_ptrs[(size_t)e] = &c.dn[(size_t)e];
+    RkBlobBuf rk_dn = pack_rk_chunk_test(0, D, 48, widths, ed_ptrs);
+    RadTensor rk_dn_t{};
+    rk_dn_t.data = rk_dn.ptr;
+    rk_dn_t.dtype = RAD_U32;
+    rk_dn_t.rank = 3;
+    rk_dn_t.shape[0] = rk_dn.shape[0];
+    rk_dn_t.shape[1] = rk_dn.shape[1];
+    rk_dn_t.shape[2] = rk_dn.shape[2];
+    rk_dn_t.stride[2] = 1;
+    rk_dn_t.stride[1] = rk_dn.shape[2];
+    rk_dn_t.stride[0] = rk_dn.shape[1] * rk_dn.shape[2];
+    std::vector<uint16_t> hc_rkg = hc_in, y_rkg((size_t)(M * D), 0);
+    RadParam prkg[] = {
+        RAD_INT("n_expert", ne), RAD_INT("n_chunks", 1), RAD_INT("chunk_exp", ne),
+        RAD_INT("top_k", k), RAD_INT("K", W), RAD_INT("N", D), RAD_INT("m", 48),
+        RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1), RAD_INT("hc_n", 2),
+        RAD_INT("gated", 1), RAD_INT("M", M)
+    };
+    RadTensor trkg[KTQI_DNRKG_N_OPD] = {};
+    trkg[KTQI_DNRKG_X] = mat_t(h.data(), RAD_F16, T, W);
+    trkg[KTQI_DNRKG_SORTED] = o_dn.t[KTQI_DN_SORTED];
+    trkg[KTQI_DNRKG_OFF] = o_dn.t[KTQI_DN_OFFSET];
+    trkg[KTQI_DNRKG_EW] = mat_t(ew.data(), RAD_F32, M, k);
+    trkg[KTQI_DNRKG_DN0] = rk_dn_t;
+    trkg[KTQI_DNRKG_SOUT] = mat_t(sh.data(), RAD_BF16, M, D);
+    trkg[KTQI_DNRKG_SGATE] = vec_t(sg.data(), RAD_BF16, M);
+    trkg[KTQI_DNRKG_HC_INJ] = mat_t(inj.data(), RAD_BF16, M, 2);
+    trkg[KTQI_DNRKG_Y] = mat_t(y_rkg.data(), RAD_BF16, M, D);
+    trkg[KTQI_DNRKG_HC_H] = mat_t(hc_rkg.data(), RAD_BF16, M, 2 * D);
+    RadArgs arkg{}; arkg.p = prkg; arkg.n_p = 12; arkg.t = trkg; arkg.n_t = KTQI_DNRKG_N_OPD;
+    if (ktqi_moe_ref_dnrkg(&arkg, nullptr) != RAD_OK) { fail("L: ref_dnrkg failed"); return; }
+    if (y_rkg != y_dng || hc_rkg != hc_dng) { fail("L: ref_dnrkg != ref_dng bit-for-bit"); return; }
+    prkg[7] = RAD_STR("codebook", "cub");
+    if (ktqi_moe_ref_dnrkg(&arkg, nullptr) != RAD_E_DTYPE) { fail("L: ref_dnrkg codebook cub -> DTYPE"); return; }
+    std::printf("L gather refs: ref_dng and ref_dnrkg match ref_down + shared + HyperConn bit-for-bit\n");
+}
+
 int main() {
     double worst[2] = {0, 0};
     const int rates[] = {32, 48, 64, 80, 96, 40, 66, 8, 122};   /* K 2, 3, 4, 5, 6, 2.5, 4.125, 0.5, 7.625 */
@@ -946,6 +1051,7 @@ int main() {
                 nu, up_worst[0], up_worst[1]);
     test_cohorts();
     test_ragged();
+    test_gather_refs();
     std::printf(FAILS ? "FAIL (%d)\n" : "PASS\n", FAILS);
     return FAILS ? 1 : 0;
 }

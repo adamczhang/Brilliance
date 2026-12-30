@@ -33,7 +33,7 @@
  *       --offload-arch=gfx1100 -lamdhip64 -ldl -o r3d_sample_topk_ab
  */
 #include "device_test_util.h"
-#include "plugin_loader.h"
+#include "r3d_test_target.h"
 #include "rad_sample.h"
 
 #include <algorithm>
@@ -419,10 +419,10 @@ void run_case(const Case& cs, const Lib& newlib, const Lib* oldlib) {
     }
 }
 
-int device_is_gfx1100() {
+bool device_matches_build() {
     hipDeviceProp_t p{};
-    if (hipGetDeviceProperties(&p, 0) != hipSuccess) return 0;
-    return std::strncmp(p.gcnArchName, "gfx1100", 7) == 0;
+    if (hipGetDeviceProperties(&p, 0) != hipSuccess) return false;
+    return r3d_test_target(p.gcnArchName);
 }
 
 }  /* namespace */
@@ -433,8 +433,8 @@ int main(int argc, char** argv) {
                      "usage: r3d_sample_topk_ab <libr3d.so> [<libr3d-old.so>] [<case substring>]\n");
         return 2;
     }
-    if (!device_is_gfx1100()) {
-        std::fprintf(stderr, "r3d_sample_topk_ab: not a gfx1100 card; skipping\n");
+    if (!device_matches_build()) {
+        std::fprintf(stderr, "r3d_sample_topk_ab: need an RDNA3 test device (%s); skipping\n", R3D_TEST_TARGETS);
         return 77;
     }
     Lib newlib, oldlib;

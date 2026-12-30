@@ -1,6 +1,6 @@
 # Writing a plugin
 
-Brilliance on Windows requires **Brilliance SDK ABI 2** on **Radiance ABI 53**. Rebuild every
+Brilliance on Windows requires **Brilliance SDK ABI 2** on **Radiance ABI 54**. Rebuild every
 older Brilliance DLL: one reporting 52 was built against Radiance 2.11 or 2.12 headers, one reporting
 51 against Radiance 2.10 headers, and one reporting 50 lacks the Windows SDK identity. Use one installation's
 engine, headers and plugins together. New DLLs with older engines are unsupported.
@@ -74,7 +74,7 @@ Eleven more exports are optional, each looked up by exactly this name:
 |---|---|
 | `int rad_plugin_open(void)` | called once after load. `RAD_E_UNSUPPORTED` declines this machine: the library is unloaded and the rest of the installation carries on. Any other negative status is an error |
 | `void rad_plugin_close(void)` | called once at shutdown |
-| `void rad_plugin_freed(void* ptr)` | optional cache-invalidation hook called when the engine frees a device/host allocation the plugin may have cached metadata against (`abi/rad_abi.h`) |
+| `void rad_plugin_freed(const void* base, int64_t bytes)` | optional cache-invalidation hook called when the engine frees a device/host allocation the plugin may have cached metadata against (`abi/rad_abi.h`) |
 | `int rad_kernel_concurrent(int i)` | nonzero: kernel `i` touches nothing but its operands and scratch, so independent launches may overlap |
 | `int rad_kernel_collective(int i)` | nonzero: kernel `i` exchanges data with the other ranks' cards, so the engine keeps its own bulk link traffic away while it runs. 2: each launch ends that hold itself once the other ranks' bytes have landed, through the `link_gate` parameter (`rad_abi.h`). Without this export only the `all_reduce` op is a collective |
 | `int rad_kernel_fetches_rows(int i)` | nonzero: kernel `i`, gathering rows of a table read in place from the container (the mapped tier, e.g. `--ngram-placement disk`), reads them itself (direct reads, a row cache of its own). Without it the engine asks the page cache for every page a host gather's rows cover before the launch, so the faults wait on reads issued together (`core/runtime/rowprefetch.h`); for such a kernel that would read each row twice. libavx's `embed_lookup_q` says so |
@@ -373,7 +373,7 @@ them by that spelling.
 ```c
 const char* rad_arch_id(void);          /* "llama" -- what a container's header names */
 const char* rad_arch_quant(void);       /* optional: "" unquantised, or the descriptor served */
-int         rad_arch_claims(const RadArchClaim** out); /* optional: multi-claim table (ABI 47+) */
+const RadArchClaim* rad_arch_claims(int* n_out); /* optional: multi-claim table (ABI 47+) */
 int         rad_arch_serves_imports(void);  /* optional: 0 declines an imported quantisation */
 int         rad_arch_multi_instance(void);  /* optional: 1 if plugin supports concurrent instances */
 int         rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx);
@@ -521,15 +521,15 @@ needs its own kernel library and architecture plugin.
 ```cmake
 cmake_minimum_required(VERSION 3.21)
 project(mykernels LANGUAGES CXX HIP)   # CXX alone for a host-only plugin
-find_package(radiance 53 CONFIG REQUIRED PATHS "${SDK_PREFIX}" NO_DEFAULT_PATH)
+find_package(radiance 54 CONFIG REQUIRED PATHS "${SDK_PREFIX}" NO_DEFAULT_PATH)
 if(WIN32)
   file(REAL_PATH "${SDK_PREFIX}" prefix)
   file(REAL_PATH "${radiance_DIR}" config)
   cmake_path(IS_PREFIX prefix "${config}" NORMALIZE matched)
   if(NOT matched OR NOT BRILLIANCE_WINDOWS_SDK OR
      NOT "${BRILLIANCE_PLUGIN_ABI_VERSION}" STREQUAL "2" OR
-     NOT "${RADIANCE_ABI_VERSION}" STREQUAL "53")
-    message(FATAL_ERROR "Expected Brilliance SDK ABI 2 (Radiance 53) under ${prefix}")
+     NOT "${RADIANCE_ABI_VERSION}" STREQUAL "54")
+    message(FATAL_ERROR "Expected Brilliance SDK ABI 2 (Radiance 54) under ${prefix}")
   endif()
 endif()
 rad_plugin_defaults()                  # C++20, an optimising build type unless one was asked for
@@ -547,7 +547,7 @@ builds inside the tree or on its own.
 
 On Windows, [RadianceOpenCast](../plugin/opencast/UPSTREAM.md) is an example of a kernel
 plugin with host and HIP rows for existing operations. Its `RAD_PLUGIN_ABI_LAYOUT_EXPORT`
-uses the Brilliance SDK ABI 2 headers (Radiance ABI 53). Build it against the installed SDK,
+uses the Brilliance SDK ABI 2 headers (Radiance ABI 54). Build it against the installed SDK,
 not a stock ABI 49 binary. Set `RAD_PLUGIN_INSTALL_HOME` to a separate home when building
 it standalone. The packaged home and activation steps are in [Windows plugins](../win/PLUGINS.md#27-radianceopencast-code000).
 

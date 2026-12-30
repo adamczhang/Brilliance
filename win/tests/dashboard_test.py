@@ -1,10 +1,10 @@
-"""Dashboard readiness and Goose context recovery, with no engine or Goose executable."""
+"""Desktop readiness, local engine integration, launch and download contracts."""
 
-import base64
 import copy
 import sys
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -19,19 +19,58 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 from urllib.parse import urlencode
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
-from attachments import MAX_ATTACHMENT_BYTES, data_url, media_urls
+WIN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(WIN / "tests"))
+sys.path.insert(0, str(WIN / "dashboard"))
+from dashboard_fixture import install_manager
 from catalog import Catalog, integrated_adapter
-from dashboard import (FIRST_START_FILE, WELCOME_DOCUMENTS, CompletionMetrics, Dashboard, DownloadRun, EstimateRefused, Handler, Server,
-                       client_api_key, context_overflow, desktop_control, download_time, estimate_reply,
+from dashboard import (FIRST_START_FILE, WELCOME_DOCUMENTS, Dashboard, DownloadRun, EngineProcess, EstimateRefused,
+                       Handler, Server, client_api_key, desktop_control, download_time, estimate_reply,
                        first_start_note, first_start_state, fit_notice, model_file, plan_budget, plan_estimate,
-                       record_first_start, user_dir, welcome_document, working_folder)
-from goose_chat import GooseChat, GooseError, Session
-from goose_models import LOCAL_PROVIDER
-from goose_scheduler_runtime import GooseSchedulerRuntime
-from history import History
-from updates import Updates
+                       record_first_start, user_dir, validate_switch_result, welcome_document, working_folder)
 from user_data import UserData, load_json, store_json
+
+
+def checkout_command(command):
+    python = WIN.parent / ".toolchain/python/python.exe"
+    return [str(python) if python.is_file() else sys.executable, "-I", "-B", str(WIN / "engine/manage.py"), command]
+
+
+def connected_engine(options, win, user=None):
+    """Inert fixture roots stand in for a connected engine; production validation stays strict."""
+    root = Path(win)
+    return {"connected": True, "root": str(root),
+            "exe": str(getattr(options, "exe", None) or root / "bin/radiance.exe"),
+            "selection": None, "installation": str(root), "source": "packaged", "reason": "", "detail": ""}
+
+
+class SwitchResultTests(unittest.TestCase):
+    def test_structured_results_bypass_legacy_warnings(self):
+        warning = b"serve: WARNING: sidecar is missing: x\r\n"
+        marker = b"brilliance-switch-check: v1\r\n"
+        with patch("dashboard._legacy_switch_missing_companion") as legacy:
+            validate_switch_result(0, warning + marker)
+            with self.assertRaisesRegex(ValueError, "missing a drafter"):
+                validate_switch_result(4, marker)
+            with self.assertRaisesRegex(ValueError, "failed validation"):
+                validate_switch_result(1, warning)
+            legacy.assert_not_called()
+
+    def test_unmarked_success_checks_both_legacy_missing_file_warnings(self):
+        for warning in (b"serve: WARNING: drafter is missing: draft.rad",
+                        b"serve: WARNING: adapter, x, has no x.json beside it; the Looper reads both"):
+            with self.subTest(warning=warning), self.assertRaisesRegex(ValueError, "missing a drafter"):
+                validate_switch_result(0, b"checking profile\r\n" + warning + b"\r\n")
+
+    def test_legacy_success_ignores_unrelated_warnings_and_quoted_output(self):
+        validate_switch_result(0, b"")
+        validate_switch_result(0, b"serve: WARNING: optional setting ignored\n"
+                                  b"log: serve: WARNING: sidecar is missing: x\n")
+
+    def test_only_a_complete_success_marker_line_suppresses_legacy_warnings(self):
+        for line in (b"log: brilliance-switch-check: v1", b"brilliance-switch-check: v10"):
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, "missing a drafter"):
+                validate_switch_result(0, line + b"\nserve: WARNING: sidecar is missing: x")
 
 
 class ReadinessTests(unittest.TestCase):
@@ -39,17 +78,12 @@ class ReadinessTests(unittest.TestCase):
         user = Path(self.enterContext(tempfile.TemporaryDirectory()))
         options = SimpleNamespace(model_dir=[], user_dir=user, state_dir=user, exe=None,
                                   observe=18111 if observe else None, engine_port=18111,
-                                  goose="missing-goose-acp.exe", port=18110)
+                                  upi="missing-upi.exe", port=18110)
         app = Dashboard(options)
         if not observe:
             app.process = SimpleNamespace(running=lambda: True)
             app.stage = "starting"
         return app
-
-    def test_no_cli_installer(self):
-        app = self.dashboard(False)
-        self.assertNotIn(("POST", "/api/goose/install-cli"), app.feature_routes)
-        self.assertFalse(hasattr(app, "goose_cli"))
 
     def test_download_gate_starts_engine_clock_once(self):
         app = self.dashboard(False)
@@ -81,80 +115,40 @@ class ReadinessTests(unittest.TestCase):
             self.assertEqual(explain.call_count, 2)
 
     def test_cancelled_or_failed_download_does_not_refresh_catalog(self):
-        for code in (130, 1):
-            with self.subTest(code=code), tempfile.TemporaryDirectory() as folder:
+        for code, cancelled in ((130, True), (130, False), (1, False)):
+            with self.subTest(code=code, cancelled=cancelled), tempfile.TemporaryDirectory() as folder:
                 app = self.dashboard(False)
                 app.process, app.stage, app.generation = None, "downloading", 7
                 app.serve_command = Mock(return_value=["launcher"])
                 app.download = DownloadRun(Path(folder), {"destination": folder})
-                if code == 130:
+                if cancelled:
                     app.download.cancel()
                 with patch("dashboard.subprocess.CREATE_NO_WINDOW", 0, create=True), \
                         patch("dashboard.subprocess.run", return_value=SimpleNamespace(returncode=code)):
                     app.launch([], Path(folder) / "launcher.log", app.download, generation=7)
-                self.assertEqual(app.stage, "idle" if code == 130 else "failed")
+                self.assertEqual(app.stage, "idle" if cancelled else "failed")
+                self.assertIsNone(app.download)
                 self.assertIsNone(app.completed_download)
 
-    def test_saved_schedules_start_once_and_pending_start_respects_close(self):
-        verify = Mock()
-        runtime = GooseSchedulerRuntime(verify, SimpleNamespace())
-        runtime._json = Mock(return_value=(Mock(), [{"id": "daily"}]))
-        with patch("goose_scheduler_runtime.threading.Thread") as worker:
-            runtime.prepare()
-            runtime.activate()
-            worker.assert_called_once()
-            worker.return_value.start.assert_called_once()
-            self.assertEqual(runtime.snapshot()["state"], "starting")
-            self.assertTrue(runtime.stop())
-            worker.call_args.kwargs["target"]()
-            verify.assert_not_called()
-            self.assertEqual(runtime.snapshot()["state"], "stopped")
-
-    def test_scheduler_empty_start_and_failed_drain(self):
+    def test_background_launch_requires_one_valid_pid_on_success(self):
         app = self.dashboard(False)
         app.process = None
-        runtime = GooseSchedulerRuntime("fixture", app.scheduler_paths)
-        with patch.object(runtime, "_start") as start:
-            app.register_goose_runtime(runtime, on_demand=True)
-            self.assertEqual(runtime.snapshot()["state"], "idle")
-            start.assert_not_called()
-        with patch.object(runtime, "drain", return_value=False):
-            self.assertFalse(app.start_drain())
-            self.assertFalse(app.recipe_runs.closed)
-        self.assertTrue(runtime.stop())
-        app.resume_after_failed_update()
-        self.assertEqual(runtime.snapshot()["state"], "idle")
+        app.serve_command = Mock(return_value=["launcher"])
+        log = app.root / "launcher.log"
+        for code, output in ((1, b"4242\n"), (0, b""), (0, b"0\n"), (0, b"4294967296\n"),
+                             (0, b"4242\n31337\n"), (0, b"serve: report\n4242\n")):
+            with self.subTest(code=code, output=output):
+                def launch(*args, stderr, **kwargs):
+                    stderr.write(b"Brilliance: diagnostic\n31337\n")
+                    return SimpleNamespace(returncode=code, stdout=output)
 
-    def test_old_start_cannot_consume_recovery_request(self):
-        runtime = GooseSchedulerRuntime(Mock(), SimpleNamespace())
-        runtime._json = Mock(return_value=(Mock(), [{"id": "daily"}]))
-        with patch("goose_scheduler_runtime.threading.Thread") as worker, \
-                patch.object(runtime, "_start", side_effect=lambda: runtime._status("disabled")) as start:
-            runtime.prepare()
-            old = worker.call_args.kwargs["target"]
-            self.assertTrue(runtime.drain())
-            runtime.resume_after_drain()
-            new = worker.call_args.kwargs["target"]
-            old()
-            start.assert_not_called()
-            new()
-            old()
-            start.assert_called_once_with()
-            self.assertEqual(runtime.snapshot()["state"], "disabled")
-
-    def test_failed_restore_releases_owner_and_keeps_source(self):
-        app = self.dashboard(False)
-        runtime = GooseSchedulerRuntime("fixture", app.scheduler_paths)
-        source = app.scheduler_paths.root / "data/schedule.json"
-        source.parent.mkdir(parents=True, exist_ok=True)
-        source.write_bytes(b"invalid")
-        runtime.start()
-        self.assertEqual(runtime.snapshot()["state"], "disabled")
-        self.assertIsNone(runtime._owner)
-        self.assertEqual(source.read_bytes(), b"invalid")
-        source.write_bytes(b"[]")
-        self.assertTrue(runtime.restart())
-        self.assertTrue(runtime.stop())
+                with patch("dashboard.subprocess.CREATE_NO_WINDOW", 0, create=True), \
+                        patch("dashboard.subprocess.run", side_effect=launch), patch("dashboard.EngineProcess") as engine:
+                    app.launch([], log, generation=0)
+                engine.assert_not_called()
+                self.assertIsNone(app.process)
+                self.assertEqual(app.stage, "failed")
+                self.assertIn("Brilliance: diagnostic", log.read_text(encoding="utf-8"))
 
     def test_recommendations_survive_disappearing_profile(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -184,9 +178,11 @@ class ReadinessTests(unittest.TestCase):
                     self.assertEqual(status["stage"], expected)
                     self.assertFalse(status["ready"])
                     self.assertEqual(status["models"], [])
-                    with self.assertRaisesRegex(ValueError, "no longer loaded"):
-                        app.chat_session("tiny", provider_selection={
-                            "provider": LOCAL_PROVIDER, "model": "tiny", "local": True})
+                    self.assertEqual(status["chat_models"], [])
+                    app.profile_model = "tiny"
+                    with patch.object(app.chat, "start") as start, self.assertRaisesRegex(ValueError, "chat model"):
+                        app.send_chat({"message": "Hi"})
+                    start.assert_not_called()
             app.read_engine = Mock(return_value={"data": [{"id": "tiny", "state": "resident"},
                                                          {"id": "slow", "state": "loading"}]})
             self.assertEqual(app.status()["models"], ["tiny"])
@@ -198,28 +194,6 @@ class ReadinessTests(unittest.TestCase):
             app.read_engine = Mock(side_effect=error)
             status = app.status()
             self.assertEqual((status["stage"], status["message"], status["ready"]), (stage, str(error), False))
-
-    def test_failed_update_reopens_sandbox_after_scheduler_stops(self):
-        for drained in (True, False):
-            with self.subTest(drained=drained):
-                app = self.dashboard(False)
-                app.process = None
-                app.scheduler = Mock()
-                app.scheduler.drain.return_value = drained
-                offered = {"confirmation": "fixture"}
-                app.updates.read_offer = Mock(return_value={"outcome": "available", "candidate": offered})
-                app.updates.install_package = Mock(return_value=subprocess.CompletedProcess([], 1, "", "failed"))
-                app.updates.install(offered, True)
-                self.assertFalse(app.closing)
-                self.assertFalse(app.recipe_runs.closed)
-                self.assertIsNone(app.chat.composer.current(None))
-                self.assertEqual(app.updates.phase, "idle")
-                self.assertTrue(app.updates.error)
-                if drained:
-                    app.updates.install_package.assert_called_once_with("fixture")
-                else:
-                    app.updates.install_package.assert_not_called()
-                app.scheduler.resume_after_drain.assert_called_once_with()
 
     def test_engine_probe_keeps_original_endpoint_across_switch(self):
         app = self.dashboard(False)
@@ -256,17 +230,18 @@ class ReadinessTests(unittest.TestCase):
         self.assertIsNone(status["active"])
 
     def test_malformed_model_list_is_unavailable_not_loading(self):
-        app = self.dashboard(True)
         with patch("dashboard.http.client.HTTPConnection") as connect:
             response = connect.return_value.getresponse.return_value
             response.status = 200
-            for payload in (b'{}', b'{"data":{}}', b'not json', b'\xff'):
-                response.read.return_value = payload
-                status = app.status()
-                self.assertEqual(status["stage"], "unavailable")
-                self.assertIn("invalid model list", status["message"])
-            response.read.return_value = b'{"data":[]}'
-            self.assertEqual(app.status()["stage"], "not_ready")
+            for observe in (True, False):
+                app = self.dashboard(observe)
+                for payload in (b'{}', b'{"data":{}}', b'not json', b'\xff'):
+                    response.read.return_value = payload
+                    status = app.status()
+                    self.assertEqual(status["stage"], "unavailable")
+                    self.assertIn("invalid model list", status["message"])
+                response.read.return_value = b'{"data":[]}'
+                self.assertEqual(app.status()["stage"], "not_ready")
 
     def test_private_and_client_keys_are_redacted(self):
         app = self.dashboard(False)
@@ -322,6 +297,7 @@ class ReadinessTests(unittest.TestCase):
     def test_live_limits_follow_the_ready_model_and_ignore_stale_or_missing_readings(self):
         app = self.dashboard(False)
         app.profile_model = "a/b"
+        app.api_enabled = True
         app.requested_limits = {"max_model_len": 156000, "max_num_seqs": 1}
         notice = ("Other programs use 1.81 GiB of VRAM. Serving 1 request at a time with 89900 tokens "
                   "of context instead of 1 x 156000.")
@@ -335,6 +311,7 @@ class ReadinessTests(unittest.TestCase):
         app.read_engine = Mock(side_effect=lambda route, *_: replies[route])
         status = app.status()
         self.assertIn(notice, status["message"])
+        self.assertEqual(status["client_api"]["model"], "a/b")
         expected = {"requested": app.requested_limits, "max_model_len": 89900, "max_num_seqs": 1,
                     "max_num_batched_tokens": 2048, "max_in_flight": None}
         self.assertEqual(status["active"]["limits"], expected)
@@ -355,6 +332,7 @@ class ReadinessTests(unittest.TestCase):
         card["state"] = "loading"
         status = app.status()
         self.assertTrue(status["ready"])  # only the other model
+        self.assertIsNone(status["client_api"])
         self.assertIsNone(status["active"]["limits"])
         self.assertNotIn(notice, status["message"])
 
@@ -419,11 +397,18 @@ class ReadinessTests(unittest.TestCase):
             check.return_value = SimpleNamespace(returncode=1, stdout=b"")
             with self.assertRaisesRegex(ValueError, "validation"):
                 app.check_switch(body)
-            check.return_value = SimpleNamespace(returncode=0, stdout=b"serve: WARNING: sidecar is missing: x")
+            for advisory in (b"serve: WARNING: sidecar is missing: x",
+                             b"serve: WARNING: adapter, x, has no x.json beside it; the Looper reads both"):
+                check.return_value = SimpleNamespace(returncode=0, stdout=advisory)
+                with self.assertRaisesRegex(ValueError, "missing"):
+                    app.check_switch(body)
+            check.return_value = SimpleNamespace(returncode=4, stdout=b"")
             with self.assertRaisesRegex(ValueError, "missing"):
                 app.check_switch(body)
-            check.return_value = SimpleNamespace(returncode=0, stdout=b"")
-            need = (21 << 30) + (40 << 20)  # with the 40 MiB a job of two shares (catalog.PPC_ROWS_MIB)
+            # New managers decide from the file plan, even if a log line looks like an old warning.
+            check.return_value = SimpleNamespace(returncode=0, stdout=(
+                b"serve: WARNING: sidecar is missing: x\r\nbrilliance-switch-check: v1\r\n"))
+            need = (21 << 30) + (40 << 20) + 8192  # rows section including header and reply
             memory.return_value = {"available": need - 1}
             with self.assertRaisesRegex(ValueError, "21.0 GiB"):
                 app.check_switch(body)
@@ -432,7 +417,7 @@ class ReadinessTests(unittest.TestCase):
                 app.check_switch(body)
                 probe.assert_not_called()
             args = check.call_args.args[0]
-            self.assertEqual(Path(args[args.index("-File") + 1]).name, "serve.ps1")
+            self.assertEqual(args[:5], checkout_command("serve"))
             self.assertIn("-Check", args)
             self.assertIn("-SwitchCheck", args)
             self.assertEqual(args[args.index("-Bus") + 1], "3,9")
@@ -473,21 +458,25 @@ class ReadinessTests(unittest.TestCase):
                     app.download = DownloadRun(Path(run), {"destination": str(root)})
                     log = Path(run) / "launcher.log"
 
-                    def launch(*args, stdout, **kwargs):
+                    def launch(*args, stdout, stderr, **kwargs):
+                        self.assertEqual(stdout, subprocess.PIPE)
                         app.download.gate.touch()
                         self.assertEqual(app.status()["stage"], "launching")
+                        with self.assertRaisesRegex(ValueError, "no download to cancel"):
+                            app.cancel_download()
                         if report is not None:
                             value = json.dumps(report, ensure_ascii=False) if isinstance(report, dict) else report
                             Path(run, "server.log.identity.json").write_text(value, encoding="utf-8")
-                        stdout.write(b"4242\n")
-                        return SimpleNamespace(returncode=0)
+                        stderr.write(b"serve: diagnostics\n31337\n")
+                        return SimpleNamespace(returncode=0, stdout=b"4242\r\n")
 
                     with patch("dashboard.host_memory", return_value=None), \
                             patch("dashboard.subprocess.CREATE_NO_WINDOW", 0, create=True), \
                             patch("dashboard.subprocess.run", side_effect=launch), \
-                            patch("dashboard.EngineProcess", return_value=FakeEngine()):
+                            patch("dashboard.EngineProcess", return_value=FakeEngine()) as engine:
                         self.assertEqual(app.status()["stage"], "downloading")
                         app.launch(["-Fetch"], log, app.download, generation=7)
+                        engine.assert_called_once_with(4242)
                         status = app.status()
                     self.assertTrue(status["can_stop"])
                     self.assertEqual(status["completed_download"], 7)
@@ -501,8 +490,12 @@ class ReadinessTests(unittest.TestCase):
             key_file.write_bytes(b"\xef\xbb\xbfmy-test-key\r\n")
             self.assertEqual(client_api_key(root, f"file:{key_file}"), "my-test-key")
             with patch.dict(os.environ, {"TEST_DASHBOARD_CLIENT_KEY": "other-user-key"}):
-                (root / "settings.json").write_text('{"api_key":"env:TEST_DASHBOARD_CLIENT_KEY"}', encoding="utf-8")
+                (root / "settings.json").write_text('{"API_KEY":"ENV:TEST_DASHBOARD_CLIENT_KEY"}', encoding="utf-8")
                 self.assertEqual(client_api_key(root, ""), "other-user-key")
+                (root / "settings.json").write_text(
+                    '{"API_KEY":"off","api_key":"env:TEST_DASHBOARD_CLIENT_KEY"}', encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Could not read"):
+                    client_api_key(root, "")
             key_file.write_text("first\nsecond", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "single nonempty line"):
                 client_api_key(root, f"file:{key_file}")
@@ -521,7 +514,6 @@ class ReadinessTests(unittest.TestCase):
             app.data = UserData(root / "dashboard")
             app.desktop = True
             app.model_scan.start = Mock()
-            app.chat.history = History(root / "dashboard")
             app.benchmarks.root = root / "dashboard/benchmarks"
             with Server(0, app) as server:
                 background = threading.Thread(target=server.serve_forever, daemon=True)
@@ -529,7 +521,7 @@ class ReadinessTests(unittest.TestCase):
                 conn = HTTPConnection("127.0.0.1", server.server_port, timeout=8)
                 try:
                     for path in ("/", "/api/status", "/api/chat", "/api/catalog", "/api/preferences",
-                                 "/api/update", "/api/benchmarks", "/api/chat/history", *WELCOME_DOCUMENTS):
+                                 "/api/benchmarks", "/api/verified-models", *WELCOME_DOCUMENTS):
                         conn.request("GET", path, headers={"X-Brilliance-Dashboard": "1"})
                         result = conn.getresponse()
                         payload = result.read()
@@ -572,16 +564,19 @@ class FakeEngine:
 
 
 class StopLifecycleTests(unittest.TestCase):
-    """dpol-lifecycle (B1): a stop that outlasts stop-server.ps1's wait (exit 3) stays "stopping" with its
+    """dpol-lifecycle (B1): a stop that outlasts the manager's wait (exit 3) stays "stopping" with its
     elapsed time, Stop isn't offered again, and no second Ctrl-Break is sent, not even on close. The stop
     script is faked: no engine is wedged."""
 
     def setUp(self):
         options = SimpleNamespace(model_dir=[], state_dir=Path("unused"), exe=None, observe=None,
-                                  engine_port=18111, goose="missing-goose-acp.exe", port=18110)
+                                  engine_port=18111, upi="missing-upi.exe", port=18110)
         self.app = Dashboard(options)
         self.engine = FakeEngine()
         self.app.process, self.app.stage = self.engine, "starting"
+        snapshot = patch("dashboard.processes.snapshot", return_value=[])
+        self.snapshot = snapshot.start()
+        self.addCleanup(snapshot.stop)
         for name, value in (("STOP_POLL_S", 0.01), ("STOP_WAIT_S", 0.2)):
             patcher = patch(f"dashboard.{name}", value)
             patcher.start()
@@ -602,6 +597,15 @@ class StopLifecycleTests(unittest.TestCase):
             if time.monotonic() > deadline:
                 self.fail(f"timed out waiting for {what}")
             time.sleep(0.01)
+
+    def test_only_a_signalled_handle_confirms_exit(self):
+        with patch("dashboard.ctypes.WinDLL", create=True) as kernel:
+            kernel.return_value.WaitForSingleObject.side_effect = [258, -1, 0]
+            process = EngineProcess(4242)
+            self.assertTrue(process.running())
+            self.assertTrue(process.running())
+            self.assertFalse(process.running())
+            process.close()
 
     def test_a_timed_out_stop_keeps_waiting_with_no_second_ctrl_break(self):
         run = self.stop_script(3)
@@ -627,7 +631,7 @@ class StopLifecycleTests(unittest.TestCase):
         self.assertIsNone(status["stop_elapsed"])
         self.assertEqual(run.call_count, 1)
         self.assertEqual(self.engine.closed, 1)
-        self.assertIn("stop-server.ps1", " ".join(run.call_args.args[0]))
+        self.assertEqual(run.call_args.args[0], [*checkout_command("stop"), "-ProcessId", "4242"])
 
     def test_close_during_a_timed_out_stop_sends_nothing_more(self):
         run = self.stop_script(3)
@@ -637,7 +641,7 @@ class StopLifecycleTests(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
         self.assertEqual(self.app.stage, "stopping")
         self.engine.left.set()
-        self.app.resume_after_failed_update()
+        self.app.resume_after_failed_close()
         status = self.app.status()
         self.assertEqual((status["stage"], status["message"]), ("idle", "Model stopped."))
         self.assertEqual(run.call_count, 1)
@@ -654,6 +658,35 @@ class StopLifecycleTests(unittest.TestCase):
         self.app.worker.join(5)
         self.assertEqual(run.call_count, 2)
 
+    def test_failed_poll_after_acknowledgement_never_sends_a_second_break(self):
+        run = self.stop_script(1)
+        run.return_value.stdout = b"stop: Ctrl-Break to 4242's console (radiance --send-ctrl-break, exe)\r\n"
+        run.return_value.stderr = b"Brilliance: could not read process snapshot\r\n"
+        self.app.stop()
+        self.wait_for(lambda: self.app.stop_waiting, "the acknowledged stop to enter its wait")
+        self.assertFalse(self.app.start_drain())
+        self.engine.left.set()
+        self.assertTrue(self.app.start_drain())
+        self.assertEqual(self.engine.closed, 1)
+        self.assertEqual(run.call_count, 1)
+
+    def test_supervisor_exit_with_a_live_rank_keeps_the_drain_open(self):
+        run = self.stop_script(3)
+        run.return_value.stdout = b"stop: rank process(es) 88 still running after their supervisor left.\r\n"
+        run.side_effect = lambda *args, **kwargs: (self.engine.left.set(), run.return_value)[1]
+        self.snapshot.return_value = [(88, 4242, "Radiance.exe")]
+        self.assertFalse(self.app.start_drain())
+        self.assertEqual(self.engine.closed, 0)
+        self.snapshot.side_effect = OSError("cannot verify exit")
+        status = self.app.status()
+        self.assertEqual(status["stage"], "stopping")
+        self.assertFalse(status["can_start"] or status["can_stop"])
+        self.snapshot.side_effect = None
+        self.snapshot.return_value = [(88, 4141, "radiance.exe"), (99, 4242, "other.exe")]
+        self.assertTrue(self.app.start_drain())
+        self.assertEqual(self.engine.closed, 1)
+        self.assertEqual(run.call_count, 1)
+
     def test_a_prompt_stop_finishes(self):
         run = self.stop_script(0)
         result = run.return_value
@@ -665,8 +698,8 @@ class StopLifecycleTests(unittest.TestCase):
 
 
 class FirstStartTests(unittest.TestCase):
-    """u-2: the first start of an unpacked copy is the launcher's decision (serve.ps1 -Background writes it to
-    the load's own first-start.json; win/libexec/settings.ps1, "the first start"). The companion shows the
+    """u-2: the first start of an unpacked copy is the launcher's decision. The manager writes it to
+    the load's own first-start.json during a background start. The companion shows the
     launcher's note once its engine log has been silent for the launcher's threshold, and records the copy
     in the launcher's marker only once the model is ready."""
 
@@ -683,7 +716,7 @@ class FirstStartTests(unittest.TestCase):
         self.engine_log = self.run_dir / "server.log"
         self.marker = self.user / "first-start.txt"
         options = SimpleNamespace(model_dir=[], state_dir=self.user / "dashboard", exe=None, observe=None,
-                                  engine_port=18111, goose="missing-goose-acp.exe", port=18110, user_dir=self.user)
+                                  engine_port=18111, upi="missing-upi.exe", port=18110, user_dir=self.user)
         self.app = Dashboard(options)
         self.clock = [1000.0]
         patcher = patch("dashboard.time.monotonic", lambda: self.clock[0])
@@ -691,7 +724,7 @@ class FirstStartTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def decision(self, first, quiet_s=20):
-        # As Write-BrlFirstStartState writes it (ConvertTo-Json -Compress, UTF-8 without a byte-order mark).
+        # Same schema as the launcher's first-start state, UTF-8 without a byte-order mark.
         return {"schema": 1, "first_start": first, "copy": "2026.12.14+abc123",
                 "marker": str(self.marker), "quiet_s": quiet_s, "note": self.NOTE}
 
@@ -783,6 +816,22 @@ class FirstStartTests(unittest.TestCase):
         self.assertIsNone(status["first_start_note"])
         self.assertFalse(self.marker.exists())
 
+    def test_selected_server_records_readiness_in_its_own_installation(self):
+        server = self.root / "server"
+        self.app.engine_info["source"] = "selected"
+        self.app.engine_root = server / "versions" / "current-version"
+        self.app.engine_root.mkdir(parents=True)
+        (self.app.engine_root / "MANIFEST.json").touch()
+        marker = server / "user" / "first-start.txt"
+        self.begin_load({**self.decision(True), "marker": str(marker)})
+        self.app.profile_model = "a"
+        with patch.object(self.app, "read_engine", return_value={"data": [{"id": "other", "state": "ready"}]}):
+            self.app.status()
+        self.assertFalse(marker.exists())
+        self.status_at(1, ready=True)
+        self.assertEqual(marker.read_bytes(), b"2026.12.14+abc123\n")
+        self.assertFalse(self.marker.exists())
+
     def test_the_note_waits_while_bytes_are_read_and_outside_a_load(self):
         state, reading = self.decision(True), True
         self.assertIsNone(first_start_note(state, "loading", True, reading))
@@ -814,480 +863,7 @@ class FirstStartTests(unittest.TestCase):
                              "a value left in the environment never reaches the launcher")
 
 
-class ContextRecoveryTests(unittest.TestCase):
-    def test_usage_chunk_preserves_reported_decode_rate(self):
-        metrics = CompletionMetrics(True)
-        metrics.feed(b'data: {"choices":[{"delta":{"content":"usage"}}]}\n\ndata: {"usage":')
-        self.assertIsNone(metrics.latest)
-        metrics.feed(b'{"prompt_tokens":45,"completion_tokens":9},"timings":{"predicted_per_second":88.9}}\n\n')
-        self.assertEqual(metrics.latest, {"prompt": 45, "completion": 9, "decode": 88.9})
-
-    def test_cancel_and_provider_error_retire_acp_and_its_credential(self):
-        for cancelled in (False, True):
-            with self.subTest(cancelled=cancelled):
-                app = GooseChat(["stub"], Path("unused"), "http://localhost:18110")
-                session = app.current = Session(app, "tiny", "key", 4096)
-                session.acp = acp = Mock()
-                if cancelled:
-                    acp.reply.return_value = {"stopReason": "cancelled"}
-                else:
-                    acp.reply.side_effect = GooseError("fixture rejected this prompt")
-                app.worker = Mock()
-                session.turn = threading.Event()
-                session.state = "ready"
-                session.busy = True
-                session.cancelling = cancelled
-                session.user_message = {"id": "user", "role": "user", "text": "visible instruction"}
-                session.messages.append(session.user_message)
-                if not cancelled:
-                    session.reply = {"id": "reply", "role": "goose", "text": "fixture rejected this prompt"}
-                    session.messages.append(session.reply)
-                old_relay = session.token
-                session.run_prompt((1, None))
-                self.assertEqual(session.messages[-1]["text"], "visible instruction")
-                self.assertEqual(session.messages[-1]["status"], "cancelled" if cancelled else "failed")
-                self.assertTrue(session.context_reset)
-                self.assertFalse(session.busy)
-                self.assertEqual(session.state, "starting")
-                self.assertIsNone(app.provider_session(old_relay))
-                app.worker.assert_called_once_with(session.reopen, acp)
-
-
-OVERFLOW_BODY = json.dumps({"error": {
-    "message": "This model's maximum context length is 8192 tokens: the request (8573 tokens) exceeds the available "
-               "context size (8192 tokens) and leaves nothing to generate into; shorten the prompt by at least 382 tokens",
-    "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded",
-    "n_prompt_tokens": 8573, "n_ctx": 8192}})
-
-
-class ContextOverflowTests(unittest.TestCase):
-    def test_small_context_names_the_setting_and_keeps_the_agent_phrase(self):
-        error = context_overflow(OVERFLOW_BODY)
-        self.assertEqual(error["code"], "context_length_exceeded")
-        self.assertEqual((error["n_ctx"], error["n_prompt_tokens"]), (8192, 8573))
-        message = error["message"]
-        self.assertIn("maximum context length is 8192 tokens", message)
-        self.assertIn("8,192 tokens of context", message)
-        self.assertIn("This request needs 8,573 tokens.", message)
-        self.assertIn("Open Local Models, then Context", message)
-        self.assertIn("16,384 or more", message)
-        # Goose HTML-escapes the text it shows.
-        self.assertFalse(set("{<>&") & set(message), message)
-
-    def test_large_context_suggests_a_new_chat_not_16k(self):
-        body = json.loads(OVERFLOW_BODY)
-        body["error"].update(n_ctx=32768, n_prompt_tokens=33000)
-        message = context_overflow(json.dumps(body))["message"]
-        self.assertIn("maximum context length is 32768 tokens", message)
-        self.assertIn("Start a new chat", message)
-        self.assertNotIn("16,384", message)
-
-    def test_other_errors_pass_through(self):
-        for raw in ("", "not json", "[]", json.dumps({"error": "plain"}),
-                    json.dumps({"error": {"code": "invalid_value", "message": "x"}}),
-                    json.dumps({"error": {"code": "context_length_exceeded", "message": "x"}})):
-            self.assertIsNone(context_overflow(raw), raw)
-
-    def test_relay_replaces_engine_overflow_body_and_logs_max_tokens(self):
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        import dashboard as dashboard_module
-        received = []
-
-        class Engine(BaseHTTPRequestHandler):
-            def do_POST(self):
-                received.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-                payload = OVERFLOW_BODY.encode()
-                self.send_response(400)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, *_args):
-                pass
-
-        engine = ThreadingHTTPServer(("127.0.0.1", 0), Engine)
-        threading.Thread(target=engine.serve_forever, daemon=True).start()
-        self.addCleanup(engine.server_close)
-        self.addCleanup(engine.shutdown)
-        app = ReadinessTests.dashboard(self, True)
-        app.engine_port = engine.server_port
-        session = SimpleNamespace(model="tiny", context=8192, engine_key="engine-secret", connections=set(),
-                                  inference_active=lambda: True, forward_attachments=lambda _messages: None,
-                                  cleaned=lambda value, limit=None: value[:limit])
-        app.chat.provider_session = lambda token, _generation: session if token == "relay-token" else None
-        dashboard_module._logged_max_tokens.clear()
-        with Server(0, app) as server, patch("sys.stderr") as stderr:
-            background = threading.Thread(target=server.serve_forever, daemon=True)
-            background.start()
-            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=8)
-            try:
-                for _ in range(2):
-                    body = json.dumps({"model": "tiny", "max_tokens": 4096, "stream": True,
-                                       "messages": [{"role": "user", "content": "hello"}]})
-                    conn.request("POST", "/goose/v1/chat/completions", body,
-                                 {"Authorization": "Bearer relay-token", "Content-Type": "application/json"})
-                    reply = conn.getresponse()
-                    self.assertEqual(reply.status, 400)
-                    error = json.loads(reply.read())["error"]
-                    self.assertEqual(error["code"], "context_length_exceeded")
-                    self.assertIn("maximum context length is 8192 tokens", error["message"])
-                    self.assertIn("16,384 or more", error["message"])
-                    self.assertNotIn("Server HTTP", error["message"])
-            finally:
-                conn.close()
-                server.shutdown()
-                background.join()
-        self.assertEqual(len(received), 2)
-        logged = "".join(str(call.args[0]) for call in stderr.write.call_args_list)
-        self.assertEqual(logged.count("Goose request max_tokens: 4096"), 1, logged)
-        self.assertNotIn("hello", logged)
-
-
-class ChatModeTests(unittest.TestCase):
-    def test_mode_defaults_and_saved_chats(self):
-        chat = GooseChat(["stub"], Path("unused"), "http://localhost:18110")
-        self.assertEqual(Session(chat, "tiny", "key", 4096).mode, "agent")  # recipes and schedules
-        self.assertEqual(Session(chat, "tiny", "key", 4096, mode="chat").mode, "chat")
-        # A saved chat keeps its mode; one saved before modes existed was an Agent chat.
-        def record(letter, **mode):
-            return {"id": letter * 32, "title": "t", "messages": [], **mode}
-
-        self.assertEqual(Session(chat, "tiny", "key", 4096, record=record("a", mode="chat"), mode="agent").mode, "chat")
-        self.assertEqual(Session(chat, "tiny", "key", 4096, record=record("b"), mode="chat").mode, "agent")
-        self.assertEqual(Session(chat, "tiny", "key", 4096, record=record("c", mode="bogus")).mode, "agent")
-        session = Session(chat, "tiny", "key", 4096, mode="chat")
-        self.assertEqual(session.snapshot(1)["mode"], "chat")
-
-    def test_mode_is_saved_with_the_chat(self):
-        with tempfile.TemporaryDirectory() as temp:
-            chat = GooseChat(["stub"], Path(temp) / "goose", "http://localhost:18110", History(Path(temp)))
-            session = chat.current = Session(chat, "tiny", "key", 4096, mode="chat")
-            session.messages.append({"id": "user", "role": "user", "text": "hello"})
-            session.archive()
-            record = chat.saved(session.id)
-            self.assertEqual(record["mode"], "chat")
-            self.assertEqual(Session(chat, "tiny", "key", 4096, record=record).mode, "chat")
-
-    def test_drop_removes_developer_and_verifies(self):
-        from goose_extensions import CHAT_MODE_DROPS, GooseExtensions
-        self.assertEqual(CHAT_MODE_DROPS, ("developer", "summon", "tom", "extensionmanager"))
-        extensions = GooseExtensions()
-        live = {"developer": {"key": "developer"}, "summon": {"key": "summon"}, "fixture-mcp": {"key": "fixture-mcp"}}
-        calls = []
-
-        def request(_acp, method, params=None, timeout=12):
-            calls.append((method, params))
-            return {}
-
-        extensions.request = request
-        extensions.session_entries = lambda _acp, _id, _timeout=12: {"fixture-mcp": {"key": "fixture-mcp"}}
-        kept, error = extensions.drop(None, "s1", CHAT_MODE_DROPS, live)
-        # Only the loaded defaults are removed; an extension the user added stays.
-        self.assertEqual((list(kept), error), (["fixture-mcp"], ""))
-        self.assertEqual(calls, [("session/extensions/remove", {"sessionId": "s1", "extensionKey": key})
-                                 for key in ("developer", "summon")])
-        extensions.session_entries = lambda _acp, _id, _timeout=12: live
-        kept, error = extensions.drop(None, "s1", CHAT_MODE_DROPS, live)
-        self.assertIn("kept some tools", error)
-
-        def refuse(*_args, **_kwargs):
-            raise GooseError("fixture")
-
-        extensions.request = refuse
-        kept, error = extensions.drop(None, "s1", CHAT_MODE_DROPS, live)
-        self.assertIs(kept, live)
-        self.assertIn("could not turn off", error)
-
-    def test_drop_keeps_setups_and_restore_adds_them_back(self):
-        from goose_extensions import CHAT_MODE_DROPS, GooseExtensions
-        extensions = GooseExtensions()
-        developer = {"type": "platform", "name": "developer", "timeout": 30}
-        live = {"developer": {"key": "developer"}, "fixture-mcp": {"key": "fixture-mcp"}}
-        calls = []
-
-        def request(_acp, method, params=None, timeout=12):
-            calls.append((method, params, timeout))
-            if method == "session/extensions/list":
-                return {"extensions": [{"extensionKey": "developer", "extension": developer},
-                                       {"extensionKey": "fixture-mcp", "extension": {"type": "mcp"}}]}
-            return {}
-
-        extensions.request = request
-        extensions.session_entries = lambda _acp, _id, _timeout=12: {"fixture-mcp": {"key": "fixture-mcp"}}
-        saved = {}
-        kept, error = extensions.drop(None, "s1", CHAT_MODE_DROPS, live, saved)
-        self.assertEqual((list(kept), error, saved), (["fixture-mcp"], "", {"developer": developer}))
-        # Agent: the saved setup comes back; a default without one uses Goose's enabled entry or its platform
-        # extension; a default the user turned off in Goose's settings stays off.
-        calls.clear()
-        installed = {"summon": {"enabled": True, "extension": {"type": "platform", "name": "summon", "description": "s"}},
-                     "tom": {"enabled": False, "extension": {"type": "platform", "name": "tom"}}}
-        everything = {key: {"key": key} for key in ("developer", "summon", "extensionmanager", "fixture-mcp")}
-        extensions.session_entries = lambda _acp, _id, _timeout=12: everything
-        kept, error = extensions.restore(None, "s1", CHAT_MODE_DROPS, {"fixture-mcp": {}}, saved, installed)
-        self.assertEqual((kept, error), (everything, ""))
-        self.assertEqual(calls, [
-            ("session/extensions/add", {"sessionId": "s1", "extension": developer}, 35),
-            ("session/extensions/add", {"sessionId": "s1", "extension": installed["summon"]["extension"]}, 305),
-            ("session/extensions/add", {"sessionId": "s1", "extension": {"type": "platform", "name": "extensionmanager"}}, 305)])
-        extensions.session_entries = lambda _acp, _id, _timeout=12: {}
-        self.assertIn("did not turn all", extensions.restore(None, "s1", CHAT_MODE_DROPS, {}, saved, installed)[1])
-
-        def refuse(*_args, **_kwargs):
-            raise GooseError("fixture")
-
-        extensions.request = refuse
-        self.assertIn("could not turn the tools back on",
-                      extensions.restore(None, "s1", CHAT_MODE_DROPS, {}, saved, installed)[1])
-
-    def mode_session(self, temp, mode):
-        chat = GooseChat(["stub"], Path(temp) / "goose", "http://localhost:18110", History(Path(temp)))
-        session = chat.current = Session(chat, "tiny", "key", 4096, mode=mode)
-        session.acp, session.session_id, session.state = Mock(), "acp-fixture", "ready"
-        session.messages.append({"id": "user", "role": "user", "text": "hello"})
-        session.archive()
-        fake = Mock()
-        fake.request.return_value = {"tools": [], "availableCommands": []}
-        chat.settings = SimpleNamespace(extensions=fake)
-        return chat, session, fake
-
-    def test_switch_mode_changes_extensions_and_history(self):
-        with tempfile.TemporaryDirectory() as temp:
-            chat, session, fake = self.mode_session(temp, "chat")
-            fake.session_entries.return_value = {}
-            fake.restore.return_value = ({"developer": {"key": "developer"}}, "")
-            session.mode_restore = {"developer": {"type": "platform", "name": "developer"}}
-            session.switch_mode("agent", {"tom": {}})
-            self.assertEqual(session.mode, "agent")
-            self.assertEqual(fake.restore.call_args.args[2:],
-                             (("developer", "summon", "tom", "extensionmanager"), {}, session.mode_restore, {"tom": {}}))
-            self.assertEqual(list(session.live_extensions), ["developer"])
-            self.assertEqual(chat.saved(session.id)["mode"], "agent")  # History remembers the latest mode.
-            fake.session_entries.return_value = {"developer": {"key": "developer"}}
-            fake.drop.return_value = ({}, "")
-            session.switch_mode("chat", {})
-            self.assertIs(fake.drop.call_args.args[4], session.mode_restore)
-            self.assertEqual((session.mode, session.live_extensions, chat.saved(session.id)["mode"]), ("chat", {}, "chat"))
-            revision = session.extension_revision
-            session.switch_mode("chat", {})  # already Chat: nothing to do
-            self.assertEqual(session.extension_revision, revision)
-            # A refused change keeps the mode, shows the error and leaves History as it was.
-            fake.restore.return_value = ({}, "Goose could not turn the tools back on for this chat. Open Extensions to add them.")
-            with self.assertRaises(GooseError):
-                session.switch_mode("agent", {})
-            self.assertEqual((session.mode, chat.saved(session.id)["mode"]), ("chat", "chat"))
-            self.assertIn("could not turn the tools back on", session.snapshot(1)["extension_error"])
-            with self.assertRaises(ValueError):
-                session.switch_mode("plain", {})
-            session.launch_setup = object()
-            with self.assertRaisesRegex(ValueError, "recipe chat"):
-                session.switch_mode("agent", {})
-
-    def test_failed_restore_reads_actual_tools_and_requires_explicit_recovery(self):
-        from goose_extensions import GooseExtensions
-
-        with tempfile.TemporaryDirectory() as temp:
-            chat, session, _ = self.mode_session(temp, "chat")
-            extensions = chat.settings.extensions = GooseExtensions()
-            extensions.session_entries = Mock(side_effect=[{}, {"developer": {}}, {"developer": {}}, {}])
-            def request(_acp, method, params, timeout=12):
-                if method == "session/extensions/add" and params["extension"]["name"] == "summon":
-                    raise GooseError("second add")
-                if method == "session/extensions/list":
-                    return {"extensions": [{"extensionKey": "developer", "extension": {
-                        "type": "platform", "name": "developer"}}]}
-                return {}
-
-            extensions.request = request
-            with self.assertRaisesRegex(GooseError, "turn the tools back on"):
-                session.switch_mode("agent", {})
-            self.assertEqual(session.live_extensions, {"developer": {}})
-            with self.assertRaises(GooseError):
-                session.prompt("blocked")
-            session.projection.commands = [{"name": "compact"}]
-            session.messages.append({"id": "answer", "role": "goose", "text": "previous answer"})
-            self.assertFalse(session.context_view.ready_to_compact(session))
-            session.acp.begin.assert_not_called()
-            # Choosing the prior mode must verify again, even after a partial restore.
-            session.switch_mode("chat", {})
-            self.assertFalse(session.policy_error)
-            self.assertTrue(session.context_view.ready_to_compact(session))
-            self.assertNotIn("developer", session.live_extensions)
-            self.assertIn("could not refresh", session.extension_error)
-
-    def test_set_mode_waits_for_an_idle_chat_and_reads_settings_for_agent(self):
-        with tempfile.TemporaryDirectory() as temp:
-            chat, session, fake = self.mode_session(temp, "chat")
-            session.switch_mode = Mock()
-            installed = {"developer": {"enabled": True}}
-            fake.config_entries.return_value = (installed, {})
-            client = Mock()
-            client.return_value.__enter__ = Mock(return_value="settings-acp")
-            client.return_value.__exit__ = Mock(return_value=False)
-            chat.settings.client = client
-            self.assertEqual(chat.action({"session": session.id, "mode": "agent"}, "mode"), {"ok": True, "mode": "chat"})
-            session.switch_mode.assert_called_once_with("agent", installed)
-            session.switch_mode.reset_mock()
-            chat.set_mode(session.id, "chat")
-            session.switch_mode.assert_called_once_with("chat", {})
-            session.busy = True
-            with self.assertRaisesRegex(GooseError, "ready"):
-                chat.set_mode(session.id, "agent")
-            with self.assertRaises(GooseError):
-                chat.set_mode("not-a-chat", "agent")
-
-    def test_mode_route_reaches_the_chat(self):
-        app = ReadinessTests.dashboard(self, False)
-        app.chat_action = Mock(return_value={"ok": True, "mode": "agent"})
-        with Server(0, app) as server:
-            background = threading.Thread(target=server.serve_forever, daemon=True)
-            background.start()
-            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=8)
-            try:
-                conn.request("POST", "/api/chat/mode", json.dumps({"session": "a" * 32, "mode": "agent"}),
-                             {"Content-Type": "application/json", "X-Brilliance-Dashboard": "1"})
-                reply = conn.getresponse()
-                self.assertEqual((reply.status, json.loads(reply.read())), (202, {"ok": True, "mode": "agent"}))
-                self.assertEqual(app.chat_action.call_args.args, ({"session": "a" * 32, "mode": "agent"}, "mode"))
-            finally:
-                conn.close()
-                server.shutdown()
-                background.join()
-
-    def test_session_route_takes_chat_agent_or_nothing(self):
-        app = ReadinessTests.dashboard(self, False)
-        app.chat_session = Mock(return_value="b" * 32)
-        with Server(0, app) as server:
-            background = threading.Thread(target=server.serve_forever, daemon=True)
-            background.start()
-            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=8)
-            try:
-                for body, status, mode in (({"model": "tiny"}, 202, "chat"), ({"model": "tiny", "mode": "agent"}, 202, "agent"),
-                                           ({"model": "tiny", "mode": "chat"}, 202, "chat"),
-                                           ({"model": "tiny", "mode": "plain"}, 400, None)):
-                    body.update(provider=LOCAL_PROVIDER, local=True)
-                    app.chat_session.reset_mock()
-                    conn.request("POST", "/api/chat/session", json.dumps(body),
-                                 {"Content-Type": "application/json", "X-Brilliance-Dashboard": "1"})
-                    reply = conn.getresponse()
-                    reply.read()
-                    self.assertEqual(reply.status, status, body)
-                    if mode:
-                        self.assertEqual(app.chat_session.call_args.kwargs["mode"], mode)
-                    else:
-                        app.chat_session.assert_not_called()
-            finally:
-                conn.close()
-                server.shutdown()
-                background.join()
-
-
 class AttachmentTests(unittest.TestCase):
-    def session(self, folder, vision=True, media=()):
-        chat = GooseChat(["stub"], folder / "goose", "http://127.0.0.1:18110", History(folder))
-        session = chat.current = Session(chat, "qwen", "key", 4096, vision=vision, media=media)
-        session.acp = Mock()
-        session.session_id = "acp-fixture"
-        session.state = "ready"
-        session.accepts_images = vision
-        session.accepts_text_files = True
-        chat.worker = Mock()
-        return chat, session
-
-    def test_prompt_sends_acp_image_and_saves_only_attachment_metadata(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            chat, session = self.session(Path(scratch))
-            encoded = base64.b64encode(b"\x89PNG\r\n\x1a\nfixture").decode()
-            image = {"mimeType": "image/png", "data": encoded, "name": r"C:\photos\sample.png"}
-            chat.action({"session": session.id, "text": "  Describe this.  ", "images": [image]}, "prompt")
-            session.acp.begin.assert_called_once_with("session/prompt", {"sessionId": "acp-fixture", "prompt": [
-                {"type": "text", "text": "Describe this."},
-                {"type": "image", "mimeType": "image/png", "data": encoded},
-            ]})
-            with self.assertRaisesRegex(GooseError, "did not forward"):
-                session.check_images([{"role": "user", "content": "Describe this."}])
-            session.check_images([{"role": "user", "content": [{"type": "image_url",
-                                  "image_url": {"url": f"data:image/png;base64,{encoded}"}}]}])
-            session.acp.reply.return_value = {"stopReason": "end_turn"}
-            session.run_prompt((1, None))
-            saved = chat.saved(session.id)
-            self.assertEqual(saved["messages"][0]["images"], [{"name": "sample.png", "mimeType": "image/png"}])
-            self.assertEqual(saved["locator"], {"store_id": session.id, "session_id": "acp-fixture"})
-            self.assertNotIn(encoded, json.dumps(saved))
-
-    def test_input_limits_and_model_capability(self):
-        encoded = base64.b64encode(b"GIF89a" + b"0" * (MAX_ATTACHMENT_BYTES // 2)).decode()
-        valid = {"name": "one.gif", "mimeType": "image/gif", "data": encoded}
-        with tempfile.TemporaryDirectory() as scratch:
-            chat, session = self.session(Path(scratch))
-            for images, error in (([valid] * 5, "4 files"), ([valid] * 2, "4 MiB"),
-                                  ([{**valid, "data": "invalid"}], "supported image"),
-                                  ([{**valid, "mimeType": "image/jpeg"}], "supported image"),
-                                  ([{"mimeType": "text/plain", "data": "/w=="}], "Save text attachments as UTF-8"),
-                                  ([{"mimeType": "application/pdf", "data": "eA=="}], "supported image")):
-                with self.subTest(error=error), self.assertRaisesRegex(GooseError, error):
-                    chat.action({"session": session.id, "text": "", "images": images}, "prompt")
-            session.accepts_images = False
-            with self.assertRaisesRegex(GooseError, "cannot accept image"):
-                chat.action({"session": session.id, "text": "Image?", "images": [valid]}, "prompt")
-            with self.assertRaisesRegex(GooseError, "cannot accept video"):
-                chat.action({"session": session.id, "text": "", "attachments": [
-                    {"mimeType": "video/mp4", "data": "eA=="}]}, "prompt")
-            session.acp.begin.assert_not_called()
-            self.assertEqual(session.messages, [])
-
-    def test_image_only_turn_has_a_history_title(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            chat, session = self.session(Path(scratch))
-            image = {"name": "fixture.webp", "mimeType": "image/webp",
-                     "data": base64.b64encode(b"RIFF\x00\x00\x00\x00WEBPfixture").decode()}
-            chat.action({"session": session.id, "text": "", "images": [image]}, "prompt")
-            self.assertEqual(session.acp.begin.call_args.args[1]["prompt"], [
-                {"type": "image", "mimeType": image["mimeType"], "data": image["data"]}])
-            self.assertEqual(chat.saved(session.id)["title"], "Image attachment")
-
-    def test_media_references_are_restored_across_chat_resume_and_removed_by_history(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            chat, session = self.session(Path(scratch), media=("video", "audio"))
-            video = b"\x00\x00\x00\x18ftypmp42fixture"
-            audio = b"RIFF\x00\x00\x00\x00WAVEfixture"
-            files = [{"name": "clip.mp4", "mimeType": "video/mp4", "data": base64.b64encode(video).decode()},
-                     {"name": "tone.wav", "mimeType": "audio/wav", "data": base64.b64encode(audio).decode()},
-                     {"name": "notes.txt", "mimeType": "text/plain", "data": "Zml4dHVyZSBub3Rlcw=="}]
-            chat.action({"session": session.id, "text": "Summarize.", "attachments": files}, "prompt")
-            parts = session.acp.begin.call_args.args[1]["prompt"]
-            self.assertEqual(parts[-1], {"type": "resource", "resource": {
-                "uri": "attachment:///notes.txt", "mimeType": "text/plain", "text": "fixture notes",
-            }})
-            wire_text = "\n".join(part["text"] for part in parts[:-1])
-            fake = [{"role": "user", "content": "Goose dropped the marker"}]
-            with self.assertRaisesRegex(GooseError, "did not forward"):
-                session.forward_attachments(fake)
-            messages = [{"role": "user", "content": wire_text}]
-            session.forward_attachments(messages)
-            self.assertEqual(list(media_urls(messages[0], "video")), [data_url("video/mp4", video)])
-            self.assertEqual(list(media_urls(messages[0], "audio")), [data_url("audio/wav", audio)])
-            self.assertNotIn("brilliance-media", json.dumps(messages))
-            session.acp.reply.return_value = {"stopReason": "end_turn"}
-            session.run_prompt((1, None))
-            record = chat.saved(session.id)
-            self.assertNotIn(base64.b64encode(video).decode(), json.dumps(record))
-            resumed = Session(chat, "qwen", "key", 4096, record=record, media=("video", "audio"))
-            messages = [{"role": "user", "content": wire_text}, {"role": "user", "content": "Another question."}]
-            resumed.forward_attachments(messages)
-            self.assertEqual(list(media_urls(messages[0], "video")), [data_url("video/mp4", video)])
-            self.assertEqual(messages[1]["content"], "Another question.")
-            owned = session.media_folder / record["messages"][0]["attachments"][0]["ref"]
-            owned.write_bytes(video[:-1] + b"z")
-            with self.assertRaisesRegex(GooseError, "saved media attachment is invalid"):
-                resumed.forward_attachments([{"role": "user", "content": wire_text}])
-            chat.current = None
-            chat.delete_native = Mock()
-            chat.delete(session.id)
-            chat.collect()
-            self.assertFalse(session.media_folder.exists())
-
     def test_status_trusts_only_explicit_capabilities_of_served_chat_models(self):
         app = ReadinessTests.dashboard(self, True)
         app.read_engine = Mock(side_effect=lambda path, *_: {"data": [
@@ -1298,12 +874,9 @@ class AttachmentTests(unittest.TestCase):
             {"id": "unknown", "state": "resident"},
         ]} if path == "/v1/models" else None)
         status = app.status()
-        self.assertEqual(status["attachment_models"], {"vision": ["image", "video"], "text": [],
+        self.assertEqual(status["attachment_models"], {"vision": ["image"], "text": [],
                                                        "generator": [], "unknown": []})
         self.assertEqual(status["chat_models"], ["vision", "text", "unknown"])
-        self.assertEqual(list(app.model_routes.relay().models), status["chat_models"])
-        self.assertTrue(app.scheduler_engine_readiness("unknown").ready)
-        self.assertFalse(app.scheduler_engine_readiness("generator").ready)
         generator = app.read_engine("/v1/models")["data"][2]
         app.read_engine = Mock(return_value={"data": [generator]})
         status = app.status()
@@ -1312,21 +885,40 @@ class AttachmentTests(unittest.TestCase):
         self.assertEqual(status["active"]["model"], "generator")
         self.assertEqual(status["active"]["chat_model"], "")
         self.assertEqual(status["chat_models"], [])
-        with patch.object(app.chat, "bind") as bind:
-            with self.assertRaises(GooseError):
-                app.chat_session("generator")
-            bind.assert_not_called()
+        with patch.object(app.chat, "start") as start:
+            with self.assertRaisesRegex(ValueError, "chat model"):
+                app.send_chat({"message": "Hi"})
+            start.assert_not_called()
 
 
 class DesktopProtocolTests(unittest.TestCase):
-    def test_welcome_has_desktop_agent_and_server_actions(self):
-        welcome = (Path(__file__).resolve().parents[1] / "dashboard/index.html").read_text(encoding="utf-8")
-        brand = '<span class="brand-word">Brilliance<span aria-hidden="true">!</span></span>'
-        self.assertIn(f"<h2>{brand} Desktop App</h2>", welcome)
-        self.assertIn("<h2>Agent-driven</h2>", welcome)
-        self.assertIn(f"<h2>{brand} Server</h2>", welcome)
-        self.assertIn('"Brilliance Server.cmd" &lt;profile&gt;', welcome)
-        self.assertIn('id="welcome-hide" type="checkbox"', welcome)
+    def test_primary_navigation_and_help(self):
+        page = (Path(__file__).resolve().parents[1] / "dashboard/index.html").read_text(encoding="utf-8")
+        nav = re.findall(r'<a class="nav-item" href="#([\w-]+)"[^>]*>([^<]+)</a>', page)
+        self.assertEqual(nav, [("models", "Models"), ("chat", "Chat"), ("benchmarks", "BetterBench")])
+        self.assertRegex(page, r'href="#models" aria-current="page"')
+        help_dialog = page.split('<dialog id="help"', 1)[1].split("</dialog>", 1)[0]
+        tools = help_dialog.split('<section id="help-tools" aria-labelledby="help-tools-title">', 1)[1].split("</section>", 1)[0]
+        self.assertIn('<h3 id="help-tools-title">Tools by task</h3>', tools)
+        self.assertEqual(re.findall(r"<summary>([^<]+)</summary>", tools), [
+            "Check your GPU", "Inspect a model", "Convert or export a model", "Check model speed",
+            "Prepare a support report", "Diagnose a stalled server",
+        ])
+        for command in (r"tools\validate-rdna4.ps1", r".\bin\rad-info.exe", r".\bin\rad-convert.exe",
+                        r".\bin\rad-export.cmd --list-recipes", r"engine\manage.py support -Prepare",
+                        r".\bin\brl-stacks.exe", "Results history", "BRILLIANCE_BETTERBENCH_PYTHON"):
+            self.assertIn(command, tools)
+        self.assertNotRegex(tools, r"<(?:a|button|form|input)\b")
+        self.assertNotIn("stop the server and run BetterBench", help_dialog)
+        self.assertRegex(page, r'<section id="bench-setup"[^>]* hidden>')
+        guides = re.findall(r'data-guide="([\w-]+)"[^>]*>([^<]+)</button>', page)
+        self.assertEqual(guides, [
+            ("dashboard", "Desktop"), ("server", "Server"), ("support", "Models"),
+            ("performance", "Performance"), ("reference", "Reference"), ("troubleshooting", "Troubleshooting"),
+            ("readme", "README"), ("agent", "Agent instructions"), ("terms-of-use", "Terms of use"),
+        ])
+        for name in ("preview", "memory", "service", "support-uploads", "nemochonk", "loop", "hc-cascade"):
+            self.assertIn(f"/api/guide/{name}", WELCOME_DOCUMENTS)
 
     def test_tray_request_reports_the_native_outcome(self):
         app = ReadinessTests.dashboard(self, False)
@@ -1352,6 +944,25 @@ class DesktopProtocolTests(unittest.TestCase):
         report = Mock()
         desktop_control(server, ["ignored\n", "QUIT\n", "QUIT\n"], report)
         report.assert_called_once_with("DRAIN_FAILED")
+        server.dashboard.resume_after_failed_close.assert_called_once_with()
+        server.shutdown.assert_called_once_with()
+
+    def test_unwritable_cancellation_gate_keeps_quit_available_for_retry(self):
+        app = ReadinessTests.dashboard(self, False)
+        app.process, app.stage = None, "downloading"
+        app.download = DownloadRun(app.root, {})
+        server, report = Mock(dashboard=app), Mock()
+
+        def commands():
+            with patch.object(app.download, "cancel", side_effect=PermissionError("gate unavailable")):
+                yield "QUIT_CANCEL_DOWNLOAD\n"
+            report.assert_called_once_with("DRAIN_FAILED")
+            self.assertFalse(app.closing)
+            self.assertTrue(app.download_pending())
+            yield "QUIT_CANCEL_DOWNLOAD\n"
+
+        desktop_control(server, commands(), report)
+        self.assertTrue(app.download.cancelled)
         server.shutdown.assert_called_once_with()
 
     def test_close_requires_confirmation_during_a_download(self):
@@ -1388,18 +999,7 @@ class DesktopProtocolTests(unittest.TestCase):
                 self.assertRegex(result.stdout, r"^READY [1-9][0-9]+\s+$")
 
 
-class HistoryTests(unittest.TestCase):
-    def test_damaged_legacy_history_does_not_block_current_chats(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            folder = Path(scratch)
-            history = History(folder)
-            history.legacy.write_bytes(b"damaged SQLite database")
-            chat_id = "f" * 32
-            messages = [{"role": "user", "text": "Still usable"}]
-            history.save(chat_id, "tiny", None, None, messages)
-            self.assertEqual(history.read(chat_id)[0]["messages"], messages)
-            self.assertEqual(history.legacy.read_bytes(), b"damaged SQLite database")
-
+class UserDataTests(unittest.TestCase):
     def test_damaged_choices_recover_and_future_schema_is_preserved(self):
         with tempfile.TemporaryDirectory() as scratch:
             folder = Path(scratch)
@@ -1418,36 +1018,6 @@ class HistoryTests(unittest.TestCase):
                 data.remember("models", choice)
             self.assertEqual(path.read_bytes(), future)
 
-    def test_reopen_delete_and_retention(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            folder = Path(scratch)
-            history = History(folder)
-            history.limit = 2
-            messages = [{"id": "one", "role": "user", "text": "Saved title\nsecond line"}]
-            ids = [f"{i:032x}" for i in range(4)]
-            for item in ids[:2]:
-                history.save(item, "tiny", "example", "goose-capsule", messages)
-            # Age this chat independently from the capacity window.
-            path = history.path(ids[0])
-            store_json(path, {**history.record(path), "updated": 0})
-            self.assertEqual(history.save(ids[2], "tiny", None, "capsule", messages), ids[:1])
-            path = history.path(ids[1])
-            record = history.record(path)
-            store_json(path, {**record, "updated": record["updated"] - 1000})
-            self.assertEqual(history.save(ids[3], "tiny", None, "capsule", messages), ids[1:2])
-            reopened = History(folder)
-            record, _ = reopened.read(ids[3])
-            self.assertEqual((record["title"], record["messages"], record["locator"]),
-                             ("Saved title", messages, {"store_id": ids[3], "session_id": "capsule"}))
-            reopened.save(ids[3], "tiny", None, None, messages, events=[{"kind": "permission_decision"}])
-            self.assertIsNone(reopened.read(ids[3])[0]["locator"])
-            self.assertEqual(reopened.read(ids[3])[0]["events"], [{"kind": "permission_decision"}])
-            reopened.delete(ids[3])
-            self.assertIsNone(reopened.read(ids[3])[0])
-            self.assertEqual([row["id"] for row in reopened.list()[0]], ids[2:3])
-            with self.assertRaisesRegex(ValueError, "saved chat"):
-                reopened.read("../outside")
-
     def test_preferences_migrate_and_back_up_old_data(self):
         with tempfile.TemporaryDirectory() as scratch:
             folder = Path(scratch)
@@ -1456,13 +1026,14 @@ class HistoryTests(unittest.TestCase):
             preferences.write_bytes(original)
             data = UserData(folder)
             self.assertEqual(data.read()["preferences"],
-                             {"schema": 1, "view": "models", "welcome_seen": True, "welcome_hidden": False,
-                              "theme": "dark", "model_scan": {}, "discover_hidden": False})
+                             {"schema": 1, "view": "models", "welcome_hidden": False,
+                              "theme": "dark", "model_scan": {}})
+            self.assertTrue(json.loads(preferences.read_bytes())["welcome_seen"])
             self.assertEqual(preferences.with_suffix(".json.schema-0.bak").read_bytes(), original)
             self.assertFalse((folder / "contacts.json").exists())
             data.set_welcome_hidden(True)
             data.theme("light")
-            UserData(folder).view("monitor")
+            UserData(folder).view("benchmarks")
             self.assertTrue(UserData(folder).read()["preferences"]["welcome_hidden"])
             self.assertEqual(UserData(folder).read()["preferences"]["theme"], "light")
             with self.assertRaisesRegex(ValueError, "hide the welcome screen"):
@@ -1482,9 +1053,9 @@ class HistoryTests(unittest.TestCase):
             data.read()
             saved = lambda: json.loads((folder / "preferences.json").read_text(encoding="utf-8"))["view"]
             with patch("user_data.store_json", wraps=store_json) as stores:
-                self.assertTrue(data.view("models", "a1", 1))
-                self.assertFalse(data.view("models", "a1", 2), "the saved page is not rewritten")
-                self.assertTrue(data.view("recipes", "a1", 4))
+                self.assertTrue(data.view("chat", "a1", 1))
+                self.assertFalse(data.view("chat", "a1", 2), "the saved page is not rewritten")
+                self.assertTrue(data.view("benchmarks", "a1", 4))
                 self.assertFalse(data.view("chat", "a1", 3), "an older navigation arriving late is ignored")
                 self.assertFalse(data.view("chat", "a1", 4), "a repeated sequence is ignored")
                 self.assertTrue(data.view("chat", "b2", 1), "another page has its own sequence")
@@ -1499,82 +1070,89 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(saved(), "models")
 
 
-class UpdateStatusTests(unittest.TestCase):
-    def notice_fixture(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        root = Path(scratch.name)
-        app = SimpleNamespace(user=root / "user", closing=False, tray_request=Mock(return_value=True))
-        (root / "MANIFEST.json").write_text(json.dumps({
-            "brilliance": "2026.12.18", "source_commit": "a" * 40, "source_dirty": False
-        }), encoding="utf-8")
-        updates = Updates(app, root, True)
-        offer = {"kind": "flat", "channel": "stable", "automatic": True, "checked": 100,
-                 "outcome": "available", "candidate": {"version": "2026.12.19", "checksum": True}}
-        return updates, app, offer
+class EmbeddedUpdaterRemovalTests(unittest.TestCase):
+    def test_no_embedded_updater_assets_views_or_endpoints(self):
+        folder = Path(__file__).resolve().parents[1] / "dashboard"
+        self.assertFalse((folder / "updates.py").exists())
+        self.assertFalse((folder / "updates.js").exists())
+        index = (folder / "index.html").read_text(encoding="utf-8")
+        css = (folder / "dashboard.css").read_text(encoding="utf-8")
+        python = (folder / "dashboard.py").read_text(encoding="utf-8")
+        for needle in ("/updates.js", 'href="#updates"', 'id="updates"', 'id="update-',
+                       'id="check-update"', 'id="install-update"', 'id="reopen-update"',
+                       'id="confirm-update"', 'id="cancel-update"', 'id="app-version"'):
+            self.assertNotIn(needle, index, needle)
+        self.assertNotIn(".update-icon", css)
+        for needle in ("from updates import", "self.updates", "app.updates", "/api/update",
+                       "resume_after_failed_update", "desktop_report(\"REOPEN\")"):
+            self.assertNotIn(needle, python, needle)
 
-    def test_notifications_require_opt_in_fresh_checks_and_one_acceptance_per_version(self):
-        updates, app, offer = self.notice_fixture()
-        updates.notify_release(offer)
-        app.tray_request.assert_not_called()
-        updates.preferences({"automatic": True, "channel": "stable", "notify": True})
-        updates.read_offer = Mock(return_value=offer)
-        updates.invoke = Mock(return_value=SimpleNamespace(returncode=0))
-        updates.refresh_automatic(offer)
-        app.tray_request.assert_not_called()
-        updates.refresh_automatic(dict(offer, checked=99))
-        updates.check()
-        app.tray_request.assert_called_once_with("UPDATE 2026.12.19")
-        reopened = Updates(app, updates.package, True)
-        reopened.notify_release(offer)
-        app.tray_request.assert_called_once()
-        offer["candidate"]["version"] = "2026.12.20"
-        reopened.notify_release(offer)
-        app.tray_request.assert_called_with("UPDATE 2026.12.20")
-        reopened.preferences({"automatic": False, "channel": "stable", "notify": True})
-        self.assertFalse(Updates(app, updates.package, True).notify)
+    def test_update_api_routes_are_gone_and_preferences_still_report_install(self):
+        app = ReadinessTests.dashboard(self, False)
+        with Server(0, app) as server:
+            background = threading.Thread(target=server.serve_forever, daemon=True)
+            background.start()
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=8)
+            try:
+                api_headers = {"Content-Type": "application/json", "X-Brilliance-Dashboard": "1"}
+                for method, path in (("GET", "/api/update"), ("POST", "/api/update/check"),
+                                     ("POST", "/api/update/install"), ("POST", "/api/update/reopen"),
+                                     ("POST", "/api/update/preferences"),
+                                     ("GET", "/api/discover"), ("GET", "/api/goose/history"),
+                                     ("POST", "/api/goose/install-cli"), ("POST", "/api/chat/session"),
+                                     ("POST", "/goose/v1/chat/completions")):
+                    # Unknown routes return before reading a body. Unread bytes
+                    # can reset the connection on Windows before the 404 arrives.
+                    conn.request(method, path, headers=api_headers)
+                    reply = conn.getresponse()
+                    reply.read()
+                    self.assertEqual(reply.status, 404, (method, path))
+                conn.request("GET", "/updates.js", headers=api_headers)
+                reply = conn.getresponse()
+                reply.read()
+                self.assertEqual(reply.status, 404)
+                conn.request("GET", "/api/preferences", headers=api_headers)
+                reply = conn.getresponse()
+                prefs = json.loads(reply.read())
+                self.assertEqual(reply.status, 200)
+                self.assertEqual(prefs["install_path"], str(Path(__file__).resolve().parents[1]))
+            finally:
+                conn.close()
+                server.shutdown()
+                background.join()
 
-    def test_notification_filters_and_native_failure_retry(self):
-        updates, app, offer = self.notice_fixture()
-        updates.preferences({"automatic": True, "channel": "stable", "notify": True})
-        for fields in ({"kind": "scoop"}, {"stale": True}, {"error": "offline"}, {"automatic": False},
-                       {"channel": "prerelease"},  # Response from before a switch to stable.
-                       {"outcome": "offline"}, {"outcome": "current"}, {"outcome": "missing-checksum"},
-                       {"candidate": None}, {"candidate": dict(offer["candidate"], checksum=False)},
-                       {"candidate": dict(offer["candidate"], prerelease=True)},
-                       {"candidate": dict(offer["candidate"], version="1.2.3\nQUIT")}):
-            updates.notify_release(dict(offer, **fields))
-        app.tray_request.assert_not_called()
-        app.tray_request.side_effect = [False, TimeoutError(), True]
-        for _ in range(4):
-            updates.notify_release(offer)
-        self.assertEqual(app.tray_request.call_count, 3)
-        browser = Updates(app, updates.package, False)
-        with self.assertRaises(ValueError):
-            browser.preferences({"automatic": True, "channel": "stable", "notify": True})
-        with self.assertRaises(ValueError):
-            updates.preferences({"automatic": True, "channel": "stable", "notify": "true"})
+    def test_removed_views_fall_back_to_models(self):
+        for view in ("updates", "recipes", "monitor", "discover"):
+            with self.subTest(view=view), tempfile.TemporaryDirectory() as scratch:
+                folder = Path(scratch)
+                preferences = folder / "preferences.json"
+                preferences.write_text(json.dumps({"schema": 1, "view": view, "theme": "light"}), encoding="utf-8")
+                data = UserData(folder)
+                self.assertEqual(data.read()["preferences"]["view"], "models")
+                saved = json.loads(preferences.read_text(encoding="utf-8"))
+                self.assertEqual((saved["view"], saved["theme"]), ("models", "light"))
+                with self.assertRaisesRegex(ValueError, "Dashboard page"):
+                    data.view(view)
 
-    def test_idle_reads_spawn_updater_only_when_cache_or_preferences_change(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
-            app = SimpleNamespace(user=root / "user", lock=threading.Lock(), refresh=Mock(), process=None, stage="idle")
-            updates = Updates(app, root, True)
-            updates.identity = {"kind": "package", "version": "0.4.2"}
-            updates.read_offer = Mock(return_value={"kind": "flat", "automatic": True})
-            for _ in range(4):
-                updates.snapshot()
-            updates.read_offer.assert_called_once_with("-DashboardStatus")
-            updates.preferences({"channel": "prerelease", "automatic": False})
-            for _ in range(4):
-                updates.snapshot()
-            self.assertEqual(updates.read_offer.call_count, 2)
-            settings = json.loads(updates.settings_file.read_bytes())
-            self.assertEqual(settings, {"schema": 1, "update_channel": "prerelease", "update_check": False})
-            updates.cache_file.parent.mkdir(parents=True)
-            updates.cache_file.write_text("{}", encoding="utf-8")
-            updates.snapshot()
-            self.assertEqual(updates.read_offer.call_count, 3)
+    def test_child_environment_redirects_desktop_caches(self):
+        user = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        options = SimpleNamespace(model_dir=[], user_dir=user, state_dir=user, exe=None,
+                                  observe=18111, engine_port=18111,
+                                  upi="missing-upi.exe", port=18110, desktop=True)
+        app = Dashboard(options)
+        with patch.dict(os.environ, {"RADIANCE_HOME": "other", "RADIANCE_KERNELS": "other"}):
+            env = app.child_environment()
+            self.assertNotIn("RADIANCE_HOME", env)
+            self.assertNotIn("RADIANCE_KERNELS", env)
+            self.assertTrue(Path(env["LOCALAPPDATA"]).is_relative_to(user))
+            self.assertTrue(Path(env["TEMP"]).is_dir())
+            self.assertEqual(Path(env["AMD_COMGR_CACHE_DIR"]), user / "cache/comgr")
+            self.assertEqual(env["TMP"], env["TEMP"])
+            self.assertEqual(env.get("USERPROFILE"), os.environ.get("USERPROFILE"))
+            app.desktop = False
+            browser = app.child_environment()
+            self.assertEqual(browser["RADIANCE_HOME"], "other")
+            self.assertEqual(browser["RADIANCE_KERNELS"], "other")
 
 
 class AdapterKindTests(unittest.TestCase):
@@ -1601,7 +1179,7 @@ class AdapterKindTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         app = Dashboard(SimpleNamespace(desktop=True, user_dir=Path(scratch.name) / "user", state_dir=None,
-                                        observe=None, engine_port=8001, port=1, exe=None, goose=None, model_dir=[]))
+                                        observe=None, engine_port=8001, port=1, exe=None, upi=None, model_dir=[]))
         igpu = {"bus": 33, "name": "AMD Radeon(TM) Graphics", "bytes": 2 << 30,
                 "integrated": integrated_adapter("AMD Radeon(TM) Graphics", 2 << 30)}
         with patch("dashboard.windows_adapters", return_value=[igpu]), \
@@ -1620,13 +1198,14 @@ class MemoryEstimateTests(unittest.TestCase):
         self.model.write_bytes(b"RAD1")
         self.profile.write_text(f"models:\n  tiny:\n    model: {self.model.as_posix()}\n"
                                 "    tp: 1\n    max-model-len: 32768\n    max-num-seqs: 8\n", encoding="utf-8")
-        package = patch("dashboard.WIN", root)
-        package.start()
-        self.addCleanup(package.stop)
+        for patcher in (patch("dashboard.WIN", root),
+                        patch("desktop_engine.resolve_engine", connected_engine)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.app = Dashboard(SimpleNamespace(desktop=True, user_dir=root / "user", state_dir=root / "runs",
-                                             observe=None, engine_port=8001, port=1, exe=None, goose=None,
+                                             observe=None, engine_port=8001, port=1, exe=None, upi=None,
                                              model_dir=[]))
-        self.app.powershell = Mock(side_effect=lambda _path, args: args)
+        self.app.manage_command = Mock(side_effect=lambda command, args: [command, *args])
         self.app.benchmarks = Mock()
         self.app.benchmarks.active.return_value = False
         self.body = {"profile": "tiny", "generation": 0, "buses": "0x03", "drafting": "off",
@@ -1638,6 +1217,7 @@ class MemoryEstimateTests(unittest.TestCase):
                      "expert_prefetch_bytes": 0}
 
     def launcher(self, args, **kwargs):
+        self.assertEqual(args[0], "serve")
         run = Path(args[args.index("-EstimateDir") + 1])
         self.assertEqual(args[args.index("-Model") + 1], str(self.model))
         self.assertEqual(args[args.index("-Bus") + 1], "3")
@@ -1661,6 +1241,22 @@ class MemoryEstimateTests(unittest.TestCase):
             result = self.app.estimate(self.body)
             popen.assert_called_once()
             return result
+
+    def test_estimate_watches_the_selected_servers_settings(self):
+        stable = self.model.parent / "Server"
+        self.app.engine_root = stable / "versions" / "active"
+        self.app.engine_root.mkdir(parents=True)
+        (self.app.engine_root / "MANIFEST.json").touch()
+        self.app.engine_info["source"] = "selected"
+        (stable / "user").mkdir()
+
+        def change_settings(*args, **kwargs):
+            process = self.launcher(*args, **kwargs)
+            (stable / "user/settings.json").write_text('{"port":8001}', encoding="utf-8")
+            return process
+
+        with self.assertRaisesRegex(ValueError, "settings or GPU inventory changed"):
+            self.run_with_fixture(change_settings)
 
     def native_profile(self, folder="libexec"):
         profile = self.model.parent / folder / "native-local.yaml"
@@ -1694,7 +1290,7 @@ class MemoryEstimateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no available automatic download"):
             self.app.review_download(options)
         with patch("dashboard.check_engine_port") as port:
-            for extra in ({}, {"model_path": " "}, {"confirmation": "0" * 64}, {"discover": {}}):
+            for extra in ({}, {"model_path": " "}, {"confirmation": "0" * 64}):
                 with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "local .rad"):
                     self.app.start({**body, **extra})
             port.assert_not_called()
@@ -3019,12 +2615,13 @@ class FirstStartCatalogTests(unittest.TestCase):
                                                   encoding="utf-8")
         engine = root / "radiance.exe"
         engine.write_bytes(b"")
-        for patcher in (patch("dashboard.WIN", root), patch("dashboard.windows_adapters", return_value=[]),
+        for patcher in (patch("dashboard.WIN", root), patch("desktop_engine.resolve_engine", connected_engine),
+                        patch("dashboard.windows_adapters", return_value=[]),
                         patch("dashboard.host_memory", return_value=None)):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.app = Dashboard(SimpleNamespace(desktop=True, user_dir=root / "user", state_dir=root / "runs",
-                                             observe=None, engine_port=8001, port=1, exe=engine, goose=None,
+                                             observe=None, engine_port=8001, port=1, exe=engine, upi=None,
                                              model_dir=[]))
         self.addCleanup(self.app.chat.shutdown)
         self.app.benchmarks = Mock()
@@ -3087,7 +2684,7 @@ class MemorySnapshotTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.app = Dashboard(SimpleNamespace(desktop=True, user_dir=Path(scratch.name) / "user", state_dir=None,
-                                             observe=None, engine_port=8001, port=1, exe=None, goose=None,
+                                             observe=None, engine_port=8001, port=1, exe=None, upi=None,
                                              model_dir=[]))
 
     def until(self, condition):
@@ -3316,10 +2913,12 @@ class MemorySnapshotTests(unittest.TestCase):
             background.start()
             conn = HTTPConnection("127.0.0.1", server.server_port, timeout=8)
             try:
+                # Header rejections close the socket before reading a body. An unread
+                # second write can reset the Windows connection before the reply arrives.
                 for headers, body in ((good, b'{"generation":0}'),
-                                      ({**good, "X-Brilliance-Dashboard": "0"}, b'{"generation":0}'),
-                                      ({**good, "Origin": "https://example.invalid"}, b'{"generation":0}'),
-                                      ({**good, "Content-Type": "text/plain"}, b'{"generation":0}'),
+                                      ({**good, "X-Brilliance-Dashboard": "0"}, b""),
+                                      ({**good, "Origin": "https://example.invalid"}, b""),
+                                      ({**good, "Content-Type": "text/plain"}, b""),
                                       (good, b'{"generation":0,"path":"C:\\\\x"}'), (good, b"[0]")):
                     conn.request("POST", "/api/model-memory-snapshot", body, headers)
                     reply = conn.getresponse()
@@ -3333,21 +2932,20 @@ class MemorySnapshotTests(unittest.TestCase):
                 background.join()
         self.assertEqual(replies[0], (200, {"generation": 0, "snapshot": self.READING}))
         self.assertEqual([status for status, _ in replies[1:]], [403, 403, 400, 400, 400, 404])
+        self.assertEqual(replies[3][1]["error"], "Expected a JSON request.")
         self.assertEqual(read.call_count, 1)
 
 
 class LocalPathTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows launcher")
     def test_archived_fetch_whatif_refuses_before_listing(self):
-        win = Path(__file__).resolve().parents[1]
         env = dict(os.environ, BRILLIANCE_NO_UPDATE_CHECK="1", BRILLIANCE_SERVE_TEST_NO_START="1",
                    BRILLIANCE_SERVE_TEST_DEVICES="0:33:1,1:6:0,2:3:0,3:9:0,4:32:0", ROCR_VISIBLE_DEVICES="99",
                    HF_ENDPOINT="http://127.0.0.1:1", HF_TOKEN="")
         env.pop("HIP_VISIBLE_DEVICES", None)
         for name in ("gemma4-12b-1card", "gemma4-31b-1card"):
             with self.subTest(profile=name), tempfile.TemporaryDirectory() as store:
-                result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                                         "-File", win / "serve.ps1", name, "-Fetch", "-WhatIf", "-NoPrompt",
+                result = subprocess.run([*checkout_command("serve"), name, "-Fetch", "-WhatIf", "-NoPrompt",
                                          "-ModelDir", store, "-Exe", sys.executable], env=env, capture_output=True,
                                         creationflags=subprocess.CREATE_NO_WINDOW)
                 output = b" ".join((result.stdout + result.stderr).split())
@@ -3366,6 +2964,8 @@ class LocalPathTests(unittest.TestCase):
         ]
 
         def listing(args, **_):
+            self.assertEqual(args[:5], checkout_command("hfget"))
+            self.assertEqual(args[-1], "-PlanJson")
             name = args[-2]
             if name == "template.jinja":
                 raise subprocess.CalledProcessError(3, args, stderr=b"fixture private listing failure")
@@ -3374,7 +2974,7 @@ class LocalPathTests(unittest.TestCase):
             return SimpleNamespace(stdout=b"hfget-json: " + json.dumps({"files": files}).encode("ascii"))
 
         destination = Path("unused")
-        with patch("dashboard.os.name", "nt"), patch.object(app, "powershell", side_effect=lambda _path, args: args), \
+        with patch("dashboard.os", SimpleNamespace(**{**vars(os), "name": "nt"})), \
              patch("dashboard.subprocess.CREATE_NO_WINDOW", 0, create=True), \
              patch("dashboard.subprocess.run", side_effect=listing):
             sizes = app.download_sizes(sources, destination)
@@ -3429,8 +3029,11 @@ class LocalPathTests(unittest.TestCase):
                                          "LOCALAPPDATA": str(root / "local")}):
                 self.assertEqual(Catalog(version, user, desktop=True).download_root, str(user / "models"))
                 self.assertEqual(Catalog(version, user).download_root, str(root / "local/radiance/hf"))
-                (user / "settings.json").write_text(json.dumps({"model_dir": str(root / "configured")}))
-                self.assertEqual(Catalog(version, user, desktop=True).download_root, str(root / "configured"))
+                (user / "settings.json").write_text(json.dumps({
+                    "MODEL_DIR": str(root / "configured"), "PROFILE_DEFAULT": "experimental/test"}))
+                configured = Catalog(version, user, desktop=True)
+                self.assertEqual(configured.download_root, str(root / "configured"))
+                self.assertEqual(configured.default_profile, "test")
                 with patch.dict(os.environ, {"BRILLIANCE_HF_CACHE": str(root / "shared")}):
                     self.assertEqual(Catalog(version, user, desktop=True).download_root, str(root / "shared"))
 
@@ -3455,9 +3058,10 @@ class LocalPathTests(unittest.TestCase):
             (package / "libexec/brilliance/recommended.json").write_text(json.dumps(
                 {"recommended": [{"profile": "tiny", "family": "Tiny", "download_gib": 76.1}]}), encoding="utf-8")
             opts = SimpleNamespace(desktop=True, user_dir=user, state_dir=user / "dashboard",
-                                   observe=None, engine_port=0, port=1, exe=None, goose=None, model_dir=[])
+                                   observe=None, engine_port=0, port=1, exe=None, upi=None, model_dir=[])
             env = {"BRILLIANCE_HF_CACHE": "", "LOCALAPPDATA": str(root / "local"), "XDG_CACHE_HOME": ""}
-            with patch("dashboard.WIN", package), patch.dict(os.environ, env):
+            with patch("dashboard.WIN", package), patch("desktop_engine.resolve_engine", connected_engine), \
+                    patch.dict(os.environ, env):
                 app = Dashboard(opts)
                 options = app.launch_options({"profile": "tiny"})
                 # The desktop default, user/models, is inside the portable folder: the review says deleting
@@ -3504,9 +3108,10 @@ class LocalPathTests(unittest.TestCase):
             model.parent.mkdir(parents=True)
             model.touch()
             opts = SimpleNamespace(desktop=True, user_dir=user, state_dir=user / "dashboard",
-                                   observe=None, engine_port=0, port=1, exe=None, goose=None, model_dir=[])
+                                   observe=None, engine_port=0, port=1, exe=None, upi=None, model_dir=[])
             body = {"profile": "tiny"}
-            with patch("dashboard.WIN", package), patch.dict(os.environ, {"BRILLIANCE_HF_CACHE": str(root / "configured")}):
+            with patch("dashboard.WIN", package), patch("desktop_engine.resolve_engine", connected_engine), \
+                    patch.dict(os.environ, {"BRILLIANCE_HF_CACHE": str(root / "configured")}):
                 app = Dashboard(opts)
                 options = app.launch_options(body)
                 self.assertEqual(Path(options[3]["entries"][0]["detected"]), model)
@@ -3545,19 +3150,13 @@ class LocalPathTests(unittest.TestCase):
                     self.assertFalse(closer.is_alive())
                     args = launcher.call_args.args[0]
                     self.assertEqual(args[args.index("-ModelDir") + 1], chosen)
-                with patch("updates.subprocess.run") as run:
-                    app.updates.invoke(root / "unused.ps1", [])
-                    env = run.call_args.kwargs["env"]
-                    self.assertTrue(Path(env["LOCALAPPDATA"]).is_relative_to(user))
-                    self.assertTrue(Path(env["TEMP"]).is_dir())
-                    self.assertEqual(Path(env["AMD_COMGR_CACHE_DIR"]), user / "cache/comgr")
-                    self.assertEqual(Path(env["PSModuleAnalysisCachePath"]), user / "cache/powershell-module-analysis")
-                    self.assertEqual(env.get("USERPROFILE"), os.environ.get("USERPROFILE"))
 
     def test_download_moves_and_rechecks_the_effective_companions(self):
         with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {"BRILLIANCE_HF_CACHE": ""}):
             root = Path(scratch)
             user, win = root / "user", root / "package"
+            install_manager(win)
+            prefix = [str(win / "runtime/python/python.exe"), "-I", "-B", str(win / "engine/manage.py")]
             a, b = user / "models", root / "store B"
             profile = win / "profiles/vision.yaml"
             profile.parent.mkdir(parents=True)
@@ -3575,9 +3174,10 @@ class LocalPathTests(unittest.TestCase):
             manifest = drafter.with_name(".hfget-manifest-d.rad")
             manifest.touch()
             opts = SimpleNamespace(desktop=True, user_dir=user, state_dir=user / "dashboard",
-                                   observe=None, engine_port=0, port=1, exe=None, goose=None, model_dir=[])
+                                   observe=None, engine_port=0, port=1, exe=None, upi=None, model_dir=[])
             body = {"profile": "vision"}
-            with patch("dashboard.WIN", win), patch("dashboard.check_engine_port"), \
+            with patch("dashboard.WIN", win), patch("desktop_engine.resolve_engine", connected_engine), \
+                    patch("dashboard.check_engine_port"), \
                     patch("dashboard.subprocess.CREATE_NO_WINDOW", 0, create=True):
                 app = Dashboard(opts)
                 options = app.launch_options(body)
@@ -3599,6 +3199,7 @@ class LocalPathTests(unittest.TestCase):
 
                 # Stand in for serve, leaving only the reviewed files and their manifests.
                 def serve(args, **kwargs):
+                    self.assertEqual(args[:5], [*prefix, "stop" if "-ProcessId" in args else "serve"])
                     env = kwargs.get("env")
                     if "-ProcessId" in args:
                         process.running.return_value = False
@@ -3606,15 +3207,14 @@ class LocalPathTests(unittest.TestCase):
                         plan = json.loads(env["BRILLIANCE_DESKTOP_FETCH_PLAN"])
                         calls.append((args, env))
                         for source in plan["files"]:
-                            file = Path(plan["destination"]) / source["repo"] / source["file"]
+                            self.assertEqual(Path(source["dest"]), Path(plan["destination"]) / source["repo"])
+                            file = Path(source["dest"]) / source["file"]
                             file.parent.mkdir(parents=True, exist_ok=True)
                             file.touch()
                             file.with_name(".hfget-manifest-" + file.name).touch()
-                        kwargs["stdout"].write(b"123\n")
                     else:
                         calls.append((args, env))
-                        kwargs["stdout"].write(b"123\n")
-                    return SimpleNamespace(returncode=0)
+                    return SimpleNamespace(returncode=0, stdout=b"123\n")
 
                 for folder in (b, a):
                     with self.subTest(folder=folder), patch("dashboard.subprocess.run", side_effect=serve), \
@@ -3624,7 +3224,6 @@ class LocalPathTests(unittest.TestCase):
                         process.running.return_value = True
                         app = Dashboard(opts)
                         app.catalog.budget = None
-                        app.powershell = lambda _, args: args
                         review = app.review_download(app.launch_options(body), str(folder))
                         app.start({**body, "download_dir": str(folder), "confirmation": review["confirmation"]})
                         app.worker.join()
@@ -3637,7 +3236,6 @@ class LocalPathTests(unittest.TestCase):
                         self.assertEqual(app.stage, "idle")
                         restarted = Dashboard(opts)
                         restarted.catalog.budget = None
-                        restarted.powershell = app.powershell
                         self.assertEqual(restarted.launch_options(body)[3]["missing_companions"], [])
                         self.assertEqual(Path(restarted.serve_environment("other")["BRILLIANCE_HF_CACHE"]), a)
                         restarted.start(body)
@@ -3653,7 +3251,7 @@ class LocalPathTests(unittest.TestCase):
 
     def test_a_missing_looper_adapter_is_reviewed_alone_and_found_by_its_repository(self):
         """plugload-2612: a Looper profile whose model is here and whose adapter is not offers the adapter's
-        download alone (serve.ps1 -Model with -Fetch), and an adapter in the model folder needs nothing."""
+        download alone (serve -Model with -Fetch), and an adapter in the model folder needs nothing."""
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             user = root / "user"
@@ -3669,10 +3267,11 @@ class LocalPathTests(unittest.TestCase):
             model.parent.mkdir(parents=True)
             model.touch()
             opts = SimpleNamespace(desktop=True, user_dir=user, state_dir=user / "dashboard",
-                                   observe=None, engine_port=0, port=1, exe=None, goose=None, model_dir=[])
+                                   observe=None, engine_port=0, port=1, exe=None, upi=None, model_dir=[])
             body = {"profile": "loop"}
             env = {"BRILLIANCE_HF_CACHE": "", "RADIANCE_HOME": str(root / "elsewhere"), "RADIANCE_KERNELS": "libref"}
-            with patch("dashboard.WIN", package), patch.dict(os.environ, env):
+            with patch("dashboard.WIN", package), patch("desktop_engine.resolve_engine", connected_engine), \
+                    patch.dict(os.environ, env):
                 app = Dashboard(opts)
                 options = app.launch_options(body)
                 info = options[3]
@@ -3690,7 +3289,7 @@ class LocalPathTests(unittest.TestCase):
                     self.assertIn("-Fetch", args)
                     self.assertEqual(Path(args[args.index("-Model") + 1]), model.resolve())
                 # The app serves its own plugins: a RADIANCE_HOME or RADIANCE_KERNELS left in the
-                # environment is not passed to serve.ps1.
+                # environment is not passed to the manager.
                 child = app.child_environment()
                 self.assertNotIn("RADIANCE_HOME", child)
                 self.assertNotIn("RADIANCE_KERNELS", child)
@@ -3722,9 +3321,10 @@ class LocalPathTests(unittest.TestCase):
             model.parent.mkdir(parents=True)
             model.touch()
             opts = SimpleNamespace(desktop=True, user_dir=user, state_dir=user / "dashboard",
-                                   observe=None, engine_port=0, port=1, exe=None, goose=None, model_dir=[])
+                                   observe=None, engine_port=0, port=1, exe=None, upi=None, model_dir=[])
             body = {"profile": "tmpl"}
-            with patch("dashboard.WIN", package), patch.dict(os.environ, {"BRILLIANCE_HF_CACHE": ""}):
+            with patch("dashboard.WIN", package), patch("desktop_engine.resolve_engine", connected_engine), \
+                    patch.dict(os.environ, {"BRILLIANCE_HF_CACHE": ""}):
                 app = Dashboard(opts)
                 options = app.launch_options(body)
                 info = options[3]
@@ -3769,7 +3369,7 @@ class LocalPathTests(unittest.TestCase):
             check_manifest(scratch, report)
             self.assertEqual(len(report.errors), 2)
             del manifest["build_tree"]
-            manifest["package"] = "Brilliance-0.4.2-fffffff-win64"
+            manifest["package"] = "Brilliance-0.4.2-fffffff-win64-full"
             path.write_text(json.dumps(manifest), encoding="utf-8")
             report = Report()
             check_manifest(scratch, report)
@@ -3846,6 +3446,93 @@ class LocalPathTests(unittest.TestCase):
         self.assertEqual(detect.call_count, 1)
         self.assertEqual(first["adapters"], adapter)
         self.assertEqual(second["adapters"], adapter)
+
+
+class StatusContractTests(unittest.TestCase):
+    def dashboard(self, observe=False):
+        user = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        options = SimpleNamespace(model_dir=[], user_dir=user, state_dir=user, exe=None,
+                                  observe=18111 if observe else None, engine_port=18111,
+                                  upi="missing-upi.exe", port=18110)
+        with patch("dashboard.desktop_engine._manifest_data", return_value={"brilliance": "2026.12.29"}):
+            app = Dashboard(options)
+        app.engine_info["version"] = "2026.12.28"
+        app.adapters = []
+        return app
+
+    def test_release_version_is_bounded_and_safe_to_display(self):
+        from dashboard import LOG_TAIL_LIMIT, release_version
+        self.assertEqual(LOG_TAIL_LIMIT, 10_000)
+        self.assertEqual(release_version("2026.12.29"), "2026.12.29")
+        self.assertEqual(release_version("2026.12.29+meta.1"), "2026.12.29+meta.1")
+        for bad in (None, "", "C:\\Example\\private\\settings", "2026.12.29 secret", "x" * 64):
+            self.assertIsNone(release_version(bad))
+
+    def test_managed_status_exposes_versions_log_path_and_truncation(self):
+        app = self.dashboard()
+        with tempfile.TemporaryDirectory() as folder:
+            launcher, engine = Path(folder) / "launcher.log", Path(folder) / "server.log"
+            app.logs = (launcher, engine)
+            app.key = "fixture"
+            launcher.write_text("launcher ready\n", encoding="utf-8")
+            engine.write_text("fixture loaded\n", encoding="utf-8")
+            status = app.status(include_log=False)
+            self.assertEqual(status["desktop_version"], "2026.12.29")
+            self.assertEqual(status["engine_version"], "2026.12.28")
+            self.assertEqual(status["log_path"], str(engine))
+            self.assertFalse(status["log_truncated"])
+            self.assertEqual(app.status()["log"], "launcher ready\n\n[redacted] loaded")
+            engine.write_bytes(b"x" * 10_001)
+            self.assertTrue(app.status(include_log=False)["log_truncated"])
+            engine.write_bytes(b"x" * 10_000)
+            self.assertFalse(app.status(include_log=False)["log_truncated"])
+            launcher.write_bytes(b"y" * 10_001)
+            self.assertTrue(app.status(include_log=False)["log_truncated"])
+        observed = self.dashboard(observe=True)
+        compact = observed.status(include_log=False)
+        self.assertIsNone(compact["log_path"])
+        self.assertFalse(compact["log_truncated"])
+        self.assertEqual(compact["desktop_version"], "2026.12.29")
+
+    def test_scan_roots_is_scoped_and_guarded(self):
+        app = self.dashboard()
+        roots = [Path(self.enterContext(tempfile.TemporaryDirectory()))]
+        good = {"Content-Type": "application/json", "X-Brilliance-Dashboard": "1"}
+        with patch.object(app.catalog, "roots", return_value=roots) as known, \
+                patch("dashboard.windows_adapters") as adapters, \
+                patch.object(app, "catalog_view") as catalog_view, Server(0, app) as server:
+            background = threading.Thread(target=server.serve_forever, daemon=True)
+            background.start()
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=8)
+            try:
+                conn.request("GET", "/api/scan-roots", headers=good)
+                reply = conn.getresponse()
+                result = (reply.status, json.loads(reply.read()))
+                conn.request("GET", "/api/scan-roots", headers={"Content-Type": "application/json"})
+                forbidden = conn.getresponse()
+                blocked = forbidden.status
+                forbidden.read()
+            finally:
+                conn.close()
+                server.shutdown()
+                background.join()
+        self.assertEqual(result, (200, {"roots": [str(roots[0])]}))
+        self.assertEqual(blocked, 403)
+        known.assert_called_once()
+        adapters.assert_not_called()
+        catalog_view.assert_not_called()
+
+    def test_cause_guidance_matches_current_models_labels(self):
+        from load_failures import explain
+        result = explain("E cannot open as safetensors: model.safetensors is not there")
+        self.assertEqual(result["cause"], "missing-file")
+        self.assertIn("Models → Installed", result["next"])
+        self.assertNotIn("Local Models", result["next"])
+        self.assertIn("Models → Installed → Model file", result["next"])
+        guidance = (Path(__file__).resolve().parents[1] / "dashboard" / "dashboard.py").read_text(encoding="utf-8")
+        self.assertNotIn("My models", guidance)
+        self.assertNotIn("Stop model", guidance)
+        self.assertIn("choose a scanned model in Models → Installed", guidance)
 
 
 if __name__ == "__main__":

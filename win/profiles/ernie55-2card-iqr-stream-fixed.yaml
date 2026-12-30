@@ -1,0 +1,39 @@
+# Brilliance profile: ERNIE 5.5 Flash IQR-V4 on two cards, RAM streaming, fixed placement.
+# Uses the budgets and model files of ernie55-2card-iqr.yaml.
+# Stage overflow from ordinary RAM, then read any missing experts from the .rad file.
+# Copies can slow decoding. File reads can be much slower.
+# Fixed placement disables live expert promotion and cache loans.
+# SHA-256 2820b86f5d422d41130a1aa16e5dfdc549ef37672a65d6a6bd11f19c199f0133
+# brilliance-fetch: eniga/ernie-5.5-flash-iqr-v4 4bc4c697c62567188c59dd3d77f0566039d6f695
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d_ernie55,libr4d
+scheduler:
+  load-timeout: 1200s
+models:
+  ernie-5.5-flash-iqr:
+    model: D:/models/hf/eniga/ernie-5.5-flash-iqr-v4/ernie55-iqr-v4-u3.rad
+    override-chat-template: D:/models/hf/eniga/ernie-5.5-flash-iqr-v4/ernie55-chat-template.jinja
+    # brilliance-fetch-template: eniga/ernie-5.5-flash-iqr-v4 4bc4c697c62567188c59dd3d77f0566039d6f695 ernie55-chat-template.jinja
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    shard-trunk: on
+    shard-attn: on
+    host-pool-mib: 40960
+    weights-disk-tier: true
+    expert-ram-mib: 36864
+    deterministic: true
+    kv-cache-dtype: i8
+    max-num-seqs: 4
+    max-model-len: 131072
+    max-num-batched-tokens: 2048
+    prefix-cache-mib: 2048
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    prefill-stage: on
+    expert-profile: ernie55-expert-profile.json
+    # weight-prefetch off: the setting ernie55-4card was checked with; not measured for this container.
+    weight-prefetch: off

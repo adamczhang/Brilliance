@@ -1,12 +1,12 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Brilliance: win\serve.ps1's card probe as a child process with a time limit. No card is used and
+  Brilliance: the manager's card probe as a child process with a time limit. No card is used and
   the HIP runtime is never loaded.
 .DESCRIPTION
   ctest runs it (win\tests\CMakeLists.txt):
     powershell -File win\tests\serve_hip_probe_test.ps1
-  serve.ps1 asks the HIP runtime for each card's PCI bus through radiance --list-cards, a process of
+  The manager asks the HIP runtime for each card's PCI bus through radiance --list-cards, a process of
   its own. Here BRILLIANCE_SERVE_TEST_HIP_PROBE puts a stand-in program (a .cmd taking the same
   arguments) in the probe's place, and a radiance.cmd stub
   in radiance's (it prints the mask it was given), so nothing here touches a card. Exit 0 when every
@@ -19,14 +19,16 @@
     the setting   a limit that is not a whole number from 1 to 3600 is refused
 #>
 $ErrorActionPreference = 'Stop'
-$serve = (Resolve-Path (Join-Path $PSScriptRoot '..\serve.ps1')).Path
+. (Join-Path $PSScriptRoot 'serve_fixture.ps1')
+$python = Get-ServePython
+$manager = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\engine\manage.py')).Path
 $script:failed = 0
 $script:checks = 0
 function Check([bool]$ok, [string]$what) {
   $script:checks++
   if (-not $ok) { $script:failed++; Write-Host "  FAIL $what" }
 }
-# serve.ps1 in a PowerShell of its own; its output (whitespace collapsed, so a wrapped error line
+# Run the isolated manager and capture its output (whitespace collapsed, so a wrapped error line
 # reads as one) and exit code, and how long it took. The real probe is never reached: every call
 # names a stand-in, and no device table (BRILLIANCE_SERVE_TEST_DEVICES) so the probe path runs.
 # Its temp folder is the test's own, where the probe's files are looked for afterwards.
@@ -42,7 +44,7 @@ function Serve([string[]]$a, [hashtable]$envSet) {
   $sw = [Diagnostics.Stopwatch]::StartNew()
   try {
     $ErrorActionPreference = 'Continue'
-    $o = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $serve @a 2>&1 | ForEach-Object { "$_" }
+    $o = & $python -I -B $manager serve @a 2>&1 | ForEach-Object { "$_" }
     return [pscustomobject]@{ Out = (($o -join ' ') -replace '\s+', ' '); Rc = $LASTEXITCODE; S = $sw.Elapsed.TotalSeconds }
   } finally {
     $ErrorActionPreference = 'Stop'
@@ -64,7 +66,7 @@ try {
   # The probe is radiance --list-cards --out FILE --for-pid PID (issue #7); the stand-ins take the
   # same arguments. What the real one writes: the count, then each device's PCI id and integrated
   # flag. Here the iGPU (bus 0x21) is device 0 and the card on bus 3 device 1. It answers only when
-  # it is given radiance's arguments and sees no HIP_VISIBLE_DEVICES (serve.ps1 clears it for the
+  # it is given radiance's arguments and sees no HIP_VISIBLE_DEVICES (the manager clears it for the
   # whole numbering -Bus needs), so the probe is shown to get both.
   $answers = Join-Path $tmp 'answers.cmd'
   [IO.File]::WriteAllText($answers, (@(
@@ -102,7 +104,7 @@ try {
     $what = if ($c.Count) { '-Bus 3' } else { 'no -Bus' }
     $r = Serve (@($yaml, '-Exe', $stub) + $c) @{ BRILLIANCE_SERVE_TEST_HIP_PROBE = $stalls; BRILLIANCE_SERVE_HIP_TIMEOUT_S = "$limit" }
     $o = $r.Out
-    Write-Host "  ${what}: serve.ps1 returned after $([math]::Round($r.S, 1)) s (limit $limit s), exit $($r.Rc)"
+    Write-Host "  ${what}: manage.py serve returned after $([math]::Round($r.S, 1)) s (limit $limit s), exit $($r.Rc)"
     Check ($r.Rc -ne 0 -and -not (Has $o 'mask=')) "${what}: a stalled probe stops the launch before radiance:`n$o"
     Check ($r.S -lt $limit + 12) "${what}: the launch returns soon after the limit ($([math]::Round($r.S, 1)) s, limit $limit s)"
     Check ((Has $o "the HIP runtime did not answer within $limit s while listing the cards") -and
@@ -119,7 +121,7 @@ try {
   }
 
   # Each probe left running ends by itself (a sleep here; a driver that answers, for real) and then
-  # clears its own files. Every other probe's files went when serve.ps1 read them.
+  # clears its own files. Every other probe's files went when the manager read them.
   foreach ($p in $left) { Check ($p.WaitForExit(($stallSeconds + 15) * 1000)) "the probe (pid $($p.Id)) ends by itself" }
   Start-Sleep -Milliseconds 500
   $files = @(Get-ChildItem -LiteralPath $probeTemp -Filter 'brilliance-hip-probe-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })

@@ -31,11 +31,12 @@
 #include <initializer_list>
 #include <rad_abi.h>
 #include <rad_builder.h>
+#include <rad_plugin.h>
 
 namespace rad::ktq {
 
 /* Where a field's value came from (the load note says it). */
-enum KtqKoptSrc { KTQ_KOPT_DEFAULT = 0, KTQ_KOPT_AUTO = 1 };
+enum KtqKoptSrc { KTQ_KOPT_DEFAULT = 0, KTQ_KOPT_AUTO = 1, KTQ_KOPT_OVERRIDE = 2 };
 
 /* The survey: the element-weighted mean rate of the ktqi weights it was shown, in bits a weight. */
 struct KtqKoptSurvey {
@@ -83,8 +84,11 @@ inline const KtqKoptDefaults& ktq_kopt_defaults(const char* arch) {
         { "nemotron35_decision_ktq", 0, 5.1 },
         /* Muse Glimmer 1.0 / 1.5 dense KTQ: automatic int8_verify to 5.10 bpw (off at 6 bpw) */
         { "museglimmer_ktq", 0, 5.1 },
-        /* nemochonk_ktq (IQ8R trunk) and deepseek41_ktq (BF16/GGUF/IQ8R/MXFP4 trunk) do not
-         * declare ktqi_dense a8g128 trunk linears and intentionally stay on the "*" default. */
+        /* Hy4-flash / Hy4.1-flash (hyv4flash_ktq): int8_verify on for multi-seq verify and DFly2.1 up to 5.10 bpw. */
+        { "hyv4flash_ktq", 1, 5.1 },
+        /* nemochonk_ktq declares ktqi_dense linears via NemoLinKTQ (currently without KtqAq or
+         * ktq_kernel_opts_build), and deepseek41_ktq uses BF16/GGUF/IQ8R/MXFP4 trunk linears;
+         * both stay on the "*" default. */
         { "*", 0, 0.0 },
     };
     const KtqKoptDefaults* any = nullptr;
@@ -95,8 +99,53 @@ inline const KtqKoptDefaults& ktq_kopt_defaults(const char* arch) {
     return *any;
 }
 
-/* The rules, apart from the builder (the host test calls this): options from a survey and a plugin tag. */
-inline KtqKernelOpts ktq_kernel_opts_from(const KtqKoptSurvey& sv, const char* arch) {
+inline bool ktq_kopt_parse_tristate(const char* v, int* out) {
+    if (!v || !*v || std::strcmp(v, "auto") == 0) return false;
+    if (std::strcmp(v, "on") == 0 || std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0) {
+        if (out) *out = 1;
+        return true;
+    }
+    if (std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0) {
+        if (out) *out = 0;
+        return true;
+    }
+    return false;
+}
+
+/* Layer ABI 53 plugin-options (`meta->options["int8-verify"]` or fallback metadata key
+ * `"option.int8-verify"`) on top of rule-derived kernel options. */
+inline void ktq_kernel_opts_apply_meta(KtqKernelOpts* o, const RadModelMeta* meta) {
+    if (!o || !meta) return;
+    int val = 0;
+    if (meta->options && meta->n_options > 0) {
+        for (const char* k : { "int8-verify", "int8_verify", RAD_OPTION_PARAM_PREFIX "int8-verify" }) {
+            const RadParam* p = rad_param_find(meta->options, meta->n_options, k);
+            if (!p) continue;
+            if (p->kind == RAD_P_INT) {
+                o->int8_verify = p->ival != 0 ? 1 : 0;
+                o->int8_verify_src = KTQ_KOPT_OVERRIDE;
+                return;
+            }
+            if (p->kind == RAD_P_STR && ktq_kopt_parse_tristate(p->sval, &val)) {
+                o->int8_verify = val;
+                o->int8_verify_src = KTQ_KOPT_OVERRIDE;
+                return;
+            }
+        }
+    }
+    for (const char* k : { RAD_OPTION_PARAM_PREFIX "int8-verify", "int8-verify" }) {
+        if (ktq_kopt_parse_tristate(rad_meta_gets(meta, k, nullptr), &val)) {
+            o->int8_verify = val;
+            o->int8_verify_src = KTQ_KOPT_OVERRIDE;
+            return;
+        }
+    }
+}
+
+/* The rules, apart from the builder (the host test calls this): options from a survey, a plugin tag,
+ * and optional ABI 53 RadModelMeta plugin-options overrides. */
+inline KtqKernelOpts ktq_kernel_opts_from(const KtqKoptSurvey& sv, const char* arch,
+                                          const RadModelMeta* meta = nullptr) {
     KtqKernelOpts o;
     o.survey = sv;
     const KtqKoptDefaults& d = ktq_kopt_defaults(arch);
@@ -105,6 +154,7 @@ inline KtqKernelOpts ktq_kernel_opts_from(const KtqKoptSurvey& sv, const char* a
         o.int8_verify = sv.bpw() <= d.int8_verify_max_bpw ? 1 : 0;
         o.int8_verify_src = KTQ_KOPT_AUTO;
     }
+    ktq_kernel_opts_apply_meta(&o, meta);
     return o;
 }
 
@@ -144,28 +194,43 @@ inline void ktq_kopt_survey_weight(RadBuilder* b, const char* name, KtqKoptSurve
 template <class NameOf>
 inline KtqKernelOpts ktq_kernel_opts_build(RadBuilder* b, const char* arch, int n_layer,
                                            std::initializer_list<const char*> patterns, NameOf&& name_of,
-                                           bool note = true) {
+                                           bool note = true, const RadModelMeta* meta = nullptr) {
     KtqKoptSurvey sv;
     for (int l = 0; l < n_layer; ++l)
         for (const char* p : patterns) ktq_kopt_survey_weight(b, name_of(p, l), &sv);
-    const KtqKernelOpts o = ktq_kernel_opts_from(sv, arch);
+    const KtqKernelOpts o = ktq_kernel_opts_from(sv, arch, meta);
     if (note) {
+        const char* src = o.int8_verify_src == KTQ_KOPT_OVERRIDE ? "override"
+                        : o.int8_verify_src == KTQ_KOPT_AUTO     ? "automatic"
+                                                                 : "default";
         const double cap = ktq_kopt_defaults(arch).int8_verify_max_bpw;
         if (cap > 0.0)
             std::fprintf(stderr, "radiance: %s: note: kernel options: %.3f bpw over %lld surveyed weight(s); int8_verify %s "
                                  "(%s; on to %.2f bpw)\n",
                          arch, sv.bpw(), (long long)sv.weights, o.int8_verify ? "on" : "off",
-                         o.int8_verify_src == KTQ_KOPT_AUTO ? "automatic" : "default", cap);
+                         src, cap);
         else
-            std::fprintf(stderr, "radiance: %s: note: kernel options: int8_verify %s (default)\n", arch,
-                         o.int8_verify ? "on" : "off");
+            std::fprintf(stderr, "radiance: %s: note: kernel options: int8_verify %s (%s)\n", arch,
+                         o.int8_verify ? "on" : "off", src);
     }
     return o;
 }
 
+template <class NameOf>
+inline KtqKernelOpts ktq_kernel_opts_build(RadBuilder* b, const RadModelMeta* meta, const char* arch,
+                                           int n_layer, std::initializer_list<const char*> patterns,
+                                           NameOf&& name_of, bool note = true) {
+    return ktq_kernel_opts_build(b, arch, n_layer, patterns, static_cast<NameOf&&>(name_of), note, meta);
+}
+
 /* The options of a plugin that surveys nothing: its row's defaults, noted once at load. */
 inline KtqKernelOpts ktq_kernel_opts_build(RadBuilder* b, const char* arch, bool note = true) {
-    return ktq_kernel_opts_build(b, arch, 0, {}, [](const char*, int) -> const char* { return nullptr; }, note);
+    return ktq_kernel_opts_build(b, arch, 0, {}, [](const char*, int) -> const char* { return nullptr; }, note, nullptr);
+}
+
+inline KtqKernelOpts ktq_kernel_opts_build(RadBuilder* b, const RadModelMeta* meta, const char* arch,
+                                           bool note = true) {
+    return ktq_kernel_opts_build(b, arch, 0, {}, [](const char*, int) -> const char* { return nullptr; }, note, meta);
 }
 
 }  // namespace rad::ktq

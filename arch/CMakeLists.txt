@@ -26,12 +26,9 @@ if(NOT EXISTS ${RAD_ARCH_INCLUDE_ROOT}/arch)
   file(CREATE_LINK ${CMAKE_CURRENT_SOURCE_DIR}/common ${RAD_ARCH_INCLUDE_ROOT}/arch SYMBOLIC)
 endif()
 target_include_directories(rad_abi INTERFACE $<BUILD_INTERFACE:${RAD_ARCH_INCLUDE_ROOT}>)
-# Brilliance: rad_block_moe_q.h's KTQ / EXL3-V3 expert form reads the ktqi plugin's header-only op
-# contract and routed-expert bank (vendored from keptn42's radiance-ktq). In the tree they are found
-# here; an installed SDK carries them flat in arch/ (below).
-target_include_directories(rad_abi INTERFACE
-  $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/plugin/ktq/common/ktqimport/include>
-  $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/plugin/ktq/common/ktq_arch>)
+# The provider exports the same routed-expert interface in-tree and to SDK consumers.
+include("${CMAKE_SOURCE_DIR}/plugin/ktq/sdk.cmake")
+brl_ktq_sdk(rad_abi)
 
 # Helper for arch plugins that optionally compile libquant's GGML block definitions in-tree
 # (deepseek41, nemotronh). Out of tree, the plugin builds cleanly without GGML block support.
@@ -86,11 +83,6 @@ endforeach()
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/common/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance/arch
         FILES_MATCHING PATTERN "*.h")
-install(FILES ${CMAKE_SOURCE_DIR}/plugin/ktq/common/ktqimport/include/ktqi_moe_abi.h
-              ${CMAKE_SOURCE_DIR}/plugin/ktq/common/ktqimport/include/ktqi_encoding.h
-              ${CMAKE_SOURCE_DIR}/plugin/ktq/common/ktqimport/common/ktqi_decode.h
-              ${CMAKE_SOURCE_DIR}/plugin/ktq/common/ktq_arch/ktqi_moe_bank.h
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance/arch)
 # The bundled Qwen4 KTQ plugin also uses the PLE declaration.
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/qwen4exp_fp8/rad_block_ple.h
               ${CMAKE_CURRENT_SOURCE_DIR}/qwen4exp_fp8/rad_qsa.h

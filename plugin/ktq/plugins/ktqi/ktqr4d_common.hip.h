@@ -26,8 +26,7 @@
 #include "ktqi_a8.h"
 #include "ktqi_ragged_abi.h"
 
-// The class count this translation unit is built for: 2 (one weight, two class records in the argument block; the dense
-// op uses class 0). The four-class form, with its own kernel files, is not part of this tree.
+// The class count for dense/two-class helpers in this header is 2 (the dense op uses class 0; 4-class MoE lives in ktqi_moe.hip.h).
 #define KTQR4D_NCLS 2
 #define KTQR4D_GD4 0
 #define KTQR4D_BDIM blockDim.x
@@ -252,7 +251,10 @@ struct Plan {
 #pragma unroll
       for (int x = 0; x < NW; x++) {
         /* Wrap in VGPR math without an SGPR select, avoiding VALU-to-SALU wait hazards. */
-        const int d = de - (NW - 1) + x;
+        int d = de - (NW - 1) + x;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(KTQI_MOE_CUB_TU)
+        asm("" : "+v"(d));
+#endif
         woff[r][x] = d + ((d >> 31) & WORDS);
       }
     }
@@ -820,6 +822,10 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
           for (int e = 0; e < 4; e++) {
             o0[e] = live ? (r[e] * RS) * sv[e] : 0.f;
             o1[e] = live ? (r[4 + e] * RS) * sv[4 + e] : 0.f;
+            if (p.softcap > 0.f) {  // fused logit_softcap (ktqi_abi.h v11): KS partials are summed into r above, so this caps the reduced value once
+              o0[e] = p.softcap * tanhf(o0[e] / p.softcap);
+              o1[e] = p.softcap * tanhf(o1[e] / p.softcap);
+            }
           }
           float* yf = (float*)p.y + (size_t)row * p.y_pitch + ny;
           *(v4f*)yf = o0;

@@ -1,0 +1,41 @@
+# Brilliance profile: ERNIE 5.5 Flash IQ3R-S with DSpark on four cards, RAM streaming, fixed placement.
+# Uses the budgets and model files of ernie55-4card-iq3rs-ppc-dspark-stream.yaml.
+# Stage overflow from ordinary RAM, then read any missing experts from the .rad file.
+# Copies can slow decoding. File reads can be much slower.
+# Fixed placement disables live expert promotion and cache loans.
+# Most IQ3R-S experts fit in VRAM. The small pool allows for staging on all four ranks.
+# The file tier gives each rank whole experts. Rounding can change the generated text.
+# brilliance-fetch: gostar77/ernie-5.5-flash-iq8r-dspark-radiance c5ed006bd22b94e3162513807f0399b931117da0 ernie55-iq3rs-iq8r-h8-dspark-experimental.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d_ernie55,libr4d
+  # Keep true: in one process on four cards this container hung while starting (2026-12-22, one start of one, in the
+  # HIP call that creates a stream), as another ERNIE 5.5 container had (2026-12-12, two of two). Cause unknown.
+  process-per-card: true
+  ppc-pin-limit-gib: 100
+scheduler:
+  load-timeout: 1200s
+models:
+  ernie-5.5-flash:
+    model: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-iq3rs-iq8r-h8-dspark-experimental.rad
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 6144
+    weights-disk-tier: true
+    expert-ram-mib: 12288
+    deterministic: true
+    max-num-seqs: 1
+    max-model-len: 32768
+    max-num-batched-tokens: 2048
+    override-chat-template: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-chat-template.jinja
+    # brilliance-fetch-template: gostar77/ernie-5.5-flash-iq8r-dspark-radiance c5ed006bd22b94e3162513807f0399b931117da0 ernie55-chat-template.jinja
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    shard-trunk: on
+    shard-attn: on
+    prefill-stage: on
+    expert-profile: ernie55-expert-profile.json
+    weight-prefetch: off

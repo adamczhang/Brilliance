@@ -477,9 +477,13 @@ static void r4d_ar_wht6_launch(int64_t peer_scratch, int64_t my_scratch, int64_t
                             int64_t stage = 0) {
   hipStream_t st = (hipStream_t)stream_i;
   if (dtype != 0 && dtype != 1) throw std::runtime_error("pack ar: only bf16/fp16 payloads");
-  if (n_elem % GROUP != 0) throw std::runtime_error("pack ar: n_elem not a multiple of GROUP");
+  if (n_elem <= 0 || n_elem % GROUP != 0) throw std::runtime_error("pack ar: n_elem not a multiple of GROUP");
   const int n_groups = (int)(n_elem / GROUP);
   const int n_chunks = (n_groups + CHUNK_GROUPS - 1) / CHUNK_GROUPS;
+  const long long chunk_bytes = (long long)Wht6Chunk<CHUNK_GROUPS>::NW * WAVE * 4LL;
+  if ((long long)n_chunks * chunk_bytes > scale_off_bytes ||
+      scale_off_bytes + (long long)n_groups * 4LL > slot_stride_bytes)
+    throw std::runtime_error("pack ar: slot stride too small for padded WHT6 chunks/scales");
   const int nb = clamp_blocks((int)nblocks, n_chunks);
   const int nt = clamp_threads((int)nthreads);
   // Bit 10 (R4D_AR_RESEND_BIT): the entry asks for the exchange, taken only by a host twin
@@ -507,4 +511,7 @@ static void r4d_ar_wht6_launch(int64_t peer_scratch, int64_t my_scratch, int64_t
   else LF_RS(__half);
 #undef LF_RS
 #undef LF
+  const hipError_t e = hipGetLastError();
+  if (e != hipSuccess)
+    throw std::runtime_error(std::string("pack ar launch: ") + hipGetErrorString(e));
 }

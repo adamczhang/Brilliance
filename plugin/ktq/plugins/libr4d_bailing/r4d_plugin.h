@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_plugin.h -- host declarations shared by libr4d_bailing translation units (ABI 52).
+/* r4d_plugin.h -- host declarations shared by libr4d_bailing translation units (ABI 53).
  *
  * r4d_rows.cpp and r4d_shapes.cpp are pure host C++ and include only this header and the
  * Radiance ABI headers (no <hip/hip_runtime.h>), so host unit tests and schema checks compile
@@ -12,7 +12,7 @@
 #include "r4d_args.h"
 
 enum {
-    /* OOT delta row priority for ops absent from stock v2.11.0 libr4d and libgeneric. */
+    /* OOT delta row priority for ops absent from stock v2.13.0 libr4d and libgeneric. */
     R4D_PRIO_BAILING_ROUTER = 200,
 };
 

@@ -13,7 +13,6 @@
 #include "mem/vram_fit.h"
 #include "build/rad_build.h"
 #include "device/device.h"
-#include "device/aql.h"
 #include "device/directio.h"
 #include "format/radfile.h"
 #include "format/share.h"
@@ -35,7 +34,6 @@
 #endif
 
 #include <sys/mman.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -45,13 +43,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
-#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -716,7 +713,7 @@ public:
                 s.direct_lo = s.direct_hi = -1;
             } else if (!(dense[i] && whole)) {
                 if (s.in_bytes > kGatherMax) s.direct_lo = s.direct_hi = -1;
-                else any = gather[i] = 1;
+                else { gather[i] = 1; any = true; }
             }
         }
         if (!any) return;
@@ -908,8 +905,14 @@ private:
             }
             if (cp) {
                 if (!failed_) {
-                    if (c.direct) relay_direct(c);
-                    else take(c);
+                    try {
+                        if (c.direct) relay_direct(c);
+                        else take(c);
+                    } catch (const std::bad_alloc&) {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        if (!failed_) { failed_ = true; status_ = RAD_E_NOMEM; }
+                        room_.notify_all();
+                    }
                 }
                 std::lock_guard<std::mutex> lk(mu_);
                 --out_[(size_t)c.slot];
@@ -917,11 +920,16 @@ private:
                 continue;
             }
             StagedWeight& s = items_[(size_t)i];
-            if (!failed_) input(i);
-            const uint8_t* src[RAD_ENC_MAX_PLANES] = {};
-            if (s.in)
-                for (int k = 0; k < s.prog->weights[s.wi].n_sel; ++k) src[k] = s.in + s.plane_off[k];
-            const int st = failed_ ? RAD_E_STATE : run(s, src);
+            int st = RAD_E_STATE;
+            try {
+                if (!failed_) input(i);
+                const uint8_t* src[RAD_ENC_MAX_PLANES] = {};
+                if (s.in)
+                    for (int k = 0; k < s.prog->weights[s.wi].n_sel; ++k) src[k] = s.in + s.plane_off[k];
+                st = failed_ ? RAD_E_STATE : run(s, src);
+            } catch (const std::bad_alloc&) {
+                st = RAD_E_NOMEM;
+            }
             if (s.own) {
                 free_input(s);
                 s.in = nullptr; s.own = false;
@@ -959,7 +967,7 @@ private:
 #endif
             {
                 s.in = bounded_host_inputs_ ? (uint8_t*)host_aligned_alloc((size_t)kHole, (size_t)std::max(n, kHole))
-                                           : new uint8_t[(size_t)s.in_bytes];
+                                           : new (std::nothrow) uint8_t[(size_t)std::max<int64_t>(s.in_bytes, 1)];
             }
             s.own = s.in != nullptr;
             if (!s.in) {
@@ -1077,14 +1085,14 @@ private:
 #endif
         };
         thread_local Buf b;
-        if (b.n < n) {
+        if (b.n < n || !b.p) {
 #if defined(_WIN32)
             _aligned_free(b.p);
-            b.n = align_up(n, kHole);
+            b.n = std::max(align_up(n, kHole), kHole);
             b.p = (uint8_t*)_aligned_malloc((size_t)b.n, (size_t)kHole);
 #else
             std::free(b.p);
-            b.n = align_up(n, kHole);
+            b.n = std::max(align_up(n, kHole), kHole);
             b.p = (uint8_t*)std::aligned_alloc((size_t)kHole, (size_t)b.n);
 #endif
             if (!b.p) b.n = 0;
@@ -1157,7 +1165,8 @@ private:
 #endif
             if (n > kHostOutputBytes) return RAD_E_FULL;
             host_output.lock();
-            host_tmp.reset((uint8_t*)host_aligned_alloc((size_t)kHole, (size_t)align_up(n, kHole)));
+            host_tmp.reset((uint8_t*)host_aligned_alloc((size_t)kHole,
+                                                        (size_t)std::max(align_up(n, kHole), kHole)));
             if (!host_tmp) return RAD_E_NOMEM;
             out = host_tmp.get();
         }
@@ -1175,7 +1184,8 @@ private:
                 if (!out) return RAD_E_NOMEM;
 #endif
             } else {
-                tmp.reset(new uint8_t[(size_t)n]);
+                tmp.reset(new (std::nothrow) uint8_t[(size_t)std::max<int64_t>(n, 1)]);
+                if (!tmp) return RAD_E_NOMEM;
                 out = tmp.get();
             }
         }
@@ -1201,10 +1211,21 @@ private:
              * nearest even. */
             const int64_t cnt = w.sel_rows[0] * w.sel_cols[0];
             const int64_t esz = (int64_t)rad_dtype_bytes(w.stored_dtype, 1);
-            if (cnt * esz != n) st = RAD_E_SHAPE;
-            else for (int64_t e = 0; e < cnt; ++e)
-                rad_store_f32(out, w.stored_dtype, e,
-                              rad_load_f32(pt[0].data, pt[0].dtype, e));
+            if (cnt * esz != n) {
+                st = RAD_E_SHAPE;
+            } else if (pt[0].dtype == RAD_BF16 && w.stored_dtype == RAD_F32) {
+                const auto* sp = static_cast<const uint16_t*>(pt[0].data);
+                auto* dp = reinterpret_cast<float*>(out);
+                for (int64_t e = 0; e < cnt; ++e) dp[e] = rad_bf16_to_f32(sp[e]);
+            } else if (pt[0].dtype == RAD_F32 && w.stored_dtype == RAD_BF16) {
+                const auto* sp = static_cast<const float*>(pt[0].data);
+                auto* dp = reinterpret_cast<uint16_t*>(out);
+                for (int64_t e = 0; e < cnt; ++e) dp[e] = rad_f32_to_bf16(sp[e]);
+            } else {
+                for (int64_t e = 0; e < cnt; ++e)
+                    rad_store_f32(out, w.stored_dtype, e,
+                                  rad_load_f32(pt[0].data, pt[0].dtype, e));
+            }
         } else {
             const Resolved& r = s.prog->ops[(size_t)w.lay_op].bands[(size_t)w.lay_band].dom[w.lay_dom];
             const RadKernelInfo* ki = r.row->info;
@@ -1308,7 +1329,7 @@ static SweepGate g_sweep_gate;
  * Pinned host memory is portable across devices in one process, so one window feeds every
  * card. Brilliance: with one process per card, `job` is the job's link and the ranks share the
  * read and its windows (ppc/load_share.h); null reads for this process alone. */
-static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
+[[maybe_unused]] static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
                            const std::vector<int>& devices, RelayoutPool* pool,
                            int64_t* read_out, const std::function<int()>& before_writes = {},
                            LoadProgress* progress = nullptr, uint64_t begin_ns = 0,
@@ -1734,18 +1755,21 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
             read_segments(f, f.open(file->path(), RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED));
         };
         std::vector<std::thread> rth;
-        /* Whatever way the issue loop ends, the readers stop before the windows are freed. */
+        std::thread pinner;
+        /* Whatever way the issue loop ends, stop the pinner and readers before freeing windows. */
         struct Join {
-            std::mutex& mu; std::condition_variable& cv; bool& stop; std::vector<std::thread>& th;
+            std::mutex& mu; std::condition_variable& cv; bool& stop;
+            std::thread& pin; std::vector<std::thread>& th;
             ~Join() {
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     stop = true;
                 }
                 cv.notify_all();
+                if (pin.joinable()) pin.join();
                 for (auto& t : th) t.join();
             }
-        } join{ rmu, rcv, rstop, rth };
+        } join{ rmu, rcv, rstop, pinner, rth };
         /* A job's ranks have about kReaders between them. */
         const int readers = share ? (kReaders + job->world() - 1) / job->world() : kReaders;
         for (int t = 0; t < readers; ++t) rth.emplace_back(reader);
@@ -1755,43 +1779,42 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
          * pinning prefers that card's NUMA node; joined, whatever way the issue loop ends, before
          * the windows are freed. */
         const int want = share ? 0 : (int)std::min<size_t>((size_t)kWin, reads.size());
-        std::thread pinner([&, want, dev = devices.back()] {
-            if (!host_only && want > 1) {
-                const int selected = rad_dev_set(dev);
-                if (selected < 0) {
-                    RAD_ERR("load: staging worker could not select device %d: %s (%s)",
-                            dev, rad_strerror(selected), rad_dev_last_error());
+        const int pin_dev = devices.empty() ? -1 : devices.back();
+        if (want > 1) {
+            pinner = std::thread([&, want, pin_dev] {
+                if (!host_only && pin_dev >= 0) {
+                    const int selected = rad_dev_set(pin_dev);
+                    if (selected < 0) {
+                        RAD_ERR("load: staging worker could not select device %d: %s (%s)",
+                                pin_dev, rad_strerror(selected), rad_dev_last_error());
+                        {
+                            std::lock_guard<std::mutex> lk(rmu);
+                            if (rerr == RAD_OK) rerr = selected;
+                        }
+                        rcv.notify_all();
+                        return;
+                    }
+                }
+                for (int b = 1; b < want; ++b) {
                     {
                         std::lock_guard<std::mutex> lk(rmu);
-                        if (rerr == RAD_OK) rerr = selected;
+                        if (rstop || rerr < 0) return;
+                    }
+                    void* p = take_window();
+                    {
+                        std::lock_guard<std::mutex> lk(rmu);
+                        if (!p) {
+                            if (rerr == RAD_OK) rerr = RAD_E_NOMEM;
+                        } else {
+                            buf[b] = p;
+                            pinned = b + 1;
+                        }
                     }
                     rcv.notify_all();
-                    return;
+                    if (!p) { no_window(); return; }
                 }
-            }
-            for (int b = 1; b < want; ++b) {
-                {
-                    std::lock_guard<std::mutex> lk(rmu);
-                    if (rstop || rerr < 0) return;
-                }
-                void* p = take_window();
-                {
-                    std::lock_guard<std::mutex> lk(rmu);
-                    if (!p) {
-                        if (rerr == RAD_OK) rerr = RAD_E_NOMEM;
-                    } else {
-                        buf[b] = p;
-                        pinned = b + 1;
-                    }
-                }
-                rcv.notify_all();
-                if (!p) { no_window(); return; }
-            }
-        });
-        struct JoinPinner {
-            std::thread& t;
-            ~JoinPinner() { if (t.joinable()) t.join(); }
-        } join_pinner{ pinner };
+            });
+        }
 
         /* `lo` is the first unfinished run of the segment's chain. Runs are sorted by offset, so
          * one that ends before the segment is done for good and the scan never goes back. */
@@ -1856,7 +1879,10 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
         }
 
         /* The last host synchronisation before serving (spec §5.4). */
-        for (size_t k = 0; k < nr; ++k) if (st[k]) RAD_TRY(rad_stream_sync(st[k]));
+        for (size_t k = 0; k < nr; ++k) if (st[k]) {
+            if (k < devices.size()) RAD_TRY(rad_dev_set(devices[k]));
+            RAD_TRY(rad_stream_sync(st[k]));
+        }
         for (int b = 0; b < kWin; ++b) pool->drain(b);
 
         const double s = std::chrono::duration<double>(
@@ -1907,8 +1933,17 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
     }
     for (int b = 0; b < kWin; ++b) pool->drain(b);
     for (int b = 0; b < kWin && !share; ++b) give_window(buf[b]);
-    for (size_t k = 0; k < ev.size(); ++k) if (ev[k]) rad_event_destroy(ev[k]);
-    for (size_t k = 0; k < nr; ++k) if (st[k]) rad_stream_destroy(st[k]);
+    if (!host_only) {
+        for (size_t k = 0; k < nr; ++k) {
+            if (k < devices.size()) (void)rad_dev_set(devices[k]);
+            for (int b = 0; b < kWin; ++b) {
+                RadEvent& e = ev[(size_t)b * nr + k];
+                if (e) { rad_event_destroy(e); e = nullptr; }
+            }
+            if (st[k]) { rad_stream_destroy(st[k]); st[k] = nullptr; }
+        }
+        if (!devices.empty()) (void)rad_dev_set(devices[0]);
+    }
     *read_out = read_bytes;
     return rc;
 }
@@ -1975,6 +2010,7 @@ static int fill_from_checkpoint(const CkptWeight& cw, const std::vector<PlaneSha
         rad_enc_plane_dims(&p, cw.rows, cw.cols, &pr, &pc);
         const int64_t crb = rad_enc_row_bytes(p.dtype, pc);
         for (const PlaneShare::Rect& q : sh.rects) {
+            if (q.rows <= 0) continue;
             if (q.byte0 == 0 && q.bytes == sh.row_bytes) {
                 const int64_t off = q.row0 * sh.row_bytes, n = q.rows * sh.row_bytes;
                 if (crb <= 0 || off % crb || n % crb) {
@@ -2021,7 +2057,7 @@ static int fill_from_sidecar(const RadFile& side, const RadFileEntry& se, const 
         for (const PlaneShare::Rect& q : sh.rects) {
             if (q.rows <= 0) continue;
             const int64_t a = q.row0 * sh.row_bytes + q.byte0, len = (q.rows - 1) * sh.row_bytes + q.bytes;
-            if (a < 0 || a + len > (int64_t)pk.bytes) {
+            if (a < 0 || len < 0 || a > (int64_t)pk.bytes - len) {
                 RAD_ERR("load: '%s' would read [%lld, %lld) of a %llu-byte '%s' plane of the weight sidecar %s",
                         name.c_str(), (long long)a, (long long)(a + len), (unsigned long long)pk.bytes,
                         side.encoding(se).plane[sel[k]].role, side.path());
@@ -2123,11 +2159,12 @@ static int plan_container_weight(RadFile& file, const RadFileEntry& ent, const P
         const RadFilePlane& pk = file.plane(*e, w.sel[k]);
         int64_t doff = stage >= 0 ? staged[(size_t)stage].plane_off[k] : 0;
         for (const PlaneShare::Rect& q : sh[k].rects) {
+            if (q.rows <= 0) continue;
             const int64_t foff = (int64_t)pk.offset + q.row0 * sh[k].row_bytes + q.byte0;
             const int64_t len = (q.rows - 1) * sh[k].row_bytes + q.bytes;
-            if (q.rows <= 0) continue;
-            if (foff < 0 || foff + len > file_bytes ||
-                foff + len > (int64_t)(pk.offset + pk.bytes)) {
+            if (foff < 0 || len < 0 || foff > file_bytes - len ||
+                pk.bytes > (uint64_t)INT64_MAX - pk.offset ||
+                foff > (int64_t)(pk.offset + pk.bytes) - len) {
                 RAD_ERR("rank %d: '%s' would read [%lld, %lld), outside its '%s' plane "
                         "[%llu, %llu)", rank, w.name.c_str(), (long long)foff,
                         (long long)(foff + len), file.encoding(*e).plane[w.sel[k]].role,
@@ -2147,6 +2184,11 @@ static int plan_container_weight(RadFile& file, const RadFileEntry& ent, const P
         }
     }
     return RAD_OK;
+}
+
+static int relayout_worker_count() {
+    const unsigned hw = std::thread::hardware_concurrency();
+    return (int)std::max(2u, std::min(16u, hw > 2 ? hw - 2 : 2u));
 }
 
 StartupStatus Engine::load_weights() {
@@ -2421,7 +2463,7 @@ StartupStatus Engine::load_weights() {
                      * run_encodes publishes to the mover only after every read succeeds. */
                     if (!e || !direct || disk_slots >= disk.slots.size()) return RAD_E_STATE;
                     const auto& slot = disk.slots[disk_slots++];
-                    if (slot.weight != i || slot.file_offset != w.file_offset ||
+                    if (slot.weight != i || uint64_t(slot.file_offset) != w.file_offset ||
                         slot.bytes != w.stored_bytes || w.ptr || w.host_ptr) return RAD_E_STATE;
                     continue;
                 }
@@ -2756,9 +2798,8 @@ StartupStatus Engine::load_weights() {
         staged_bytes += sw.in_bytes;
     }
     RelayoutPool pool(staged);
-    const unsigned hw = std::thread::hardware_concurrency();
     /* Started even with nothing staged: the same workers fill host pool slots. */
-    const int workers = (int)std::max(2u, std::min(16u, hw > 2 ? hw - 2 : 2u));
+    const int workers = relayout_worker_count();
 #if defined(_WIN32) && defined(BRL_BRT_THREADED)
     if (threaded_) {
         RAD_TRY(pool.bind_threaded(*threaded_, stop_requested_, runs, file_->size(), workers));
@@ -3146,25 +3187,30 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
         if (before_writes) RAD_TRY(before_writes());
     }
     RelayoutPool pool(staged);
-    const unsigned hw = std::thread::hardware_concurrency();
-    const int workers = (int)std::max(2u, std::min(16u, hw > 2 ? hw - 2 : 2u));
+    const int workers = relayout_worker_count();
     pool.start(workers, kRefillStaging, host_only);
+    bool bw_called = host_only || !before_writes;
+    auto bw_once = [&]() -> int {
+        if (bw_called) return RAD_OK;
+        bw_called = true;
+        return before_writes();
+    };
     int64_t read_bytes = 0;
     int sw_st = sweep_container(file_.get(), runs, devices, &pool, &read_bytes,
-                               host_only ? std::function<int()>{} : before_writes);
+                               host_only || !before_writes ? std::function<int()>{} : std::function<int()>(bw_once));
     /* --weight-sidecar: the sidecar's weights after the sweep, as load_weights delivers them. A sweep with
-     * no runs never called before_writes, so it is called here before their first write. */
-    bool side_first = runs.empty();
+     * no runs never called before_writes, so it is called here before their first write (or after the
+     * loop if neither container runs nor sidecar weights were present). */
     for (size_t k = 0; k < staged.size() && sw_st == RAD_OK && !pool.failed(); ++k) {
         if (!staged[k].fill) continue;
-        if (side_first && !host_only && before_writes) {
-            side_first = false;
-            if ((sw_st = before_writes()) != RAD_OK) break;
+        if (!bw_called) {
+            if ((sw_st = bw_once()) != RAD_OK) break;
         }
         const int64_t n = staged[k].remaining;
         pool.reserve((int)k);
         pool.arrived((int)k, n);
     }
+    if (sw_st == RAD_OK && !pool.failed() && !bw_called) sw_st = bw_once();
     const int pool_st = pool.finish();
     RAD_TRY(sw_st);
     RAD_TRY(pool_st);
@@ -3228,6 +3274,7 @@ int64_t Engine::fill_host(int64_t max_bytes) {
 
 
 #endif /* !RAD_LOADER_INTERNALS_TEST */
+
 }  /* namespace rad */
 
 #if defined(_WIN32) && !defined(RAD_LOADER_INTERNALS_TEST)

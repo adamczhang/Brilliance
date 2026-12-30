@@ -19,7 +19,7 @@ namespace r4d {
 
 /* Which row's blocks: rows keep blocks of different sizes and protocols for the same output, so
  * each has its own. */
-enum class Keyed : int { RowTopk = 1 };
+enum class Keyed : int { RowTopk = 1, MlaSink = 2 };
 
 /* The zeroed block of `bytes` for (row, owner, out), made on first use. `owner` is the stream for
  * a row whose launches overlap across streams, or null for one block per device. Null when it

@@ -21,16 +21,26 @@ RUN_ID = re.compile(r"[0-9a-f]{32}")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def betterbench_python():
+def betterbench_python(package):
+    """Check Desktop's own runtime or the explicit override without importing optional packages."""
     configured = os.environ.get("BRILLIANCE_BETTERBENCH_PYTHON")
     if configured:
         path = Path(configured)
         return path.resolve() if path.is_absolute() and path.is_file() else None
-    runtime = Path(__file__).resolve().parents[1] / "runtime/python"
+    runtime = package / "runtime/python"
     path = runtime / "python.exe"
     packages = runtime / "Lib/site-packages"
     return path if (path.is_file() and (packages / "betterbench/__init__.py").is_file()
                     and (packages / "numpy/__init__.py").is_file()) else None
+
+
+def missing_betterbench():
+    if os.environ.get("BRILLIANCE_BETTERBENCH_PYTHON"):
+        return ("BRILLIANCE_BETTERBENCH_PYTHON must be the full path to a Python executable with "
+                "BetterBench and NumPy installed. Correct or clear the setting and reopen Desktop.")
+    return ("BetterBench is optional and unavailable in this Desktop installation. "
+            "Open Desktop in Brilliance Full or set BRILLIANCE_BETTERBENCH_PYTHON to the full path "
+            "of a Python executable with BetterBench and NumPy installed, then reopen Desktop.")
 
 
 # The row of the development tree's test runbook (RUNBOOK-TESTS.md) this held job follows. The development
@@ -54,15 +64,12 @@ def schedule_number(value, label, maximum):
     return value
 
 
-def benchmark_patch(launch, model, source):
-    from dashboard import WIN, model_plugins, plugin_choice
+def benchmark_patch(launch, model, source, win=None):
+    from dashboard import plugin_choice
 
     # Keep the caller's override (including explicit Auto) separate from its
     # effective ID. Inheriting a profile can also preserve its kernel order.
-    choice = plugin_choice(launch, model, source)
-    if choice not in ("", "auto"):
-        return choice
-    return model_plugins.resolve(model, source, WIN, choice)[0]["selected"]
+    return plugin_choice(launch, model, source, win, effective=True)
 
 
 def scheduler_command(script, args, cwd):
@@ -121,15 +128,17 @@ def process_alive(pid):
         return False
     if os.name == "nt":
         import ctypes
-        kernel = ctypes.WinDLL("kernel32")
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.OpenProcess.restype = ctypes.c_void_p
         kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
         kernel.CloseHandle.argtypes = [ctypes.c_void_p]
         handle = kernel.OpenProcess(0x00100000, False, pid)
         if not handle:
-            return False
+            # An inaccessible worker may still own the engine. Only an unknown
+            # PID (ERROR_INVALID_PARAMETER) establishes exit without a handle.
+            return ctypes.get_last_error() != 87
         try:
-            return kernel.WaitForSingleObject(handle, 0) == 258
+            return kernel.WaitForSingleObject(handle, 0) != 0  # Only WAIT_OBJECT_0 proves exit.
         finally:
             kernel.CloseHandle(handle)
     return False
@@ -139,8 +148,14 @@ class Benchmarks:
     def __init__(self, app, package):
         self.app = app
         self.package = package
+        self.engine_root = getattr(app, "engine_root", None)
         self.root = app.user / "dashboard/benchmarks"
         self.local_worker = None
+
+    def require_engine(self):
+        if self.engine_root is None:
+            raise ValueError(self.app.engine_info.get("detail") or "No local Brilliance engine is connected.")
+        return self.engine_root
 
     def directory(self, run_id):
         if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
@@ -198,7 +213,9 @@ class Benchmarks:
                 step = "startup" if phase == "submitting" else phase
                 phase, message = "failed", (f"The benchmark runner exited before reporting a result. Last phase was {step}. "
                                             f"See dashboard/benchmarks/{folder.name}/worker.log in the user folder.")
+        model_path = run["launch"].get("model_path")
         return {"id": folder.name, "created": run["created"], "profile": run["launch"]["profile"],
+                "model_file": Path(model_path).name if isinstance(model_path, str) else "",
                 "phases": run["phases"], "quick": run["quick"], "buses": run["launch"]["buses"],
                 "job": job_id, "phase": phase, "message": message, "model": status.get("model"),
                 "has_result": phase == "done" and (folder / "summary.json").is_file(),
@@ -241,35 +258,40 @@ class Benchmarks:
         return self.local_running() or any(item["phase"] in ACTIVE for item in self.runs(active_only=True))
 
     def listing(self):
+        if self.engine_root is None:
+            return {"runs": self.runs(), "scheduled": False,
+                    "error": self.app.engine_info.get("detail") or "No local Brilliance engine is connected.",
+                    "observe": self.app.observe}
         try:
             scheduled = scheduler_script() is not None
             error = ""
         except ValueError as failure:
             scheduled, error = True, str(failure)
-        if not error and not betterbench_python():
-            error = "The bundled BetterBench runtime is unavailable. Extract the complete Brilliance ZIP."
+        if not error and not betterbench_python(self.package):
+            error = missing_betterbench()
         return {"runs": self.runs(), "scheduled": scheduled, "error": error, "observe": self.app.observe}
 
     def enqueue(self, body):
         from dashboard import check_local_preset, model_file
 
+        root = self.require_engine()
         scheduler = scheduler_script()
-        python = betterbench_python()
+        python = betterbench_python(self.package)
         if not python:
-            raise ValueError("The bundled BetterBench runtime is unavailable. Extract the complete Brilliance ZIP.")
+            raise ValueError(missing_betterbench())
         phases = body.get("phases")
         quick = body.get("quick", True)
         if not isinstance(phases, list) or not phases or any(item not in PHASES for item in phases) or type(quick) is not bool:
             raise ValueError("Choose at least one BetterBench phase.")
         launch = {key: body[key] for key in ("profile", "model_path", "buses", "context", "parallel", "drafting",
-                                             "plugin", "swa_kv") if key in body}
+                                             "provider", "plugin", "swa_kv") if key in body}
         name, profile, source, info, buses, *_rest = self.app.launch_options(launch)
         entry = info["entries"][0]
         if entry.get("capability"):
             raise ValueError("Choose a chat profile for BetterBench.")
         model = model_file(launch.get("model_path") or entry["detected"])
         check_local_preset(model, entry["detected"])
-        selected_plugin = benchmark_patch(launch, model, source)
+        selected_plugin = benchmark_patch(launch, model, source, root)
         launch.update({"model_path": str(model), "buses": buses})
         cards = buses.split(",") if buses else []
         if scheduler:
@@ -298,9 +320,11 @@ class Benchmarks:
                 "profile": str(profile.path), "profile_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
                 "model_size": identity.st_size, "model_mtime": identity.st_mtime_ns,
                 "user_dir": str(self.app.user), "desktop": self.app.desktop,
-                "download_store": (str(local_path(self.app.catalog.store_for(name), self.package))
+                "download_store": (str(local_path(self.app.catalog.store_for(name), root))
                                    if self.app.desktop else None),
-                "engine": str(self.app.exe) if self.app.exe else None,
+                "engine": str(root),
+                "engine_root": str(root),
+                "exe": str(self.app.exe) if self.app.exe else None,
                 "betterbench_python": str(python), "scheduler": str(scheduler) if scheduler else None,
                 "phases": [phase for phase in PHASES if phase in phases], "quick": quick, "job": None,
             }

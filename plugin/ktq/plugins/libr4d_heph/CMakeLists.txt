@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 Hero422
-# libr4d_heph -- RDNA4 (gfx12xx) kernels for trellis-coded MXFP4 experts, common/heph, draft record (ABI 53).
+# libr4d_heph -- RDNA4 (gfx12xx) kernels for trellis-coded MXFP4 experts, common/heph (ABI 54).
+# Windows keeps the libr4d_heph name from the V1-Next preview for M382 profile compatibility.
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
 
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(libr4d_heph LANGUAGES C CXX)
-  find_package(radiance 53 REQUIRED)
+  find_package(radiance 54 REQUIRED)
   rad_plugin_defaults()
   option(KTQ_BUILD_TESTS "Build host and device unit tests" ON)
   option(KTQ_BUILD_HIP "Build HIP device kernels when ROCm gfx12 is available" ON)
@@ -52,7 +53,12 @@ endif()
 if(R4D_BUILD_HIP)
   rad_add_plugin(libr4d_heph kernels
     SOURCES     heph_rows.cpp
-    HIP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/r4d_heph_decode.hip ${CMAKE_CURRENT_SOURCE_DIR}/r4d_heph_prefill.hip
+    HIP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/r4d_heph_decode.hip
+                ${CMAKE_CURRENT_SOURCE_DIR}/r4d_heph_decode_down.hip
+                ${CMAKE_CURRENT_SOURCE_DIR}/r4d_heph_decode_flash_up.hip
+                ${CMAKE_CURRENT_SOURCE_DIR}/r4d_heph_decode_flash_flex.hip
+                ${CMAKE_CURRENT_SOURCE_DIR}/r4d_heph_decode_flash_7168.hip
+                ${CMAKE_CURRENT_SOURCE_DIR}/r4d_heph_prefill.hip
     GPU_TARGETS ${R4D_GPU_TARGETS}
     INCLUDES    ${HEPH_INCLUDES}
   )

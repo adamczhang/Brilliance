@@ -1,8 +1,4 @@
-// New-user help in Desktop, driven in headless Chromium (dashboard_qol_test.py): fit badges and the
-// "fits my PC" filter, the first-run card for each card size, glossary terms, Help, load progress and
-// a plain-language load failure, at desktop width and 390 px. Nothing is downloaded or loaded: the
-// page's /api/status and /api/catalog replies are rewritten per scenario where the test needs a state
-// the fixture can't reach (a 16 GB card, a load in progress, a failed load).
+// Desktop help, verified-model filters, review, scan, launch status and responsive layout.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -100,7 +96,20 @@ try {
 
   // Loads the page with these reply rewrites ({ "/api/status": "(s) => ...", ... }) and waits for it.
   let injected;
-  async function open(patches = {}, hash = "#chat") {
+  const run = { date: "2026-12-01", build: "a".repeat(40), result: "pass", edition: "server", provider: "radiance",
+    reader: "test", extensions: [], hardware: "R9700", checks: ["chat"], cards: 1, buses: [3], limitations: [] };
+  const tiny = "minicpm5-2b-1card";
+  const verifiedId = "openbmb/MiniCPM5-2B-rad/minicpm5-2b-iq8r.rad@" + "a".repeat(40);
+  const registry = { schema: 1, models: [
+    { id: verifiedId, name: "MiniCPM5-2B", repo: "openbmb/MiniCPM5-2B-rad", file: "minicpm5-2b-iq8r.rad",
+      url: "https://huggingface.co/openbmb/MiniCPM5-2B-rad", download_profile: tiny, format: "rad", limitations: [],
+      runs: [{ ...run, profile: tiny }, { ...run, cards: 2, buses: [3, 9], checks: ["picture"], profile: "vision" }] },
+    { id: "flash", name: "Flash-Next", repo: "fixture/flash", file: "flash.rad", format: "rad",
+      download_profile: null, limitations: ["Local only"], runs: [{ ...run, profile: "flashnext-4card", cards: 4 }] },
+    { id: "failed", name: "Failed", runs: [{ ...run, result: "fail" }] },
+  ] };
+  async function open(patches = {}, hash = "#models") {
+    patches = { "/api/verified-models": `fake:() => (${JSON.stringify(registry)})`, ...patches };
     if (injected) await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: injected });
     ({ identifier: injected } = await page.send("Page.addScriptToEvaluateOnNewDocument", { source: wrapper(patches) }));
     // A fresh document each time (a hash-only navigation would keep the old one and its replies).
@@ -111,57 +120,30 @@ try {
     await wait(async () => await calls("^/api/status$") > 0 && await calls("^/api/catalog$") > 0, "status and catalog");
     await delay(300);
   }
-  const adapters = (cards) => `(s) => ({ ...s, adapters: ${JSON.stringify(cards)} })`;
-  const r9700 = { bus: 3, name: "AMD Radeon AI PRO R9700", bytes: 32 * GIB, integrated: false };
-  const rx16 = { bus: 3, name: "AMD Radeon RX 9070 XT", bytes: 16 * GIB, integrated: false };
-  const rx8 = { bus: 3, name: "AMD Radeon RX 7600", bytes: 8 * GIB, integrated: false };
-  const igpu = { bus: 33, name: "AMD Radeon(TM) Graphics", bytes: 2 * GIB, integrated: true };
-  const firstRun = async () => ({
-    shown: await visible("#first-run"), title: await text("#first-run-title"), facts: await text("#first-run-facts"),
-    main: await evalPage($("#first-run-start") + ".dataset.profile"),
-    starter: await visible("#first-run-starter") ? await text("#first-run-starter") : null,
-  });
-
-  // 1. First run on a 32 GB card: the one-card Qwen4-35B, with MiniCPM5-2B as the quick test.
-  await open();
-  const big = await wait(async () => { const card = await firstRun(); return card.shown && card; }, "first-run card");
-  assert.equal(big.main, "qwen4-35b-1card-df2", JSON.stringify(big));
-  assert.match(big.title, /^Try Qwen4-35B/);
-  assert.match(big.facts, /^39\.85 GiB download · one GPU/);
-  assert.doesNotMatch(big.facts, /null|undefined/);
-  assert.match(big.starter, /^Quick 3\.04 GiB test first: MiniCPM5-2B/);
-  pass("first-run-32gb", `${big.main} + ${big.starter}`);
-
-  // 2. A 16 GB card without the 16 GB profile in this build: MiniCPM5-2B only.
-  await open({ "/api/status": adapters([rx16, igpu]) });
-  const mid = await wait(async () => { const card = await firstRun(); return card.shown && card; }, "16 GB first-run card");
-  assert.equal(mid.main, "minicpm5-2b-1card", JSON.stringify(mid));
-  assert.equal(mid.starter, null);
-  assert.match(mid.facts, /3\.04 GiB download, loads in seconds/);
-  // ... and with it: the 16 GB profile, its host-RAM need, and the quick test.
-  await open({
-    "/api/status": adapters([rx16, igpu]),
-    "/api/catalog": `(c) => { const base = c.profiles.find((p) => p.profile === "qwen4-35b-1card-df2");
-      c.profiles.push({ ...base, profile: "qwen4-35b-1card-16g", title: "Qwen4-35B-A3B (16 GB card)", host_bytes: 40 * ${GIB} });
-      return c; }`,
-  });
-  const card16 = await wait(async () => { const card = await firstRun(); return card.shown && card; }, "16 GB profile card");
-  assert.equal(card16.main, "qwen4-35b-1card-16g", JSON.stringify(card16));
-  assert.match(card16.facts, /needs about 40 GiB of system RAM/);
-  assert.match(card16.starter, /^Quick 3\.04 GiB test first/);
-  // A matching GPU cannot compensate for insufficient host RAM.
-  await open({
-    "/api/status": adapters([rx16, igpu]),
-    "/api/catalog": `(c) => { const base = c.profiles.find((p) => p.profile === "qwen4-35b-1card-df2");
-      c.profiles.push({ ...base, profile: "qwen4-35b-1card-16g", fit: { state: "short" } });
-      return c; }`,
-  });
-  assert.equal((await firstRun()).main, "minicpm5-2b-1card");
-  // ... and a small card: MiniCPM5-2B.
-  await open({ "/api/status": adapters([rx8, igpu]) });
-  const small = await wait(async () => { const card = await firstRun(); return card.shown && card; }, "small-card first-run card");
-  assert.equal(small.main, "minicpm5-2b-1card");
-  pass("first-run-by-card", "16 GB: MiniCPM without the 16g profile, 16g + quick test with it; 8 GB: MiniCPM");
+  await open({}, "");
+  assert.equal(await evalPage('document.querySelector(".nav-item[aria-current=page]").hash'), "#models");
+  await wait(() => visible("#model-list [data-verified]"), "verified catalog when nothing installed");
+  assert.deepEqual(await evalPage('[...document.querySelectorAll("[data-verified]")].map(r => r.dataset.verified)'), [verifiedId, "flash"]);
+  const filter = (id, value) => evalPage(`(() => {
+    const field = ${$(id)}; field.value = ${JSON.stringify(value)}; field.dispatchEvent(new Event("change"));
+  })()`);
+  await filter("#verified-cards", "1");
+  await filter("#verified-check", "picture");
+  assert.equal(await text("#model-list"), "No matching tests.", "filters cannot be combined across runs");
+  assert(!(await visible("#launch")));
+  await filter("#verified-cards", "2");
+  assert.equal(await text("#model-list strong"), "MiniCPM5-2B");
+  assert.match(await text("#model-list small"), /\b2 GPUs\b/);
+  assert.equal(await evalPage('[...document.querySelectorAll("#model-list button")].filter(b => b.tabIndex === 0).length'), 1);
+  assert.match(await text("#verified-details article"), /PCI 3, 9.*picture/);
+  assert.equal(await evalPage('document.querySelectorAll("#verified-details article").length'), 1);
+  await filter("#verified-check", "");
+  await filter("#verified-cards", "");
+  await evalPage('document.querySelector("[data-verified=flash]").click()');
+  assert.match(await text("#verified-details"), /Local only/);
+  assert(!(await visible("#review-download")));
+  assert.equal(await calls("^/api/download-review"), 0);
+  pass("verified-models", "only passing configurations, per-run filters and local-only results");
 
   // Exercise the same review controls without touching the system clipboard,
   // scanning real drives or starting a transfer.
@@ -175,27 +157,60 @@ try {
     return { folder: "C:/fixture", parent: "C:/fixture", entries: [] };
   }`;
   await open({ "/api/browse": browse, "/api/download-review": "fake:init => ({files: [], " +
-    "destination: JSON.parse(init.body).destination || 'C:/fixture', free_bytes: 2000, confirmation: 'test'})" });
-  await evalPage("Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.__copied=text}}})");
-  await press("#open-welcome");
-  assert.equal(await evalPage($("#welcome-developer") + ".open"), false);
-  await press("#welcome-developer > summary");
-  assert(await evalPage($("#welcome-copy-command button") + ".classList.contains('secondary')"));
-  await evalPage(`(() => { const box = ${$("#welcome-hide")}; box.focus(); box.click(); })()`);
-  await wait(() => evalPage(`!${$("#welcome-hide")}.disabled && document.activeElement === ${$("#welcome-hide")}`),
-    "restore focus after saving Welcome");
-  assert(await visible("#welcome-copy"));
-  await press("#welcome-copy");
-  await wait(() => evalPage("Boolean(window.__copied)"), "copy prompt");
-  for (const [selector, title] of [['[data-welcome-doc="server"]', "SERVER.md"], ["#welcome-readme", "README.txt"]]) {
-    await press(selector);
-    await wait(async () => await text("#welcome-document-title") === title && await visible("#welcome-text"), title);
+    "destination: JSON.parse(init.body).download_dir || 'C:/fixture', free_bytes: 2000, confirmation: 'test'})" });
+  await evalPage('document.querySelector("#open-help").focus()');
+  await press("#open-help");
+  assert.equal(await evalPage('document.querySelectorAll("#help-tools summary").length'), 6);
+  const keyStroke = async (key, windowsVirtualKeyCode, text = "") => {
+    const fields = { key, code: key, windowsVirtualKeyCode };
+    await page.send("Input.dispatchKeyEvent", { type: "keyDown", ...fields, text });
+    await page.send("Input.dispatchKeyEvent", { type: "keyUp", ...fields });
+  };
+  await keyStroke("Tab", 9);
+  assert(await evalPage('document.activeElement === document.querySelector("#help-tools summary")'),
+    "Tab from the Help close button reaches the GPU check");
+  // Chromium activates a native summary on Enter's keypress, which needs text in CDP.
+  await keyStroke("Enter", 13, "\r");
+  await wait(() => visible("#help-tools details[open] code"), "keyboard access to GPU checks");
+  assert.match(await text("#help-tools details[open]"), /validate-rdna4\.ps1/);
+  const checkGuide = async (title, focus = "guide-document-title") => {
+    await wait(async () => await text("#guide-document-title") === title && await visible("#guide-text"), title);
+    assert.equal(await evalPage("document.activeElement.dataset.section || document.activeElement.id"), focus);
+    assert((await text("#guide-text")).length > 0);
+  };
+  for (const [guide, title] of [
+    ["dashboard", "DASHBOARD.md"], ["server", "SERVER.md"], ["support", "SUPPORT.md"],
+    ["performance", "PERFORMANCE.md"], ["reference", "REFERENCE.md"], ["troubleshooting", "TROUBLESHOOTING.md"],
+    ["agent", "AGENT-INSTRUCTIONS.md"], ["terms-of-use", "TERMS-OF-USE.md"], ["readme", "README.txt"],
+  ]) {
+    await press(`[data-guide="${guide}"]`);
+    await checkGuide(title);
   }
-  await press("#welcome-close");
+  // Follow a compatibility pointer, a repository link with a fragment and a specialist guide offline.
+  await press('#guide-text a[href="#guide-document-title"]');
+  await checkGuide("PREVIEW.md");
+  await press('#guide-text a[href="#memory"]');
+  await checkGuide("SUPPORT.md", "memory");
+  assert.equal(await evalPage('document.querySelector(\'[data-guide="support"]\').ariaExpanded'), "true");
+  await press('#guide-text a[href="#guide-document-title"]');
+  await checkGuide("LOOP.md");
+  assert.equal(await evalPage('document.querySelector(\'[data-guide="support"]\').ariaExpanded'), "false");
+  await press('[data-guide="dashboard"]');
+  await checkGuide("DASHBOARD.md");
+  await keyStroke("Escape", 27);
+  await wait(() => evalPage('!document.querySelector("#help").open && document.activeElement.id === "open-help"'),
+    "Escape from the guide restores Help focus");
+  await press("#open-help");
+  assert.equal(await evalPage('document.querySelector("#guide-document").hidden'), true);
+  assert.equal(await evalPage('document.querySelector("[data-guide=dashboard]").ariaExpanded'), "false");
+  assert.equal(await evalPage('document.querySelectorAll("#help-tools details[open]").length'), 0);
+  await press('[data-guide="dashboard"]');
+  await checkGuide("DASHBOARD.md");
+  await press('#help form[method="dialog"] button');
   await press("#open-settings");
   await press('#settings form[method="dialog"] button');
   await wait(() => evalPage("!document.querySelector('#settings').open"), "close settings");
-  await press("#first-run-start");
+  await press("#review-download");
   await press("#browse-destination");
   await press("#close-picker");
   await evalPage("window.__latePickerClose = true");
@@ -206,8 +221,18 @@ try {
   await evalPage("const field = document.querySelector('#download-destination'); field.value='C:/other'; field.dispatchEvent(new Event('input'))");
   await press("#check-destination");
   await wait(async () => await calls("^/api/download-review$") >= 3, "check edited folder");
+  assert(await evalPage(`window.__log.filter(r => r.address === "/api/download-review")
+    .every(r => JSON.parse(r.body).verified_id === ${JSON.stringify(verifiedId)})`), "review carries the exact verified entry");
   await press("#close-download");
   assert.equal(await calls("^/api/launch$"), 0);
+  await open({ "/api/launch": "fake:() => ({})" });
+  await press("#review-download");
+  await press("#confirm-download");
+  await wait(async () => await calls("^/api/launch$") === 1, "confirmed launch");
+  const sent = await evalPage('JSON.parse(window.__log.find(r => r.address === "/api/launch").body)');
+  assert.equal(sent.verified_id, verifiedId);
+  assert.equal(sent.profile, tiny);
+  assert.match(sent.confirmation, /^[0-9a-f]{64}$/);
   await open({ "/api/browse": browse, "/api/model-scan/settings": "fake:()=>({})",
     "/api/model-scan/start": "fake:()=>({phase:'scanning',scope:'folders',folders:0,found:0})",
     "/api/model-scan/cancel": "fake:()=>({phase:'cancelled',scope:'folders',folders:0,found:0})" }, "#models");
@@ -226,89 +251,39 @@ try {
   await press("#scan-cancel");
   await wait(async () => await calls("^/api/model-scan/cancel$") === 1, "cancel scan");
   await open({ "/api/status": "s=>({...s,stage:'downloading',can_start:false,download:{phase:'transferring',can_cancel:true,bytes:1048576,total:2147483648}})",
-    "/api/download-cancel": "fake:()=>({})" }, "#running-model");
+    "/api/download-cancel": "fake:()=>({})" }, "#models");
   assert.match(await text("#download-rate"), /1 MiB \/ 2 GiB/);
   await press("#cancel-download");
   await wait(async () => await calls("^/api/download-cancel$") === 1, "cancel download");
-  pass("welcome-and-folders", "guides, copy, settings, folder review, scan and download cancellation");
+  pass("help-and-folders", "guides, settings, folder review, scan and download cancellation");
 
-  // 3. The quick test opens the usual download review; cancelling downloads nothing and the card returns.
+  // Exercise the real missing-runtime response, then isolate observe mode with a usable runtime.
+  for (const [patches, reason] of [
+    [{}, /Brilliance Full.*BRILLIANCE_BETTERBENCH_PYTHON/],
+    [{ "/api/benchmarks": "data => ({...data, error:'', observe:true})" }, /observe mode/],
+  ]) {
+    await open(patches, "#benchmarks");
+    await wait(async () => await visible("#bench-results") && (await text("#bench-results")).includes("42 tok/s"),
+      "saved speed result");
+    assert(await visible("#bench-unavailable"));
+    assert.match(await text("#bench-unavailable"), reason);
+    for (const control of ["#bench-setup", "#bench-config", "#bench-change", "#bench-needed", "#bench-launch"]) {
+      assert(!(await visible(control)), control + " hidden when runs are unavailable");
+    }
+    assert(await visible("#bench-save-report") && await visible("#bench-save-data"));
+    assert.equal(await calls("^/api/benchmarks/start$"), 0);
+  }
+  pass("bench-history", "saved results and download controls without a runtime or in observe mode");
+
   await open();
-  await wait(() => visible("#first-run-starter"), "quick test button");
-  const priorStatus = await calls("^/api/status$");
-  await evalPage("document.dispatchEvent(new Event('visibilitychange'))");
-  await wait(async () => await calls("^/api/status$") > priorStatus, "status on return", 1500);
-  assert(await evalPage(`(() => {
-    ${$("#first-run-starter")}.click();
-    return !${$("#models")}.hidden;
-  })()`), "Local Models must be visible before the queued hashchange");
-  await wait(() => evalPage($("#download") + ".open"), "download review");
-  assert.equal(await evalPage("location.hash"), "#models");
-  const review = await evalPage(`({ title: ${$("#download-title")}.textContent, confirm: ${$("#confirm-download")}.textContent,
-    fit: ${$("#download-fit")}.textContent })`);
-  assert.match(review.title, /MiniCPM5-2B/, JSON.stringify(review));
-  assert.match(review.fit, /Likely fits/, JSON.stringify(review));
-  await evalPage($("#close-download") + ".click()");
-  await wait(() => evalPage("!" + $("#download") + ".open"), "review cancelled");
+  await press("#review-download");
+  await wait(() => visible("#download-files li"), "reviewed pinned file");
+  assert.match(await text("#download-files"), /minicpm5-2b-iq8r\.rad/);
+  assert.match(await text("#download-files"), /openbmb\/MiniCPM5-2B-rad/);
+  await press("#close-download");
   assert.equal(await calls("^/api/launch$"), 0);
-  await evalPage("location.hash = '#chat'");
-  await wait(() => visible("#first-run"), "first-run card back after cancel");
-  pass("first-run-review", `${review.title}; cancelled, no launch`);
+  pass("verified-review", "pinned download cancelled without a launch");
 
-  // 3b. The first run opens the chat when the model is ready, even when a status poll sent before the
-  // launch answers "idle" after it (the race the live walk hit). Launch and readiness are faked.
-  const launchFake = `fake:async () => { window.__launchPending = true; await new Promise((r) => setTimeout(r, 2300));
-    window.__launchPending = false; window.__launched = true; return { ok: true }; }`;
-  const statusRace = `async (s) => {
-    if (window.__launchPending) { await new Promise((r) => setTimeout(r, 1500)); return s; }
-    if (!window.__launched) return s;
-    return { ...s, stage: "ready", ready: true, message: "", generation: s.generation + 1, can_start: false, can_stop: true,
-      models: ["minicpm5-2b"], active: { profile: "minicpm5-2b-1card", model: "minicpm5-2b", title: "MiniCPM5-2B",
-        requested_buses: [3], port: 8000, devices: [], model_vram: null, chat_model: "minicpm5-2b", monitor: "", monitor_key: "" } };
-  }`;
-  await open({ "/api/launch": launchFake, "/api/status": statusRace, "/api/chat": "fake:() => ({ session: null })",
-    "/api/chat/session": "fake:init => ({ ok: true })" });
-  await wait(() => visible("#first-run-starter"), "quick test button (race)");
-  await evalPage($("#first-run-starter") + ".click()");
-  await wait(() => evalPage($("#download") + ".open && !" + $("#confirm-download") + ".disabled"), "download review (race)");
-  await evalPage($("#confirm-download") + ".click()");
-  await wait(() => calls("^/api/chat/session$"), "chat created after ready", 20_000);
-  await wait(() => visible("#chat"), "first-run opens Sandbox");
-  assert.equal(await calls("^/api/launch$"), 1);
-  await evalPage("location.hash = '#models'");
-  await press("#open-chat");
-  await wait(() => visible("#chat"), "explicit chat button opens Sandbox");
-  assert.equal(await calls("^/api/chat/session$"), 2);
-  pass("first-run-opens-chat", "a stale idle poll during the launch doesn't disarm it; ready opens the chat");
-
-  // 4. Recommended: fit badges, a starter tag, and the 4-card profile hidden until asked for.
-  await evalPage("location.hash = '#models'");
-  await evalPage(`${$('[data-filter="recommended"]')}.click()`);
-  const rows = () => evalPage(`[...document.querySelectorAll("#model-list .catalog-row")].map((row) => ({
-    profile: row.dataset.profile, badge: row.querySelector(".fit-badge")?.textContent || "",
-    start: Boolean(row.querySelector(".start-here")), reason: row.querySelector(".fit-reason")?.textContent || "" }))`);
-  const fitting = await wait(async () => { const list = await rows(); return list.length && list; }, "recommended rows");
-  assert(fitting.every((row) => row.badge === "Likely fits"), JSON.stringify(fitting));
-  assert(!fitting.some((row) => row.profile === "flashnext-4card"), "a 4-card profile shown on a one-card PC");
-  assert(fitting.find((row) => row.profile === "minicpm5-2b-1card")?.start, "starter not marked");
-  assert.equal(await text("#model-list > p.hint"), "Host memory estimated: machine report unavailable. Pin caps are unknown.");
-  assert.match(await evalPage(`[...document.querySelectorAll("#model-list p.hint")].map((n) => n.textContent).join(" ")`),
-    /1 model that needs more hardware is hidden\./);
-  await evalPage($("#show-unfit") + ".click()");
-  const all = await wait(async () => { const list = await rows(); return list.some((row) => row.profile === "flashnext-4card") && list; }, "unfit shown");
-  const four = all.find((row) => row.profile === "flashnext-4card");
-  assert.equal(four.badge, "Needs more hardware");
-  assert.equal(four.reason, "Needs 4 GPUs (this PC has 1).");
-  await evalPage($("#show-unfit") + ".click()");
-  await evalPage(`${$('[data-filter="local"]')}.click()`);
-  assert.match(await text("#model-list"), /^No model files on this PC yet\./);
-  assert.doesNotMatch(await text("#model-list"), /Host memory estimated|Pin caps/);
-  assert(!(await visible("#fit-toggle")), "the filter shows outside Recommended");
-  await evalPage(`${$('[data-filter="recommended"]')}.click()`);
-  pass("fit-badges", `${fitting.length} fit, 4-card hidden then "${four.reason}"`);
-
-  // 5. The GPU picker doesn't offer the integrated GPU.
-  await evalPage(`document.querySelector('#model-list .catalog-row[data-profile="minicpm5-2b-1card"]').click()`);
   await evalPage($("#device-picker") + ".open = true");
   const picker = await wait(async () => {
     const list = await evalPage(`[...document.querySelectorAll("#bus-options button")].map((b) => ({ bus: b.dataset.bus, disabled: b.disabled, text: b.textContent }))`);
@@ -335,23 +310,10 @@ try {
   assert.equal(unnamed, 0);
   pass("glossary-terms", terms.join(","));
 
-  // 7. Help opens the desktop guide at its Glossary section.
-  await evalPage($("#open-help") + ".click()");
-  await wait(() => evalPage($("#welcome") + ".open && !" + $("#welcome-document") + ".hidden"), "Help guide");
-  const help = await evalPage(`({ title: ${$("#welcome-document-title")}.textContent, focus: document.activeElement?.dataset?.section || "",
-    focusText: document.activeElement?.textContent || "", welcome: ${$("#welcome-start")}.textContent })`);
-  assert.equal(help.title, "DASHBOARD.md");
-  assert.equal(help.focus, "glossary", JSON.stringify(help));
-  assert.equal(help.welcome, "Get started");
-  assert(await evalPage(`/Coming from LM Studio or llama\\.cpp/.test(${$("#welcome-text")}.textContent)`));
-  await evalPage($("#welcome-close") + ".click()");
-  assert(await evalPage(`document.activeElement === ${$("#open-help")}`), "Help regained focus");
-  pass("help-glossary", "Help opens DASHBOARD.md at Glossary");
-
   // 8. A load in progress shows the engine's phase and bytes, and no red error.
   const loading = `(s) => ({ ...s, stage: "loading", ready: false, message: "Starting the model. Chat opens when it is ready.",
     load_elapsed: 75, load_progress: { phase: "reading", read_bytes: ${GIB}, total_bytes: ${3 * GIB} } })`;
-  await open({ "/api/status": loading }, "#running-model");
+  await open({ "/api/status": loading }, "#models");
   await wait(() => visible("#load-progress"), "load progress");
   const load = await evalPage(`({ stage: ${$("#load-stage")}.textContent, value: ${$("#load-meter")}.value, max: ${$("#load-meter")}.max,
     detail: ${$("#load-detail")}.textContent, error: ${$("#launch-message")}.classList.contains("error"),
@@ -367,9 +329,9 @@ try {
   // 9. A failed load names its cause and a next step.
   const failed = `(s) => ({ ...s, stage: "failed", profile: "previous-model", ready: false, message: "The server exited. See the server log.",
     cause: { cause: "vram", summary: "The model didn't fit in GPU memory.", next: "Choose a smaller model or a shorter context.", line: "hipErrorOutOfMemory" } })`;
-  await open({ "/api/status": failed }, "#running-model");
+  await open({ "/api/status": failed }, "#models");
   const cause = await wait(async () => { const t = await text("#running-message"); return /^previous-model · Loading failed/.test(t) && t; }, "failure cause");
-  assert.equal(cause, "previous-model · Loading failed. The model didn't fit in GPU memory. Choose a smaller model or a shorter context. The startup log below has the details.");
+  assert.equal(cause, "previous-model · Loading failed. The model didn't fit in GPU memory. Choose a smaller model or a shorter context. Open Server details for the startup log.");
   assert(await evalPage($("#running-message") + ".classList.contains('error')"));
   await wait(() => visible("#model-list .catalog-row"), "library available after failed load");
   await evalPage($("#model-list .catalog-row") + ".click()");
@@ -379,54 +341,20 @@ try {
   assert(!(await visible("#load-progress")));
   pass("load-failure-cause", "vram cause and next step");
 
-  // 9b. Small contexts: the hint under Context tokens below 16,384 (typed or the profile's default), and
-  // the Sandbox notice for a loaded context below 12,288 (can't chat) or 20,480 (short chats only).
-  await open({ "/api/catalog": `(c) => { const p = c.profiles.find((x) => x.profile === "minicpm5-2b-1card");
-    p.entries[0].defaults["max-model-len"] = 8192; return c; }` }, "#models");
-  await wait(async () => (await evalPage(`document.querySelectorAll("#model-list .catalog-row").length`)) > 0, "list (context hint)");
-  await evalPage(`${$('[data-filter="all"]')}.click()`);
-  await evalPage(`document.querySelector('#model-list .catalog-row[data-profile="minicpm5-2b-1card"]').click()`);
-  await evalPage($("#context-picker") + ".open = true");
-  const hint = async (value) => {
-    await evalPage(`(() => { const f = ${$("#context")}; f.value = ${JSON.stringify(value)}; f.dispatchEvent(new Event("input")); })()`);
-    return visible("#context-hint");
-  };
-  assert.equal(await evalPage($("#context") + ".placeholder"), "8192");
-  assert(await hint(""), "the profile's 8,192 default shows the hint");
-  assert(!(await hint("32768")), "32,768 typed hides the hint");
-  assert(await hint("16383"), "16,383 typed shows the hint");
-  assert(!(await hint("16384")), "16,384 typed hides the hint");
-  assert.match(await text("#context-hint"), /about 6K tokens in Chat or 9K in Agent mode before your first message/);
-  const withContext = (tokens) => `(c) => c && ({ ...c, local: true, model_context: ${tokens} })`;
-  const notices = {};
-  for (const tokens of [8192, 16384, 32768]) {
-    await open({ "/api/chat": withContext(tokens) }, "#chat");
-    await delay(400);
-    notices[tokens] = await visible("#context-size-note") ? await text("#context-size-note") : "";
-  }
-  assert.match(notices[8192], /^This model is loaded with 8,192 tokens of context\. .*Replies may fail/, notices[8192]);
-  assert.match(notices[16384], /^This model is loaded with 16,384 tokens of context, enough for short chats only/, notices[16384]);
-  assert.equal(notices[32768], "");
-  await open({ "/api/chat": withContext(8192) }, "#chat");
-  await wait(() => visible("#context-size-note"), "small-context notice");
-  await evalPage($("#context-size-note button") + ".click()");
-  await wait(async () => await evalPage("location.hash") === "#models" && await evalPage($("#context-picker") + ".open"), "Local Models with Context open");
-  pass("small-context-warnings", "hint at <16,384; notice at 8,192 and 16,384, none at 32,768; button opens Context");
-
   // 9c. The first start of an unpacked copy shows the launcher's note (dashboard.py first_start_note: the
   // launcher's decision and its 20 s of engine-log silence) beside the time, in "Starting the model".
   const NOTE = "Windows Security is checking the new files. This happens once after unpacking and can take a few minutes.";
   const firstStart = (seconds, note) => `(s) => ({ ...s, stage: "loading", ready: false, message: "Starting the model. Chat opens when it is ready.",
     load_elapsed: ${seconds}, load_progress: null, first_start_note: ${JSON.stringify(note)} })`;
-  await open({ "/api/status": firstStart(12, null) }, "#running-model");
+  await open({ "/api/status": firstStart(12, null) }, "#models");
   await wait(() => visible("#load-progress"), "load progress (first start)");
   assert.equal(await text("#load-detail"), "12 s so far");
   assert.equal(await text("#load-stage"), "Starting the model");
-  await open({ "/api/status": firstStart(45, NOTE) }, "#running-model");
+  await open({ "/api/status": firstStart(45, NOTE) }, "#models");
   const note = await wait(async () => { const t = await text("#load-detail"); return /Windows Security/.test(t) && t; }, "first-start note");
   assert.equal(note, `45 s so far · ${NOTE}`);
   assert.equal(await text("#load-stage"), "Starting the model");
-  await open({ "/api/status": firstStart(300, null) }, "#running-model");
+  await open({ "/api/status": firstStart(300, null) }, "#models");
   await wait(async () => await text("#load-detail") === "5 min 0 s so far", "no note on a later start, however long");
   pass("first-start-note", note);
 
@@ -435,7 +363,7 @@ try {
     message: "The engine is finishing its work and freeing the cards.", stop_elapsed: 185, stop_waiting: true,
     active: { profile: "minicpm5-2b-1card", model: "minicpm5-2b", title: "MiniCPM5-2B", requested_buses: [], port: 8000,
       devices: [], model_vram: {}, chat_model: "", monitor: "", monitor_key: "" } })`;
-  await open({ "/api/status": stopping }, "#running-model");
+  await open({ "/api/status": stopping }, "#models");
   const still = await wait(async () => { const t = await text("#launch-message"); return /^Still stopping/.test(t) && t; }, "still stopping");
   assert.equal(still, "Still stopping · 3 min 5 s so far. The engine is finishing its work and freeing the cards.");
   assert(!(await visible("#load-progress")), "a stop is not shown as a load");
@@ -456,18 +384,19 @@ try {
   // 9e2. Opt-in BF16 sliding-window KV shows only for eligible INT8 Glimmer profiles, defaults off,
   // and is cleared on reset and on switching away, so a stale choice can never be sent.
   const glimmerCatalog = `(c) => {
-    const eligible = c.profiles.find((p) => p.entries.length === 1 && !p.pipeline) || c.profiles[0];
+    const eligible = c.profiles.find(p => p.profile === "minicpm5-2b-1card");
+    for (const p of c.profiles) p.entries[0].detected = "C:/fixture/" + p.profile + ".rad";
     eligible.entries[0].swa_kv_plugin = "museglimmer_ktq";
     window.__swaProfile = eligible.profile;
     return c;
   }`;
-  await open({ "/api/catalog": glimmerCatalog }, "#models");
-  await evalPage(`document.querySelector('[data-filter="all"]').click()`);
+  await open({ "/api/catalog": glimmerCatalog, "/api/model-file": "fake:() => ({plugins:{choices:[], required:false}})" });
+  await evalPage(`document.querySelector('[data-filter="local"]').click()`);
   const glimmer = await evalPage("window.__swaProfile");
   assert(glimmer, "a mocked eligible Glimmer profile");
   const selectProfile = (name) => evalPage(`(() => {
-    const row = [...document.querySelectorAll("#model-list [data-profile]")]
-      .find((r) => r.dataset.profile === ${JSON.stringify(name)});
+    const row = [...document.querySelectorAll("#model-list [data-file]")]
+      .find((r) => r.dataset.file.endsWith("/" + ${JSON.stringify(name)} + ".rad"));
     if (row) row.click();
     document.querySelector("#load-settings").open = true;
     return Boolean(row);
@@ -490,35 +419,35 @@ try {
   assert(!(await evalPage($("#swa-kv") + ".checked")), "reset clears the opt-in");
   assert(!(await visible("#reset-preset")), "reset hides once defaults are restored");
   await evalPage($("#swa-kv") + ".click()");
-  const other = await evalPage(`[...document.querySelectorAll("#model-list [data-profile]")]
-    .map((r) => r.dataset.profile).find((p) => p !== ${JSON.stringify(glimmer)})`);
-  assert(other, "a noneligible profile row exists");
+  const other = "qwen4-35b-1card-mtp";
   assert(await selectProfile(other), "the noneligible profile row is shown");
   assert(!(await visible("#swa-kv-option")), "the checkbox is hidden for noneligible profiles");
   assert(!(await visible("#swa-kv-help")), "the help is hidden for noneligible profiles");
   assert(!(await evalPage($("#swa-kv") + ".checked")), "switching clears the stale opt-in");
   pass("key-refusal-clears", "cleared on key input; other errors kept; Glimmer BF16 sliding-window KV opt-in, reset and noneligible hide");
 
-  // 9f. New chats default to Chat: no / and @ hints in the composer; Agent brings them back.
   await open({}, "#chat");
   assert.equal(await evalPage($("#chat-mode") + ".value"), "chat");
-  const chatHint = await evalPage($("#prompt") + ".placeholder");
-  assert.match(chatHint, /^Message /);
-  assert.doesNotMatch(chatHint, /commands|@ files/);
-  await evalPage(`(() => { const s = ${$("#chat-mode")}; s.value = "agent"; s.dispatchEvent(new Event("change")); })()`);
-  assert.equal(await evalPage($("#prompt") + ".placeholder"), "Message Goose · / commands · @ files");
-  assert.match(await evalPage(`document.getElementById(${$("#chat-mode")}.getAttribute("aria-describedby")).textContent`), /plain chat\. Switch to Agent for tools, subagents and extensions.*Switching an open chat applies from your next message, and the model re-reads the conversation once\. New chats start in Chat\./);
-  pass("chat-mode-choice", `Chat default ("${chatHint}"), Agent shows the / and @ hints`);
+  assert(!(await visible("#workspace-path")));
+  await filter("#chat-mode", "agent");
+  assert(await visible("#workspace-path"));
+  assert(await evalPage($("#workspace-path") + ".required"));
+  pass("chat-mode-choice", "agent workspace only");
+  await press(".brand");
+  await wait(() => evalPage('location.hash === "#models" && document.activeElement.id === "models-title"'),
+    "brand link navigates from Chat to the Models heading");
+  await press(".brand");
+  assert(await evalPage('document.activeElement === document.querySelector(".brand")'),
+    "repeating the Models fragment keeps focus on the brand link");
 
-  // 10. Layout: 1280 px and 390 px, no horizontal scroll, dark, the first-run card and the list inside.
   for (const [width, height, mobile] of [[1280, 900, false], [390, 844, true]]) {
     await page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile });
-    await open();
-    await wait(() => visible("#first-run"), `first-run card at ${width}px`);
+    await open({}, "#chat");
+    await wait(() => visible("#prompt"), `composer at ${width}px`);
     const shot = async (where) => {
       const box = await evalPage(`(() => {
         const inner = document.documentElement.clientWidth;
-        const nodes = [...document.querySelectorAll("#first-run, #first-run button, #model-list .catalog-row, #model-list .fit-badge, .term")]
+        const nodes = [...document.querySelectorAll("#chat-form, #chat-form button, #model-list .catalog-row, #verified-filters, .term")]
           .filter((n) => n.getClientRects().length);
         return { inner, scroll: document.documentElement.scrollWidth,
           right: Math.max(0, ...nodes.map((n) => n.getBoundingClientRect().right)),
@@ -533,8 +462,13 @@ try {
     await shot("chat");
     await evalPage("location.hash = '#models'");
     await wait(async () => (await evalPage(`document.querySelectorAll("#model-list .catalog-row").length`)) > 0, "list");
-    await evalPage(`document.querySelector('#models .term[data-term="profile"]').click()`);
+    await wait(() => visible("#model-list"), "Models visible");
     await shot("models");
+    await press("#open-help");
+    await evalPage('document.querySelectorAll("#help-tools details").forEach(item => item.open = true)');
+    assert(await evalPage('document.querySelector("#help").scrollWidth <= document.querySelector("#help").clientWidth'),
+      `expanded tool commands wrap at ${width}px`);
+    await press('#help form[method="dialog"] button');
   }
   await page.send("Emulation.clearDeviceMetricsOverride");
   pass("qol-layout", "1280px and 390px, no horizontal scroll, dark");

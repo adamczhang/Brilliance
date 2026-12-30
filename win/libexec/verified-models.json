@@ -1,0 +1,4298 @@
+{
+  "schema": 1,
+  "models": [
+    {
+      "name": "DeepSeek V4.1 Flash 1214 V2 IQR-V4",
+      "repo": "Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD",
+      "file": "deepseek-v4.1-flash-1214-tp4-phaseb-b5-mxfp4.rad",
+      "source": "rad",
+      "revision": "50f2f4ff3e0e54f6613e276d434c31243bd34371",
+      "bytes": 253613703168,
+      "sha256": "74bc19845a50c344f7bf1986024e7af53ec766e95415918075057564e26af281",
+      "limitations": [],
+      "download_profile": "deepseek41-4card-pearcenator-v2",
+      "runs": [
+        {
+          "case": "135",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "deepseek41-4card-pearcenator-v2",
+          "profile_sha256": "fddd4bf63dd1306ca442c7ed3917f1b122af76b4c605c6f416dcacc21c88609e",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "deepseek41",
+          "extensions": [],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": true,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "135",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "deepseek41-4card-pearcenator-v2",
+          "profile_sha256": "fddd4bf63dd1306ca442c7ed3917f1b122af76b4c605c6f416dcacc21c88609e",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "deepseek41",
+          "extensions": [],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": true,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "EmbeddingGemma 2 BF16",
+      "repo": "google/embeddinggemma-2",
+      "file": "embeddinggemma2-bf16.rad",
+      "source": "conversion",
+      "revision": null,
+      "bytes": 1502429184,
+      "sha256": null,
+      "limitations": [
+        "Locally converted RAD. The link opens the source checkpoint."
+      ],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "40",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "embeddinggemma2-1card",
+          "profile_sha256": "f0d82785b17869686826ebdc2d3c3fa39cc647c0409c8a6d53d29a660bcc442d",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "embgemma2",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "embed"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "40",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "embeddinggemma2-1card",
+          "profile_sha256": "f0d82785b17869686826ebdc2d3c3fa39cc647c0409c8a6d53d29a660bcc442d",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "embgemma2",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "embed"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "ERNIE 5.5 Flash IQ3R-S DSpark",
+      "repo": "gostar77/ernie-5.5-flash-iq8r-dspark-radiance",
+      "file": "ernie55-iq3rs-iq8r-h8-dspark-experimental.rad",
+      "source": "rad",
+      "revision": "c5ed006bd22b94e3162513807f0399b931117da0",
+      "bytes": 128977899840,
+      "sha256": "61900ebb87f1a589e04073eaf05aaad6c9c9dce5a532a696a22cc6a9c7d7afbd",
+      "limitations": [],
+      "download_profile": "ernie55-4card-iq3rs-ppc-dspark",
+      "runs": [
+        {
+          "case": "120",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ernie55-4card-iq3rs-ppc-dspark",
+          "profile_sha256": "be03107165dc4ad42266a037d6d680ba10480768a21db3ad02dcc776303a7121",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "ernie55",
+          "extensions": [
+            "ernie55"
+          ],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": true,
+          "checks": [
+            "chat",
+            "automatic tool"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "120",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ernie55-4card-iq3rs-ppc-dspark",
+          "profile_sha256": "be03107165dc4ad42266a037d6d680ba10480768a21db3ad02dcc776303a7121",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "ernie55",
+          "extensions": [
+            "ernie55"
+          ],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": true,
+          "checks": [
+            "chat",
+            "automatic tool"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "ERNIE 5.5 Flash IQR-V4 U3",
+      "repo": "eniga/ernie-5.5-flash-iqr-v4",
+      "file": "ernie55-iqr-v4-u3.rad",
+      "source": "rad",
+      "revision": "4bc4c697c62567188c59dd3d77f0566039d6f695",
+      "bytes": 136361308480,
+      "sha256": "2820b86f5d422d41130a1aa16e5dfdc549ef37672a65d6a6bd11f19c199f0133",
+      "limitations": [],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "118",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ernie55-2card-iqr",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "ernie55",
+          "extensions": [
+            "ernie55"
+          ],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool"
+          ],
+          "limitations": [
+            "Adjusted profile used 12 GiB of expert RAM with file fallback."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "118",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ernie55-2card-iqr",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "ernie55",
+          "extensions": [
+            "ernie55"
+          ],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool"
+          ],
+          "limitations": [
+            "Adjusted profile used 12 GiB of expert RAM with file fallback."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "ERNIE 5.5 Flash U21",
+      "repo": "Changlang1/ernie55-u21",
+      "file": "ernie55-u21.rad",
+      "source": "rad",
+      "revision": "458a41567d506a18b56c614bc4849909e3f85ccf",
+      "bytes": 130392658240,
+      "sha256": "12cd69d098a2dc52c3ce2ddc78d746bed637d95019ba7b6a58cc62f60d9af4a0",
+      "limitations": [],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "116",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ernie55-u21-2card",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "ernie55",
+          "extensions": [
+            "ernie55"
+          ],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool"
+          ],
+          "limitations": [
+            "Adjusted profile used 12 GiB of expert RAM with file fallback."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "116",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ernie55-u21-2card",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "ernie55",
+          "extensions": [
+            "ernie55"
+          ],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool"
+          ],
+          "limitations": [
+            "Adjusted profile used 12 GiB of expert RAM with file fallback."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "FLUX.3 Klein IQ8R",
+      "repo": "StillDeadcode/radiance-flux-3-klein-iq8r",
+      "file": "flux-3-klein-iq8r.rad",
+      "source": "rad",
+      "revision": "24ab485221",
+      "bytes": 10044059904,
+      "sha256": "d1f10ea160e293a7715f16b8d5c4be3c10fbd00f4fccee8aa5e6bb0affd4a800",
+      "limitations": [
+        "Gated repository. Accept the license on Hugging Face before downloading."
+      ],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "105",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "flux3-klein-1card",
+          "profile_sha256": "87f88b1963d2b6cf51e4d57fabc8c4a34cf3c561f287294c9299300ccb719067",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "flux3",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "image"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "105",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "flux3-klein-1card",
+          "profile_sha256": "87f88b1963d2b6cf51e4d57fabc8c4a34cf3c561f287294c9299300ccb719067",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "flux3",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "image"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Gemma 4 12B I8G",
+      "repo": "keptn/gemma4-12b-i8g",
+      "file": "gemma4-12b-i8g.rad",
+      "source": "rad",
+      "revision": "57aaf8285ba2180c41493cde90ac14c333ba7954",
+      "bytes": 14804865024,
+      "sha256": "258fee3b0498faa8ce20e8c045eade497d45c2c5c959ccf9e53b846b531c4ceb",
+      "limitations": [
+        "The source repository is archived. Use a local copy."
+      ],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "50",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "gemma4-12b-1card",
+          "profile_sha256": "07ab919cfd4a36579c968e9e883edf2554303a4586d7156add66437c29c31228",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "gemma4_bf16",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "50",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "gemma4-12b-1card",
+          "profile_sha256": "07ab919cfd4a36579c968e9e883edf2554303a4586d7156add66437c29c31228",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "gemma4_bf16",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Gemma 4 31B A4",
+      "repo": "keptn/gemma4-31b-a4",
+      "file": "gemma4-31b-a4.rad",
+      "source": "rad",
+      "revision": "fb16c36a0d9ee5697d2c3d9556828a468aef99f6",
+      "bytes": 21420716032,
+      "sha256": "71bdc6c30297760a9b2db43efaa6a665de7ec9162b2a244b308439b7620c6fbe",
+      "limitations": [
+        "The source repository is archived. Use a local copy."
+      ],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "52",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "gemma4-31b-1card",
+          "profile_sha256": "a3b335a323bad085bb4091243b6862eeab06ad5ff2387587dfa4cb0c6d5260b8",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "gemma4_bf16",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "52",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "gemma4-31b-1card",
+          "profile_sha256": "a3b335a323bad085bb4091243b6862eeab06ad5ff2387587dfa4cb0c6d5260b8",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "gemma4_bf16",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "GPT-OSS 120B IQ4R-V4",
+      "repo": "AustinM731/gpt-oss-120b-iq4r-v4",
+      "file": "gpt-oss-120b-iq4r-v4.rad",
+      "source": "rad",
+      "revision": "559163bf0056f2ee97a4ef066f98d7ddb2c44c45",
+      "bytes": 69054034272,
+      "sha256": "6575cac5a4e7f31818fa38a2c7e178c8cc04c99a479dda2421a374120e017182",
+      "limitations": [],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "115",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "gpt-oss-120b-iq4r-v4-4card",
+          "profile_sha256": null,
+          "mode": "override",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "gptoss",
+          "extensions": [],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool"
+          ],
+          "limitations": [
+            "Tested with a local model override."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "115",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "gpt-oss-120b-iq4r-v4-4card",
+          "profile_sha256": null,
+          "mode": "override",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "gptoss",
+          "extensions": [],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool"
+          ],
+          "limitations": [
+            "Tested with a local model override."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Hy4.1 Flash INT4 DFly2.1",
+      "repo": "dad-vibes/Hy4.1-Flash-INT4-W4A8-FP8-rad-DFLY2",
+      "file": "Hy4.1-Flash-INT4-W4A8-FP8-Radiance-DFLY2.rad",
+      "source": "rad",
+      "revision": "33ce285c5efb83f2dd819afb6ad4d589d76ae9ff",
+      "bytes": 215406645248,
+      "sha256": "639d44c67f7b5b3793732d42ffef8c1eaede502dc69f5cfb77fbe3483a8ce7e5",
+      "limitations": [
+        "Local file matches the joined file from the 21 published parts."
+      ],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "nvme5",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "hy41-4card",
+          "profile_sha256": null,
+          "mode": "override",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "hyv4flash",
+          "extensions": [],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "Tested with a local model override.",
+            "Used disk Engram, vision in RAM and thinking off."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Hy4.1 Flash IQR-V4 4.66 bpw",
+      "repo": "Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD",
+      "file": "hy41-flash-iqr-v4-4.66bpw.rad",
+      "source": "rad",
+      "revision": "3a006e789ba65bf03668cd455ec4e477ed02da71",
+      "bytes": 164831170560,
+      "sha256": "b8ebcbfe3d47ad499c1ecef85afc82fa1b91dd325a7987030508d4e677a98338",
+      "limitations": [],
+      "download_profile": "hy41-iqr-4card",
+      "runs": [
+        {
+          "case": "137",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "hy41-iqr-4card",
+          "profile_sha256": "0dcf089204612ee957f05de6dde7e01877a5189135c7c26837693da31e3e21dd",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "hyv4flash",
+          "extensions": [],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "required tool",
+            "picture"
+          ],
+          "limitations": [
+            "Automatic tool selection failed in this run. Required selection passed."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "hyiq",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "hy41-iqr-4card",
+          "profile_sha256": "0dcf089204612ee957f05de6dde7e01877a5189135c7c26837693da31e3e21dd",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "hyv4flash",
+          "extensions": [],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture",
+            "two video orders"
+          ],
+          "limitations": [
+            "Tool and video probes used no_think."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "137",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "hy41-iqr-4card",
+          "profile_sha256": "0dcf089204612ee957f05de6dde7e01877a5189135c7c26837693da31e3e21dd",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "hyv4flash",
+          "extensions": [],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "required tool",
+            "picture"
+          ],
+          "limitations": [
+            "Automatic tool selection failed in this run. Required selection passed."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "hyiq",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "hy41-iqr-4card",
+          "profile_sha256": "0dcf089204612ee957f05de6dde7e01877a5189135c7c26837693da31e3e21dd",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "hyv4flash",
+          "extensions": [],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture",
+            "two video orders"
+          ],
+          "limitations": [
+            "Tool and video probes used no_think."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Hy4.1 Flash KTQ M350",
+      "repo": "Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance",
+      "file": "hy41-flash-ktq-m350.rad",
+      "source": "rad",
+      "revision": "bbfe74f8c95c39353072cc727fd380566df14641",
+      "bytes": 161565141384,
+      "sha256": "dd3d9f143b5e419bc589f2e9499bfeb76310c1b4989025679b91acb2a6a6f21c",
+      "limitations": [],
+      "download_profile": "hy41-ktq-4card",
+      "runs": [
+        {
+          "case": "117",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "hy41-ktq-4card",
+          "profile_sha256": "bb90931c8826ea3589f41abd49a2527939162301eaca7329023d99533b3b0480",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.13.0-r0.7.12",
+          "reader": "hyv4flash_ktq",
+          "extensions": [],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "required tool",
+            "picture"
+          ],
+          "limitations": [
+            "Automatic tool selection failed in this run. Required selection passed."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "hykt",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "hy41-ktq-2card",
+          "profile_sha256": "94fcdcaee644066328cc9212d3cdb1669669a5759884d709590cf9deb8e0db10",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.13.0-r0.7.12",
+          "reader": "hyv4flash_ktq",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture",
+            "two video orders"
+          ],
+          "limitations": [
+            "Tool and video probes used no_think."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "117",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "hy41-ktq-4card",
+          "profile_sha256": "bb90931c8826ea3589f41abd49a2527939162301eaca7329023d99533b3b0480",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.14.0-r0.7.15",
+          "reader": "hyv4flash_ktq",
+          "extensions": [],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "required tool",
+            "picture"
+          ],
+          "limitations": [
+            "Automatic tool selection failed in this run. Required selection passed."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "hykt",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "hy41-ktq-2card",
+          "profile_sha256": "94fcdcaee644066328cc9212d3cdb1669669a5759884d709590cf9deb8e0db10",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.14.0-r0.7.15",
+          "reader": "hyv4flash_ktq",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture",
+            "two video orders"
+          ],
+          "limitations": [
+            "Tool and video probes used no_think."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Ideogram 4.6 Dev IQ8R-V4",
+      "repo": "dad-vibes/Ideogram-4.6-dev-IQ8R-V4-Radiance",
+      "file": "ideogram-4.6-dev-iq8r-v4-radiance-2.9.rad",
+      "source": "rad",
+      "revision": "5c5cf6a783a116b7b74f184b01c2113699e29f17",
+      "bytes": 25348116480,
+      "sha256": "e0ec5c774286a0f48921e0fc611666b17bfb59c8d67ce1017a9a5f2f6a085916",
+      "limitations": [],
+      "download_profile": "ideogram-46-dev-iq8r-v4-1card",
+      "runs": [
+        {
+          "case": "26",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ideogram-46-dev-iq8r-v4-1card",
+          "profile_sha256": "e73eac11542e74875a2e2760ce35ec7bd6ba712957ed681673f5c57167fefb6c",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "ideogram46",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "image"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "26",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ideogram-46-dev-iq8r-v4-1card",
+          "profile_sha256": "e73eac11542e74875a2e2760ce35ec7bd6ba712957ed681673f5c57167fefb6c",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "ideogram46",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "image"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Inkling 2 Mini IQ4R-V4",
+      "repo": "StillDeadcode/inkling-2-mini-iq4r-v4",
+      "file": "inkling-2-mini-iq4r-v4.rad",
+      "source": "rad",
+      "revision": "e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e",
+      "bytes": 15496360448,
+      "sha256": "1522e6d7e0432cd8308ba0478a969d678648d0245983d05e964caecb4b03dcc9",
+      "limitations": [],
+      "download_profile": "inkling2-mini-iqr-v4-1card",
+      "runs": [
+        {
+          "case": "96",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "inkling2-mini-iqr-v4-1card",
+          "profile_sha256": "440d6321b4b49791a4555cc440a4e3bf8803cb396bea43e153b10b58de41222c",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "inkling2",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "96",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "inkling2-mini-iqr-v4-1card",
+          "profile_sha256": "440d6321b4b49791a4555cc440a4e3bf8803cb396bea43e153b10b58de41222c",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "inkling2",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Krea 2 Turbo IQ8R",
+      "repo": "StillDeadcode/krea-2-turbo-radiance-iq8r",
+      "file": "krea-2-turbo-iq8r.rad",
+      "source": "rad",
+      "revision": "ce367cdbd0",
+      "bytes": 17579659264,
+      "sha256": "cdee72e5e09790c869350e7a46da60de418343ff47bd45ff589a6a695dc135ec",
+      "limitations": [
+        "Gated repository. Accept the license on Hugging Face before downloading."
+      ],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "97",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "krea2-turbo-1card",
+          "profile_sha256": "5ac81efc95c09fb257c3f738efffff518b7bf090227da10871d32e7942d58bfc",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "krea2",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "image"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "97",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "krea2-turbo-1card",
+          "profile_sha256": "5ac81efc95c09fb257c3f738efffff518b7bf090227da10871d32e7942d58bfc",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "krea2",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "image"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Llama 3.1 Nemotron Safety Guard 8B v3",
+      "repo": "nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3",
+      "file": "",
+      "source": "checkpoint",
+      "revision": "8fdc246b",
+      "bytes": null,
+      "sha256": null,
+      "limitations": [],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "guard",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "safety-guard",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "llama_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "classification"
+          ],
+          "limitations": [
+            "Tested with a custom profile."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "guard",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "safety-guard",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "llama_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "classification"
+          ],
+          "limitations": [
+            "Tested with a custom profile."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "LTX 2.5 Distilled IQ8R",
+      "repo": "StillDeadcode/radiance-ltx-2.5-distilled-iq8r",
+      "file": "ltx-2.5-distilled-iq8r.rad",
+      "source": "rad",
+      "revision": "846ac91e0bf85d2c1c72d67eeb08525d767ca691",
+      "bytes": 39578374144,
+      "sha256": "308e7bcd2b88c352118eeebd5803827158819e960dc371b9c2a8a86ae45f1db1",
+      "limitations": [
+        "Gated repository. Accept the license on Hugging Face before downloading."
+      ],
+      "download_profile": "ltx-2.5-1card",
+      "runs": [
+        {
+          "case": "106",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ltx-2.5-1card",
+          "profile_sha256": "336538b042c0b8e84e157071756f0e7b9dfc13cc2fb63b6dc4b206d48b4e37af",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "ltx2",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "video"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "106",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ltx-2.5-1card",
+          "profile_sha256": "336538b042c0b8e84e157071756f0e7b9dfc13cc2fb63b6dc4b206d48b4e37af",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "ltx2",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "video"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "MiniCPM5 2B IQ8R",
+      "repo": "StillDeadcode/minicpm5-2b-iq8r",
+      "file": "minicpm5-2b-iq8r.rad",
+      "source": "rad",
+      "revision": "5fdbcc99560829da68659bf4fa6cbf1f356ccfc1",
+      "bytes": 3267162112,
+      "sha256": "6048448b1ffbb29df9ed44d5277cc00fc71db686959cc67f678c203e4d1d80ac",
+      "limitations": [],
+      "download_profile": "minicpm5-2b-1card",
+      "runs": [
+        {
+          "case": "99",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "minicpm5-2b-1card",
+          "profile_sha256": "ca61deb83daccbc3c9ae7880161f1b46ee97017cf65911a1e4b5d3be91e8cc1a",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "llama_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "99",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "minicpm5-2b-1card",
+          "profile_sha256": "ca61deb83daccbc3c9ae7880161f1b46ee97017cf65911a1e4b5d3be91e8cc1a",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "llama_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Ministral 3 3B Vision BF16",
+      "repo": "mistralai/Ministral-3-3B-Instruct-2512-BF16",
+      "file": "ministral3-3b-vision-bf16.rad",
+      "source": "conversion",
+      "revision": null,
+      "bytes": 8509988864,
+      "sha256": null,
+      "limitations": [
+        "Locally converted RAD. The link opens the source checkpoint."
+      ],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "67",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ministral3-3b-1card",
+          "profile_sha256": "22a4c60e4b63283c440e3dda6266c3d5f8b393990a8d2dd9b86dd0324a31488c",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "mistral3",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "67",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ministral3-3b-1card",
+          "profile_sha256": "22a4c60e4b63283c440e3dda6266c3d5f8b393990a8d2dd9b86dd0324a31488c",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "mistral3",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Muse Glimmer 1.5 30B INT4 QAD IQ4R V4 DFlash2 Vision",
+      "repo": "magiccodingman/Muse-Glimmer-1.5-30B-INT4-QAD-IQR-V4",
+      "file": "Muse-Glimmer-1.5-30B-INT4-QAD-IQ4R-V4-DFlash2-Vision.rad",
+      "revision": "c35045ed934d625d2cd12712ba92fff1dea16952",
+      "bytes": 20371193856,
+      "sha256": "0a5bdb87b6f94a9201601771944881784944a1f34eb1fbec763eb66fad3a4e45",
+      "source": "rad",
+      "limitations": [
+        "One request at a time with a 32,768-token context limit."
+      ],
+      "download_profile": "muse-glimmer-1.5-30b-qad-iq4r-1card",
+      "runs": [
+        {
+          "case": "glimmer-qad-iq4r",
+          "date": "2026-12-29",
+          "build": "61296f581bbd1688b7641228f01ee7454c28100a",
+          "edition": "full",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-qad-iq4r-1card",
+          "profile_sha256": "dd1e327998924ab4b256f7798e7f4658f0a0723153de3b7768eb51b1b734b3d2",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "museglimmer",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "glimmer-qad-iq4r",
+          "date": "2026-12-29",
+          "build": "61296f581bbd1688b7641228f01ee7454c28100a",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-qad-iq4r-1card",
+          "profile_sha256": "dd1e327998924ab4b256f7798e7f4658f0a0723153de3b7768eb51b1b734b3d2",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "museglimmer",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Muse Glimmer 1.5 30B IQ4R",
+      "repo": "Danielkgr/Muse-Glimmer-1.5-30B-IQ4R-Radiance",
+      "file": "Muse-Glimmer-1.5-30B-IQ4R.rad",
+      "source": "rad",
+      "revision": "b2cc2604d3030ede81749d50f21e8d001f5c7340",
+      "bytes": 24096296960,
+      "sha256": "ab4b0d5df3a23d80851ef94325d73519c2d259b972a2940c7cf20bf5e6fb5a09",
+      "limitations": [],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "nvme7",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-2card",
+          "profile_sha256": null,
+          "mode": "override",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "museglimmer",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "Tested with a local model override."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Muse Glimmer 1.5 30B IQ8R",
+      "repo": "Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance",
+      "file": "Muse-Glimmer-1.5-30B-IQ8R.rad",
+      "source": "rad",
+      "revision": "e333fce4b804207f164b5f2c648d38f43f824c87",
+      "bytes": 36547170304,
+      "sha256": "1dcb04ba0680497be7d375e76ef7cd98fe1340496ced504318a0522866307c48",
+      "limitations": [],
+      "download_profile": "muse-glimmer-1.5-30b-2card",
+      "runs": [
+        {
+          "case": "nvme1",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-2card",
+          "profile_sha256": "708879a77b248213421acffa21c0a9f7bd67cfa73f14eeaaa3e5993515d1f87d",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "museglimmer",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Muse Glimmer 1.5 30B KTQ H650",
+      "repo": "keptn/muse-glimmer-1.5-30b-ktq",
+      "file": "muse-glimmer-1.5-30b-ktq-v1-h650-tp2.rad",
+      "source": "rad",
+      "revision": "57cac2124833a088fb6e4de0622145b111113d46",
+      "bytes": 33093279744,
+      "sha256": "b765c6f084f771a7d8ffc227f4baf06660c2b18a48bb72515acf419b2ce39d3b",
+      "limitations": [],
+      "download_profile": "muse-glimmer-1.5-30b-ktq-2card",
+      "runs": [
+        {
+          "case": "126",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-ktq-2card",
+          "profile_sha256": "b193e9df8bcff651dbd134c3911d980a2121ac54ce813fcd7b5f440ab06c1a07",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.13.0-r0.7.12",
+          "reader": "museglimmer_ktq",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "126",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-ktq-2card",
+          "profile_sha256": "b193e9df8bcff651dbd134c3911d980a2121ac54ce813fcd7b5f440ab06c1a07",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.14.0-r0.7.15",
+          "reader": "museglimmer_ktq",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Muse Glimmer 1.5 30B KTQ H700",
+      "repo": "keptn/muse-glimmer-1.5-30b-ktq",
+      "file": "muse-glimmer-1.5-30b-ktq-v1-h700-tp2.rad",
+      "source": "rad",
+      "revision": "bf2c21ea870f4a6e978609d59a2ce56e47d50bdc",
+      "bytes": 34661416960,
+      "sha256": "a7baad9d9aebb829210c13c1f5a65b18c04391fdbfcabe94fb3cbfc2ce9b3265",
+      "limitations": [],
+      "download_profile": "muse-glimmer-1.5-30b-ktq-2card-h700",
+      "runs": [
+        {
+          "case": "nvme3",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-ktq-2card-h700",
+          "profile_sha256": "7dd7a74bc0561a953d902dbf5fb3fef03eb31099e3c8f0daf0815253551267e3",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.14.0-r0.7.15",
+          "reader": "museglimmer_ktq",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Muse Glimmer 1.5 30B KTQ M450",
+      "repo": "keptn/muse-glimmer-1.5-30b-ktq",
+      "file": "muse-glimmer-1.5-30b-ktq-v1-m450-tp1.rad",
+      "source": "rad",
+      "revision": "bf2c21ea870f4a6e978609d59a2ce56e47d50bdc",
+      "bytes": 25479135232,
+      "sha256": "8f8f018546574e854b7af7f2df2a99814a87615ad776d7c86a83b560f9756d4d",
+      "limitations": [
+        "The built-in profile fetches M500. This run used M450."
+      ],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "127",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-ktq-1card",
+          "profile_sha256": null,
+          "mode": "override",
+          "provider": "ktq",
+          "version": "2.13.0-r0.7.12",
+          "reader": "museglimmer_ktq",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "Tested with a local model override."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "127",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-ktq-1card",
+          "profile_sha256": null,
+          "mode": "override",
+          "provider": "ktq",
+          "version": "2.14.0-r0.7.15",
+          "reader": "museglimmer_ktq",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "Tested with a local model override."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Muse Glimmer 1.5 30B KTQ M500",
+      "repo": "keptn/muse-glimmer-1.5-30b-ktq",
+      "file": "muse-glimmer-1.5-30b-ktq-v1-m500-tp1.rad",
+      "source": "rad",
+      "revision": "57cac2124833a088fb6e4de0622145b111113d46",
+      "bytes": 27051655168,
+      "sha256": "cbdc712d2773af195156fad1ea9ba75e4ee3e3aac7d27665a3fbc893c169335c",
+      "limitations": [],
+      "download_profile": "muse-glimmer-1.5-30b-ktq-1card",
+      "runs": [
+        {
+          "case": "128",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-ktq-1card",
+          "profile_sha256": "cccca2c934def7145b0c69b40a5827f7bc890c052337851a50750f65f99b6770",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.13.0-r0.7.12",
+          "reader": "museglimmer_ktq",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "128",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-ktq-1card",
+          "profile_sha256": "cccca2c934def7145b0c69b40a5827f7bc890c052337851a50750f65f99b6770",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.14.0-r0.7.15",
+          "reader": "museglimmer_ktq",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Muse Glimmer 1.5 30B KTQ M555 DFlash2",
+      "repo": "keptn/muse-glimmer-1.5-30b-ktq",
+      "file": "muse-glimmer-1.5-30b-ktq-v1-m555-dflash2.rad",
+      "source": "rad",
+      "revision": "16fc920c6f5c94c0a53bae26ee6de13d23841b5d",
+      "bytes": 27466985472,
+      "sha256": "f1aa65a85c112cdf4e6cb96471d64d0f67df573fca8f27509328ae00ec776230",
+      "limitations": [],
+      "download_profile": "muse-glimmer-1.5-30b-ktq-2card-m555",
+      "runs": [
+        {
+          "case": "129",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-ktq-2card-m555",
+          "profile_sha256": "04ecc2ccfc36f52f6a3af2c432c5bc2a5128a5f50adc19d3de3d6576671f0d21",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.13.0-r0.7.12",
+          "reader": "museglimmer_ktq",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "129",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-ktq-2card-m555",
+          "profile_sha256": "04ecc2ccfc36f52f6a3af2c432c5bc2a5128a5f50adc19d3de3d6576671f0d21",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.14.0-r0.7.15",
+          "reader": "museglimmer_ktq",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Muse Glimmer 1.5 30B KTQ M595 v2.2",
+      "repo": "ktquant/muse-glimmer-1.5-30b-ktq",
+      "file": "muse-glimmer-1.5-30b-ktq-v1-m595-dflash2.rad",
+      "source": "rad",
+      "revision": "a2ace7fe31e40f991c7fb1d3c4606fa56e6c86c4",
+      "bytes": 28646588416,
+      "sha256": "7b56f178163bb2fd66e893431009589e8d91d8b01f6610309b398deddc8f0add",
+      "limitations": [],
+      "download_profile": "muse-glimmer-1.5-30b-ktq-1card-m595",
+      "runs": [
+        {
+          "case": "60",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-ktq-1card-m595",
+          "profile_sha256": "8a695ac45af09ac487e57c0230d6b5e9eaccbb6916bfff642efee4fe245d70c8",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.13.0-r0.7.12",
+          "reader": "museglimmer_ktq",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "60",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-ktq-1card-m595",
+          "profile_sha256": "8a695ac45af09ac487e57c0230d6b5e9eaccbb6916bfff642efee4fe245d70c8",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.14.0-r0.7.15",
+          "reader": "museglimmer_ktq",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Muse Glimmer 1.5 30B KTQ M595 v2.3",
+      "repo": "ktquant/muse-glimmer-1.5-30b-ktq",
+      "file": "muse-glimmer-1.5-30b-ktq-v1-m595-dflash2.rad",
+      "source": "rad",
+      "revision": "e2166990a64c2cd77a291304dcf4b59078b74210",
+      "bytes": 28646641664,
+      "sha256": "a074ffba77df6706760271af22e193e408ae12b71141e629cb095c979df83270",
+      "limitations": [],
+      "download_profile": "muse-glimmer-1.5-30b-ktq-1card-m595-v23",
+      "runs": [
+        {
+          "case": "62",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-ktq-1card-m595-v23",
+          "profile_sha256": "4d12cad0f10be8f8007ca84c2e426a6fefe93c94138151936c57ac2e528ec240",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.13.0-r0.7.12",
+          "reader": "museglimmer_ktq",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "62",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-1.5-30b-ktq-1card-m595-v23",
+          "profile_sha256": "4d12cad0f10be8f8007ca84c2e426a6fefe93c94138151936c57ac2e528ec240",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.14.0-r0.7.15",
+          "reader": "museglimmer_ktq",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Muse Glimmer 30B IQ8R DFlash",
+      "repo": "StillDeadcode/muse-glimmer-30b-iq8r-dflash",
+      "file": "muse-glimmer-30b-iq8r-dflash.rad",
+      "source": "rad",
+      "revision": "84a19f7cd9f9076d170f2f06f2592cdb14e85081",
+      "bytes": 38292385792,
+      "sha256": "7f1649d5a4965e8bd1d92924e172aab38e94eb596e2df86c52a4e1924ab1f60b",
+      "limitations": [],
+      "download_profile": "muse-glimmer-30b-2card",
+      "runs": [
+        {
+          "case": "100",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-30b-2card",
+          "profile_sha256": "03a3c7080f19974e035c8acd0b4a62300ddd4b0da9479a1ffaa826aa1ebee12d",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "museglimmer",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "100",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "muse-glimmer-30b-2card",
+          "profile_sha256": "03a3c7080f19974e035c8acd0b4a62300ddd4b0da9479a1ffaa826aa1ebee12d",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "museglimmer",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "NemoChonk Flash 422B IQ8R",
+      "repo": "EuLocal-Ai/NemoChonk-Flash-422B-A24B-IQ8R-Radiance",
+      "file": "nemochonk-flash-422b-a24b-preview-iq8r.rad",
+      "source": "rad",
+      "revision": "68675b76221ad90de109982d763fd0b489ea6e60",
+      "bytes": 246696266440,
+      "sha256": "79024f1d1b2c28d33f7f1c7f1496dceba3e5b79366f98f0444d769a775cc5d23",
+      "limitations": [],
+      "download_profile": "nemochonk-flash-4card",
+      "runs": [
+        {
+          "case": "nvme4",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemochonk-flash-4card",
+          "profile_sha256": "9512213b5ed9d33615bcb52257cc4e4abc9d59d0b023154135be14260f598eb8",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "mistrallarge5",
+          "extensions": [
+            "nemochonk"
+          ],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool"
+          ],
+          "limitations": [
+            "One text session with disk fallback. Vision and drafting were disabled."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "NemoChonk Flash 422B Pruned IQ3R GPTQ",
+      "repo": "Pearcenator/NemoChonk-Flash-422B-Pruned-IQ3R-GPTQ-RAD",
+      "file": "nemochonk-flash-422b-pruned-iq3r-gptq.rad",
+      "source": "rad",
+      "revision": "6e0e1ad31e24051eb59482c971890188511fae0e",
+      "bytes": 177944342528,
+      "sha256": "de23ea87b6b70d9531da53665167c5d945bbf7dd874be78fec5b9a1af337a282",
+      "limitations": [],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "139",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemochonk-flash-pruned-iq3r-gptq-4card",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "mistrallarge5",
+          "extensions": [
+            "nemochonk",
+            "mesh"
+          ],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": true,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "Adjusted profile used whole experts and a 30 GiB pinned pool with file fallback."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "139",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemochonk-flash-pruned-iq3r-gptq-4card",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "mistrallarge5",
+          "extensions": [
+            "nemochonk",
+            "mesh"
+          ],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": true,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "Adjusted profile used whole experts and a 30 GiB pinned pool with file fallback."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "NemoChonk Flash 422B Pruned IQ3R-S",
+      "repo": "gostar77/NemoChonk-Flash-422B-IQ3R-Pruned-RAD",
+      "file": "nemochonk-flash-422b-iq3r-s-pruned.rad",
+      "source": "rad",
+      "revision": "a9a26d7b790a1c94ff9f315a5e392419c22c1d29",
+      "bytes": 172288323584,
+      "sha256": "af066553a9ea84a1e4af39ea7128d9f81286cd1f864f66927671a4186679225e",
+      "limitations": [],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "121",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemochonk-flash-pruned-4card",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "mistrallarge5",
+          "extensions": [
+            "nemochonk",
+            "mesh"
+          ],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": true,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "Adjusted profile used whole experts and a 30 GiB pinned pool with file fallback."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "121",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemochonk-flash-pruned-4card",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "mistrallarge5",
+          "extensions": [
+            "nemochonk",
+            "mesh"
+          ],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": true,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "Adjusted profile used whole experts and a 30 GiB pinned pool with file fallback."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "NemoChonk Nano 95B KTQ H385 MTP2B",
+      "repo": "keptn/nemochonk-nano-95B-a7b-preview-ktq",
+      "file": "nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad",
+      "source": "rad",
+      "revision": "65e6540f35e0cd196385f21a917ae71ea6d92256",
+      "bytes": 54690541568,
+      "sha256": "5ba3772fe486b935efce5634945a98013bbcac7b2f8b65cf9a4af8a81f9c8412",
+      "limitations": [],
+      "download_profile": "nemochonk-nano-ktq-2card-mtp",
+      "runs": [
+        {
+          "case": "131",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemochonk-nano-ktq-2card-mtp",
+          "profile_sha256": "e9b0342afe20eb5fee7e99eaab4cfb8cd0cd25fb56aa5da35c50619e1ad4ae02",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.13.0-r0.7.12",
+          "reader": "nemochonk_ktq",
+          "extensions": [
+            "nemochonk"
+          ],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "131",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemochonk-nano-ktq-2card-mtp",
+          "profile_sha256": "e9b0342afe20eb5fee7e99eaab4cfb8cd0cd25fb56aa5da35c50619e1ad4ae02",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.14.0-r0.7.15",
+          "reader": "nemochonk_ktq",
+          "extensions": [
+            "nemochonk"
+          ],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "NemoChonk Nano 95B KTQ V1-Next M382",
+      "repo": "ktquant/nemochonk-nano-95B-a7b-preview-ktq",
+      "file": "v1-next/nemochonk-nano-95b-a7b-preview-ktq-v1-next-m382.rad",
+      "source": "rad",
+      "revision": "9974d467bb246b76f7f2783e1abf1f70a88e7268",
+      "bytes": 54287888384,
+      "sha256": "781ccd9639fad69cf0e8db1331471363779013e0d411e18ab523395df273999f",
+      "limitations": [
+        "Verified on four cards only. An earlier two-card run stalled."
+      ],
+      "download_profile": "nemochonk-nano-ktq-next-m382-4card",
+      "runs": [
+        {
+          "case": "134",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemochonk-nano-ktq-next-m382-4card",
+          "profile_sha256": "b285b5fb0de953465ac14d1739abfe3649863d221b9bfb2021e8823872af0cd9",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.13.0-r0.7.12",
+          "reader": "nemochonk_ktq",
+          "extensions": [
+            "nemochonk"
+          ],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "134",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemochonk-nano-ktq-next-m382-4card",
+          "profile_sha256": "b285b5fb0de953465ac14d1739abfe3649863d221b9bfb2021e8823872af0cd9",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.14.0-r0.7.15",
+          "reader": "nemochonk_ktq",
+          "extensions": [
+            "nemochonk"
+          ],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "NemoChonk Nano IQ2R-XL DFlash2",
+      "repo": "danielcherubini/NemoChonk-Nano-95B-A7B-Preview-Radiance",
+      "file": "nemochonk-nano-iq2r-xl-df2.rad",
+      "source": "rad",
+      "revision": "11bc838b60d36f8c5e60165e7e9f05cba9570017",
+      "bytes": 36871710720,
+      "sha256": "8f6952dbfafec97a24c6fe79a34307a5b5120efba73b177df61cd173d738e141",
+      "limitations": [],
+      "download_profile": "nemochonk-nano-iq2r-xl-df2-2card",
+      "runs": [
+        {
+          "case": "28",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemochonk-nano-iq2r-xl-df2-2card",
+          "profile_sha256": "ae9caf47b43bdf4174b343a559ef41f62f2100a0221c81dbc266f898dd32e028",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "mistrallarge5",
+          "extensions": [
+            "nemochonk",
+            "mesh"
+          ],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "28",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemochonk-nano-iq2r-xl-df2-2card",
+          "profile_sha256": "ae9caf47b43bdf4174b343a559ef41f62f2100a0221c81dbc266f898dd32e028",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "mistrallarge5",
+          "extensions": [
+            "nemochonk",
+            "mesh"
+          ],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "NemoChonk Nano IQ8R",
+      "repo": "1337Hero/nemochonk-nano-native-radiance",
+      "file": "nemochonk-nano-iq8r.rad",
+      "source": "rad",
+      "revision": "a917529abc0e5ae385d600b3dcab8bd0980ad584",
+      "bytes": 59214630912,
+      "sha256": "d56c59dbd7310c4dac42d69878b84bea2504abb2f764d742548e9a3561c4da29",
+      "limitations": [],
+      "download_profile": "nemochonk-nano-2card",
+      "runs": [
+        {
+          "case": "114",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemochonk-nano-2card",
+          "profile_sha256": "29f39734ae3fd40d8dbad4131fb9bfe61db808047c0eb850ee0175a78b9b914c",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "mistrallarge5",
+          "extensions": [
+            "nemochonk"
+          ],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "114",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemochonk-nano-2card",
+          "profile_sha256": "29f39734ae3fd40d8dbad4131fb9bfe61db808047c0eb850ee0175a78b9b914c",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "mistrallarge5",
+          "extensions": [
+            "nemochonk"
+          ],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Nemotron 3.5 Bolt 74B W4A8",
+      "repo": "keptn/nemotron-3.5-bolt-74b-a9b-w4a8",
+      "file": "nemotron-3.5-bolt-74b-a9b-w4a8.rad",
+      "source": "rad",
+      "revision": "de9d8690736c3e6b752a4a4d716dfbd7d64ad7d2",
+      "bytes": 46283137024,
+      "sha256": "55ff1ec4460ec9f5cf92e52d91a8c158dffee241d3b1a06f5a2f15ed0bbb7698",
+      "limitations": [],
+      "download_profile": "nemotron-bolt-74b-2card",
+      "runs": [
+        {
+          "case": "53",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemotron-bolt-74b-2card",
+          "profile_sha256": "18f40879e19624d9b96ca9e1b469008a7c46232d64db2d0d6411301cfefc5acc",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "nemotronh",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "53",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemotron-bolt-74b-2card",
+          "profile_sha256": "18f40879e19624d9b96ca9e1b469008a7c46232d64db2d0d6411301cfefc5acc",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "nemotronh",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Nemotron 3.5 Bolt E4B A4",
+      "repo": "keptn/nemotron-3.5-bolt-e4b-a4",
+      "file": "nemotron-3.5-bolt-e4b-a4.rad",
+      "source": "rad",
+      "revision": "11795243a27a9ce62d9daaef64ef631fac3a8d33",
+      "bytes": 12365275136,
+      "sha256": "c7580afdfdba64632127570c9d67fe851e94059ee6202b20c791f132350d8087",
+      "limitations": [],
+      "download_profile": "nemotron-bolt-e4b-a4-1card",
+      "runs": [
+        {
+          "case": "nvme2",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemotron-bolt-e4b-a4-1card",
+          "profile_sha256": "6630f0cd056f573dd03861f474eec461469bbf38d1e6af37f2d74b96600b49a4",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "gemma4_bf16",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Nemotron 3.5 Bolt E4B EXL3 6.0 bpw",
+      "repo": "keptn/nemotron-3.5-bolt-e4b-exl3",
+      "file": "nemotron-3.5-bolt-e4b-exl3-6.0bpw.rad",
+      "source": "rad",
+      "revision": "1007820b4a4b2842905cf66fb5945b253cb47e2b",
+      "bytes": 8942616576,
+      "sha256": "8cede0c7ade933f4674fe33690987746e7f7c2270783cd392c72eed387475028",
+      "limitations": [],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "nvme10",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemotron-3.5-bolt-e4b-exl3-6.0bpw-1card",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "ktq",
+          "version": "2.14.0-r0.7.15",
+          "reader": "gemma4_ktq",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "Tested with a custom profile."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "nvme10",
+          "date": "2026-12-29",
+          "build": "f0613164f0268642c8c980c5d8fad6152730993a",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemotron-3.5-bolt-e4b-exl3-6.0bpw-1card",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "ktq",
+          "version": "2.14.0-r0.7.15",
+          "reader": "gemma4_ktq",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "Tested with a custom profile."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Nemotron 3.5 Bolt E4B I8G",
+      "repo": "keptn/nemotron-3.5-bolt-e4b-i8g",
+      "file": "nemotron-3.5-bolt-e4b-i8g.rad",
+      "source": "rad",
+      "revision": "472a709314553e215275d34685f6848e42a4b6e3",
+      "bytes": 13797441536,
+      "sha256": "7ec0099d2711c6ac846f45459cca299b2e326c7b5ff386644d3e3dc741525712",
+      "limitations": [],
+      "download_profile": "nemotron-bolt-e4b-i8g-1card",
+      "runs": [
+        {
+          "case": "54",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemotron-bolt-e4b-i8g-1card",
+          "profile_sha256": "8cee59c7e3d4a04e3241c674a920bb1cc54d0974eb9bf4090b0344b91b1cc7f3",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "gemma4_bf16",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "54",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemotron-bolt-e4b-i8g-1card",
+          "profile_sha256": "8cee59c7e3d4a04e3241c674a920bb1cc54d0974eb9bf4090b0344b91b1cc7f3",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "gemma4_bf16",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Nemotron 3.5 Embed 1B BF16",
+      "repo": "nuvoid/radiance-nemotron-3.5-embed-1b-bf16",
+      "file": "nemotron-3.5-embed-1b-bf16.rad",
+      "source": "rad",
+      "revision": "258e3772e50d3a79adf72911777bf7d88489b4ef",
+      "bytes": 3115814912,
+      "sha256": "3d666cf0bcf3fa38968d8682c240be9703fef10ea7731759562ef7e3e704c458",
+      "limitations": [],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "nvme8",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemotron-3.5-embed-1b-bf16-1card",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "nemotron35_embed",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "embed"
+          ],
+          "limitations": [
+            "Tested with a custom profile."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Nemotron 3.5 Embed 8B KTQ M488",
+      "repo": "ktquant/nemotron-3.5-embed-8b-ktq",
+      "file": "nemotron-3.5-embed-8b-ktq-v1-m488.rad",
+      "source": "rad",
+      "revision": "63284199ed6e50766f19020ba6730072c9f84607",
+      "bytes": 6464503808,
+      "sha256": "b6f43af27231193c12eaacfcfe958d44c7bfd5d861580d7f21d5b1a185b1b2d7",
+      "limitations": [],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "nvme9",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemotron-3.5-embed-8b-ktq-v1-m488-1card",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "ktq",
+          "version": "2.14.0-r0.7.15",
+          "reader": "nemotron35_embed_ktq",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "embed"
+          ],
+          "limitations": [
+            "Tested with a custom profile."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "nvme9",
+          "date": "2026-12-29",
+          "build": "f0613164f0268642c8c980c5d8fad6152730993a",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemotron-3.5-embed-8b-ktq-v1-m488-1card",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "ktq",
+          "version": "2.14.0-r0.7.15",
+          "reader": "nemotron35_embed_ktq",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "embed"
+          ],
+          "limitations": [
+            "Tested with a custom profile."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Nemotron 3.5 Rerank 8B BF16",
+      "repo": "nvidia/Nemotron-3.5-Rerank-8B-BF16",
+      "file": "",
+      "source": "checkpoint",
+      "revision": "f88f8d9104726747791283ab156d2fcdb29e90a7",
+      "bytes": null,
+      "sha256": null,
+      "limitations": [],
+      "download_profile": "nemotron-rerank-1card",
+      "runs": [
+        {
+          "case": "rerank",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemotron-rerank-1card",
+          "profile_sha256": "afc952fd4721c645e4c68827a6233012669799ac8ad7f7264a20cb0fd1afb6d5",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "nemotron35_embed",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "rerank"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "rerank",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemotron-rerank-1card",
+          "profile_sha256": "afc952fd4721c645e4c68827a6233012669799ac8ad7f7264a20cb0fd1afb6d5",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "nemotron35_embed",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "rerank"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Nemotron Cascade 3 30B IQ6R",
+      "repo": "kr4ckhe4d/Nemotron-Labs-Cascade-3-30B-A3B-Radiance-IQ6R",
+      "file": "cascade3-iq6r.rad",
+      "source": "rad",
+      "revision": "7e0ab045480837be892988ef5bc6808ded0737e3",
+      "bytes": 26187774780,
+      "sha256": "9f4c9f23e925fe8267ca890c3b4fd59858c6b3dedc3a3db290dc9f8d6eb8038a",
+      "limitations": [],
+      "download_profile": "nemotron-cascade-3-30b-iq6r-1card",
+      "runs": [
+        {
+          "case": "58",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemotron-cascade-3-30b-iq6r-1card",
+          "profile_sha256": "e83eda5f515a1eef94517a64f3fd530f16f53b803fb917a3ac1604af001b3d33",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "nemotronh",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "required tool"
+          ],
+          "limitations": [
+            "Automatic tool selection failed in this run. Required selection passed."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "58",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "nemotron-cascade-3-30b-iq6r-1card",
+          "profile_sha256": "e83eda5f515a1eef94517a64f3fd530f16f53b803fb917a3ac1604af001b3d33",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "nemotronh",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "required tool"
+          ],
+          "limitations": [
+            "Automatic tool selection failed in this run. Required selection passed."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Ornith 1.5 122B W4A8 DFlash2",
+      "repo": "keptn/ornith-1.5-122b-w4a8-dflash2",
+      "file": "ornith-1.5-122b-w4a8-dflash2.rad",
+      "source": "rad",
+      "revision": "e9c34e999b21797bb6182189958edf9e46fbd995",
+      "bytes": 68744216576,
+      "sha256": "5c6e923c23e8d6c1176760a4f7ded8df28ce77358e823420acb76bba99d265de",
+      "limitations": [],
+      "download_profile": "ornith-1.5-122b-4card",
+      "runs": [
+        {
+          "case": "132",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ornith-1.5-122b-4card",
+          "profile_sha256": "492518ae20a422624edb3fa7fcccb578818285281d2a7781e3370d18a8da5f6d",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwen35_fp8",
+          "extensions": [],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "132",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ornith-1.5-122b-4card",
+          "profile_sha256": "492518ae20a422624edb3fa7fcccb578818285281d2a7781e3370d18a8da5f6d",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen35_fp8",
+          "extensions": [],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Ornith 1.5 35B W4A8",
+      "repo": "keptn/ornith-1.5-35b-a3b-w4a8",
+      "file": "ornith-1.5-35b-a3b-w4a8.rad",
+      "source": "rad",
+      "revision": "56f4a30001c89cef3c8cda023dea960d8818c090",
+      "bytes": 21203038208,
+      "sha256": "7b99deb23e05372944a3aabdebef7db5a98ccace6a018eb24e663b7104652e32",
+      "limitations": [],
+      "download_profile": "ornith-1.5-35b-1card",
+      "runs": [
+        {
+          "case": "55",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ornith-1.5-35b-1card",
+          "profile_sha256": "4fcdbb2b58bdd17c20c07ff50e254a7dbcb11a4e4059ebde1231bf9eda28be14",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwen35_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "55",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ornith-1.5-35b-1card",
+          "profile_sha256": "4fcdbb2b58bdd17c20c07ff50e254a7dbcb11a4e4059ebde1231bf9eda28be14",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen35_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Ornith 1.5 9B IQ8R",
+      "repo": "keptn/ornith-1.5-9b-iq8r",
+      "file": "ornith-1.5-9b-iq8r.rad",
+      "source": "rad",
+      "revision": "40b413d454d254c9ee8747bb3e6ec3e3d74af52f",
+      "bytes": 11501137920,
+      "sha256": "c5d8c10eb4820e20cfd60daba3e4d370c27092dd201ce6b250c52804491b1a47",
+      "limitations": [],
+      "download_profile": "ornith-1.5-9b-1card",
+      "runs": [
+        {
+          "case": "56",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ornith-1.5-9b-1card",
+          "profile_sha256": "9738d2d45fefc4cf9228977e51df3855f0e10ce3922451fa1144895b70709fcf",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwen35_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "56",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "ornith-1.5-9b-1card",
+          "profile_sha256": "9738d2d45fefc4cf9228977e51df3855f0e10ce3922451fa1144895b70709fcf",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen35_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Qwen Image 2.1 IQ8R",
+      "repo": "StillDeadcode/radiance-qwen-image-2.1-iq8r",
+      "file": "qwen-image-2.1-iq8r.rad",
+      "source": "rad",
+      "revision": "6f3ec954c804fa20a43c7219e4db83e66dd1cb77",
+      "bytes": 17324531712,
+      "sha256": "99656ced8317b6dcecddeee2c14c3400c80105cb894ac1e05aec94ca215a7dfb",
+      "limitations": [],
+      "download_profile": "qwen-image-1card",
+      "runs": [
+        {
+          "case": "108",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen-image-1card",
+          "profile_sha256": "3ef1a30c420985ad8ed64ba4789dbb8be712b3dd9b42fb3bc9c263cac9c017b7",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwenimage21",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "image"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "108",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen-image-1card",
+          "profile_sha256": "3ef1a30c420985ad8ed64ba4789dbb8be712b3dd9b42fb3bc9c263cac9c017b7",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwenimage21",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "image"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Qwen2.5 0.5B Instruct",
+      "repo": "Qwen/Qwen2.5-0.5B-Instruct",
+      "file": "",
+      "source": "checkpoint",
+      "revision": null,
+      "bytes": null,
+      "sha256": null,
+      "limitations": [],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "q25",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen2.5-0.5b-instruct",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "llama_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool"
+          ],
+          "limitations": [
+            "Tested with a custom profile."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "local",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "",
+          "profile_sha256": null,
+          "mode": "local",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "llama_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool"
+          ],
+          "limitations": [
+            "Loaded directly from a folder."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "q25",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen2.5-0.5b-instruct",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "llama_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool"
+          ],
+          "limitations": [
+            "Tested with a custom profile."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "local",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "",
+          "profile_sha256": null,
+          "mode": "local",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "llama_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool"
+          ],
+          "limitations": [
+            "Loaded directly from a folder."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Qwen3 ASR 1.7B",
+      "repo": "Qwen/Qwen3-ASR-1.7B-hf",
+      "file": "",
+      "source": "checkpoint",
+      "revision": null,
+      "bytes": null,
+      "sha256": null,
+      "limitations": [],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "asr",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen3-asr-1card",
+          "profile_sha256": "65b37f110294a6c913e3de6fbb276242a8f03d1e85e4e3054f73af9fc55ecd54",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwen3asr_bf16",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "asr"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "asr",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen3-asr-1card",
+          "profile_sha256": "65b37f110294a6c913e3de6fbb276242a8f03d1e85e4e3054f73af9fc55ecd54",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen3asr_bf16",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "asr"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Qwen3.6 35B IQ8R",
+      "repo": "StillDeadcode/qwen3.6-35b-a3b-iq8r",
+      "file": "qwen3.6-35b-a3b-iq8r.rad",
+      "source": "rad",
+      "revision": "38301fafc3e711759dfd207b995cddda874a54b9",
+      "bytes": 37625835520,
+      "sha256": "3f3dffb91b4584227b958d244846b3f951df4e5b2ae80bc60a92494056cc112e",
+      "limitations": [],
+      "download_profile": "qwen36-35b-2card",
+      "runs": [
+        {
+          "case": "102",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen36-35b-2card",
+          "profile_sha256": "8ed3de173732e246c824023b529974da949f8bb1662cceb4f4a206076e9a039f",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwen35_fp8",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "102",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen36-35b-2card",
+          "profile_sha256": "8ed3de173732e246c824023b529974da949f8bb1662cceb4f4a206076e9a039f",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen35_fp8",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Qwen3.8 27B IQ4R-L-V4",
+      "repo": "StillDeadcode/qwen3.8-27b-iqr-v4",
+      "file": "qwen3.8-27b-iq4r-l-v4.rad",
+      "source": "rad",
+      "revision": "e5f1b3ef70741d705a64a28b852acf3fcefcead7",
+      "bytes": 18700496896,
+      "sha256": "d57d1428218e20a4cd578c3e286f30a2e566e589c832bf5004f49e164cb48ae4",
+      "limitations": [],
+      "download_profile": "qwen27-preview",
+      "runs": [
+        {
+          "case": "103",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen27-preview",
+          "profile_sha256": "27c764132f5f2529ae0a8d961301f9c2f9a0e7c6f8506053b1111ca9dfa04cde",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwen35_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "103",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen27-preview",
+          "profile_sha256": "27c764132f5f2529ae0a8d961301f9c2f9a0e7c6f8506053b1111ca9dfa04cde",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen35_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Qwen3.8 27B IQ8R-V4",
+      "repo": "StillDeadcode/qwen3.8-27b-iqr-v4",
+      "file": "qwen3.8-27b-iq8r-v4.rad",
+      "source": "rad",
+      "revision": "e5f1b3ef70741d705a64a28b852acf3fcefcead7",
+      "bytes": 29618270208,
+      "sha256": "474cb9fc49714a56455a26c0ab3049bd029dc1abae31e4eb9cc66026f0edf04d",
+      "limitations": [],
+      "download_profile": "qwen27-iq8r-1card",
+      "runs": [
+        {
+          "case": "104",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen27-iq8r-1card",
+          "profile_sha256": "efe7310782cfdf8d187760892c0e229fe1972b1ee6c3e4eb2a548fbb623346aa",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwen35_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "104",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen27-iq8r-1card",
+          "profile_sha256": "efe7310782cfdf8d187760892c0e229fe1972b1ee6c3e4eb2a548fbb623346aa",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen35_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Qwen3.8 Flash Next IQR-V4",
+      "repo": "StillDeadcode/qwen3.8-next-flash-iqr-v4",
+      "file": "qwen3.8-next-flash-iqr-v4.rad",
+      "source": "rad",
+      "revision": "679c943216e5a33da5f458b5da378586219e874b",
+      "bytes": 121678372864,
+      "sha256": "25aff8c950f4b823bc8b77c8184ed48827cb47058ffce08ae2c83b12e021fea0",
+      "limitations": [],
+      "download_profile": "flashnext-4card",
+      "runs": [
+        {
+          "case": "140",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "flashnext-4card",
+          "profile_sha256": "9d0d4928ff24f9507e831c5176f77a4fc4f01aa394757014f1d5abb23a2b6332",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "loop",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "flashnext-4card-looper",
+          "profile_sha256": "34349af52e4e557a8e80fcc959aa6c5f6d7ac665318b0e768b458e5c9ddd8b97",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [
+            "looper"
+          ],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "140",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "flashnext-4card",
+          "profile_sha256": "9d0d4928ff24f9507e831c5176f77a4fc4f01aa394757014f1d5abb23a2b6332",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "loop",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "flashnext-4card-looper",
+          "profile_sha256": "34349af52e4e557a8e80fcc959aa6c5f6d7ac665318b0e768b458e5c9ddd8b97",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [
+            "looper"
+          ],
+          "buses": [
+            3,
+            6,
+            9,
+            32
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Qwen4 35B A3B IQ2R V4 DFlash2 1215",
+      "repo": "StillDeadcode/qwen4-35b-a3b-iqr-v4",
+      "file": "qwen4-35b-a3b-iq2r-v4-df2-1215.rad",
+      "source": "rad",
+      "revision": "55a158458c48806f745b01dc5112ec418991bf88",
+      "bytes": 34810445824,
+      "sha256": "6978b53ea2eebfc0c8bb7cf1b5932b7d5ed3f9bc528add9e3423273f51c89222",
+      "limitations": [],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "nvme6",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-1card-df2",
+          "profile_sha256": null,
+          "mode": "override",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "Tested with a local model override."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "nvme6",
+          "date": "2026-12-29",
+          "build": "f0613164f0268642c8c980c5d8fad6152730993a",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-1card-df2",
+          "profile_sha256": null,
+          "mode": "override",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "Tested with a local model override."
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Qwen4 35B A3B KTQ M464 DFlash2",
+      "repo": "keptn/qwen4-35b-a3b-ktq",
+      "file": "qwen4-35b-a3b-ktq-v1-m464-dflash2.rad",
+      "source": "rad",
+      "revision": "f23af8e6",
+      "bytes": 44719276032,
+      "sha256": "ecbf4fb3a4dcc27bcb2b1ba2463143f895228e55f22887de88b288cccf8a6c8a",
+      "limitations": [
+        "A later file with this name differs. Check the SHA-256 before use."
+      ],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "nvme0",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-1card-ktq-m464",
+          "profile_sha256": "0b42a8bb303a0750a82193baff4eb0b60824fb4c96c5118956ce0ad38f4f75e9",
+          "mode": "profile",
+          "provider": "ktq",
+          "version": "2.14.0-r0.7.15",
+          "reader": "qwen4_ktq",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Qwen4 35B IQ4R-V4",
+      "repo": "davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4",
+      "file": "qwen4-35b-a3b-iq4r-v4.rad",
+      "source": "rad",
+      "revision": "f661a889666224e7e02f352e8ccfa09fbb337a5a",
+      "bytes": 42733756416,
+      "sha256": "3e76979973a51a92bbe39a61369cee6d894073d73636d90eeea693e4591f70f5",
+      "limitations": [],
+      "download_profile": "qwen4-35b-1card-mtp",
+      "runs": [
+        {
+          "case": "31",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-1card-mtp",
+          "profile_sha256": "524c7458221b971334c9d163a90626e561f7e662daa334293576d08489c4e517",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "31",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-1card-mtp",
+          "profile_sha256": "524c7458221b971334c9d163a90626e561f7e662daa334293576d08489c4e517",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Qwen4 35B IQ4R-V4 DFlash2",
+      "repo": "davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2",
+      "file": "qwen4-35b-a3b-iq4r-v4-df2.rad",
+      "source": "rad",
+      "revision": "7cec5d629cdc6d933266bef30302212e95e1ba53",
+      "bytes": 42790420480,
+      "sha256": "4c352ed3c09b60c9f5846059f29b21cf05da381ecc34822845ef3a1cf98924d1",
+      "limitations": [],
+      "download_profile": "qwen4-35b-1card-df2",
+      "runs": [
+        {
+          "case": "29",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-1card-df2",
+          "profile_sha256": "8330c3471ecfbb374f0c8930fae17253e516c12a50c70fec31288ab2b8a7d05c",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "hc",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-1card-df2-hc-cascade",
+          "profile_sha256": "077d4de5cc967eaf232bfbf7cc1a79c2c7b77dc2bb4280cbcda007efbc84cff9",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [
+            "looper"
+          ],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "HC-Cascade used the FP32 adapter."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "overlay",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-2card-df2-fixed-q4p",
+          "profile_sha256": "333a2631b2c802d628f55c39879c560abdf28f3490662ec733b28d7ea1cfc599",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [
+            "qwen4"
+          ],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "ocast",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-1card-df2",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [
+            "opencast"
+          ],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "Tested with a custom profile."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "hcbf",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-1card-df2-hc-cascade",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [
+            "looper"
+          ],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "Custom HC-Cascade profile used the BF16 adapter."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "29",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-1card-df2",
+          "profile_sha256": "8330c3471ecfbb374f0c8930fae17253e516c12a50c70fec31288ab2b8a7d05c",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "hc",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-1card-df2-hc-cascade",
+          "profile_sha256": "077d4de5cc967eaf232bfbf7cc1a79c2c7b77dc2bb4280cbcda007efbc84cff9",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [
+            "looper"
+          ],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "HC-Cascade used the FP32 adapter."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "overlay",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-2card-df2-fixed-q4p",
+          "profile_sha256": "333a2631b2c802d628f55c39879c560abdf28f3490662ec733b28d7ea1cfc599",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [
+            "qwen4"
+          ],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "ocast",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-1card-df2",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [
+            "opencast"
+          ],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "Tested with a custom profile."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "hcbf",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-1card-df2-hc-cascade",
+          "profile_sha256": null,
+          "mode": "custom",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [
+            "looper"
+          ],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [
+            "Custom HC-Cascade profile used the BF16 adapter."
+          ],
+          "result": "pass"
+        },
+        {
+          "case": "nwarm",
+          "date": "2026-12-29",
+          "build": "0aa02b57b18ea8ec1f783801a013f32333df2203",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-1card-df2",
+          "profile_sha256": "ceeae9beaf12c39d906387aa285ce6ae34493eb7ac2fda80b106f6fa1c2eb95c",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "Qwen4 35B IQ8R DFlash2",
+      "repo": "StillDeadcode/qwen4-35b-a3b-iq8r-rtn",
+      "file": "qwen4-35b-a3b-iq8r-df2.rad",
+      "source": "rad",
+      "revision": "7e3f4bfd8a54687af4be6066ee30508b51b7e84b",
+      "bytes": 58201735168,
+      "sha256": "0d1e5635e201971665c6e304e85fe039d8a2bbbe8d857a19f70318e9b0428494",
+      "limitations": [],
+      "download_profile": "qwen4-35b-iq8r-df2-2card",
+      "runs": [
+        {
+          "case": "141",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-iq8r-df2-2card",
+          "profile_sha256": "f337b55b8376f30373fb1b1279407a6422973a820161d7cbe77e73ce1cf16977",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "141",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "qwen4-35b-iq8r-df2-2card",
+          "profile_sha256": "f337b55b8376f30373fb1b1279407a6422973a820161d7cbe77e73ce1cf16977",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "qwen4exp_fp8",
+          "extensions": [],
+          "buses": [
+            3,
+            9
+          ],
+          "ppc": false,
+          "checks": [
+            "chat",
+            "automatic tool",
+            "picture"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "name": "SDXL Base 1.0 BF16",
+      "repo": "stabilityai/stable-diffusion-xl-base-1.0",
+      "file": "sdxl-base-1.0-bf16.rad",
+      "source": "conversion",
+      "revision": null,
+      "bytes": 6859939872,
+      "sha256": null,
+      "limitations": [
+        "Locally converted RAD. The link opens the source checkpoint."
+      ],
+      "download_profile": null,
+      "runs": [
+        {
+          "case": "95",
+          "date": "2026-12-28",
+          "build": "2a700d5c30479475cfa2f29b58136f73345bea76",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "sdxl-1card",
+          "profile_sha256": "4f24e0270bec302faf53976c49f557d97a5d3440b88756e6e2a6f8905af1a820",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.13.0",
+          "reader": "sdxl",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "image"
+          ],
+          "limitations": [],
+          "result": "pass"
+        },
+        {
+          "case": "95",
+          "date": "2026-12-29",
+          "build": "7e45ed2b023cce86fcd77df056ce765782cc75ad",
+          "edition": "server",
+          "hardware": "R9700",
+          "profile": "sdxl-1card",
+          "profile_sha256": "4f24e0270bec302faf53976c49f557d97a5d3440b88756e6e2a6f8905af1a820",
+          "mode": "profile",
+          "provider": "radiance",
+          "version": "2.14.0",
+          "reader": "sdxl",
+          "extensions": [],
+          "buses": [
+            3
+          ],
+          "ppc": false,
+          "checks": [
+            "image"
+          ],
+          "limitations": [],
+          "result": "pass"
+        }
+      ]
+    }
+  ]
+}

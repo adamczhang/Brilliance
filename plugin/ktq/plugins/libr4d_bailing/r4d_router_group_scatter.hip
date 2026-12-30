@@ -9,7 +9,7 @@
  * Computes rank keys on the fly from rank[OWN] + kept bitmask instead of holding a 64-bit
  * key[OWN] array in VGPRs so 512-expert (OWN=16) 1024-thread workgroups stay at 0 spills.
  */
-#include "r4d_chain.h"
+#include "../../common/r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_plugin.h"
@@ -77,12 +77,12 @@ inline int protect_of(const RadArgs* a, long long n_local, Protect* p) {
 template <uint32_t NW>
 struct ScatterLds {
     static constexpr uint32_t kTiles = (kMaxExpert + NW * kWave - 1) / (NW * kWave);
-    int32_t e[kScatterSmall];
-    int32_t tk[kScatterSmall];
-    int32_t run[kScatterSmall];
-    int32_t cnt[kMaxExpert + 1];
-    int32_t off[kMaxExpert + 1];
-    int32_t wt[kTiles][NW];
+    int16_t  e[kScatterSmall];
+    uint16_t tk[kScatterSmall];
+    uint16_t run[kScatterSmall];
+    int32_t  cnt[kMaxExpert + 1];
+    int32_t  off[kMaxExpert + 1];
+    int32_t  wt[kTiles][NW];
 };
 
 template <uint32_t NW, bool INV>
@@ -92,8 +92,8 @@ __device__ __forceinline__ void scatter_small_place(
     const uint32_t tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
 
     for (uint32_t i = tid; i < T; i += blockDim.x) {
-        const int32_t e = sl.e[i];
-        if (e >= 0) sl.tk[i] = atomicAdd(&sl.cnt[e], 1);
+        const int32_t e = (int32_t)sl.e[i];
+        if (e >= 0) sl.tk[i] = (uint16_t)atomicAdd(&sl.cnt[e], 1);
     }
     lds_barrier();
 
@@ -124,19 +124,19 @@ __device__ __forceinline__ void scatter_small_place(
 
     for (uint32_t i = (uint32_t)carry + tid; i < T; i += blockDim.x) sorted[i] = -1;
     for (uint32_t i = tid; i < T; i += blockDim.x) {
-        const int32_t e = sl.e[i];
-        if (e >= 0) sl.run[sl.off[e] + sl.tk[i]] = (int32_t)i;
+        const int32_t e = (int32_t)sl.e[i];
+        if (e >= 0) sl.run[sl.off[e] + (int32_t)sl.tk[i]] = (uint16_t)i;
     }
     lds_barrier();
     for (uint32_t i = tid; i < T; i += blockDim.x) {
-        const int32_t e = sl.e[i];
+        const int32_t e = (int32_t)sl.e[i];
         if (e < 0) {
             if constexpr (INV) inv[i] = -1;
             continue;
         }
         const int32_t o = sl.off[e], n = sl.cnt[e];
         int32_t rank = 0;
-        for (int32_t k = 0; k < n; ++k) rank += sl.run[o + k] < (int32_t)i;
+        for (int32_t k = 0; k < n; ++k) rank += (uint32_t)sl.run[o + k] < i;
         sorted[o + rank] = (int32_t)i;
         if constexpr (INV) inv[i] = o + rank;
     }
@@ -265,7 +265,7 @@ router_sigmoid_group_scatter_kernel(
                                                     r, ne, k, ng, kg, norm, factor, lane) - base;
         if (lane < k) {
             sl.e[r * k + lane] =
-                (e >= 0 && e < n_local) ? sort_place(e, (uint32_t)n_local, prot) : -1;
+                (int16_t)((e >= 0 && e < n_local) ? sort_place(e, (uint32_t)n_local, prot) : -1);
         }
         if (gate && !lane) gate[(int64_t)r * gp] = f32_to_bf16(1.0f);
     }

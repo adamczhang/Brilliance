@@ -16,7 +16,7 @@
  *   RAD_TEST_STRICT      1: a missing in-tree artifact fails instead of skipping
  *   RAD_TEST_TMPDIR      where tmpdir() is made, before $TMPDIR and /tmp
  *   RAD_TEST_CPU_BUDGET  seconds of process CPU time the binary may spend; over it, it fails
- * tests/CMakeLists.txt sets the last three for every ctest entry.
+ * Set the last three in CTest entries or via environment variables as needed.
  *   RAD_TEST_CPU_BUDGET_SCALE  a factor on that budget, for a host slower per thread than the
  *                        one the budgets were set on; unset or 0 is 1
  *
@@ -246,6 +246,10 @@ inline double cpu_seconds() {
 inline int run_all(int argc, char** argv) {
     if (argc > 0 && argv[0]) {
         const char* slash = std::strrchr(argv[0], '/');
+#if defined(_WIN32)
+        /* Keep a drive-qualified executable path out of the temporary directory name. */
+        if (const char* bs = std::strrchr(slash ? slash : argv[0], '\\')) slash = bs;
+#endif
         program() = slash ? slash + 1 : argv[0];
     }
     Options o;

@@ -56,8 +56,9 @@ void gdp_post_had_quant_i8g_kernel(
     constexpr int kWaves = (GROUP == 256) ? 2 : 1;
     __shared__ float s_wmax[kWaves];
 
-    const int row  = (int)blockIdx.x;
-    const int gidx = (int)blockIdx.y;
+    const uint32_t lin = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const int row  = (int)(lin / (uint32_t)n_groups);
+    const int gidx = (int)(lin - (uint32_t)row * (uint32_t)n_groups);
     if (row < M && gidx < n_groups) {
         const int tid  = (int)threadIdx.x;
         const int wave = tid >> 5;
@@ -177,8 +178,10 @@ extern "C" int r4d_rad_nemo_gdp_post_had_quant_i8g(const RadArgs* a, RadStream s
     const int n_groups = (int)(n / grp);
     const bool ch = r4d_geti_or(a, "chain", 0) != 0;
     const uint32_t w_per_wg = (grp == 256) ? 2u : 1u;
-    const dim3 grid(ch ? (uint32_t)M : r4d_cliff_rows((uint32_t)M, (uint32_t)n_groups, w_per_wg),
-                    (unsigned)n_groups, 1u);
+    const uint32_t gx = ch ? (uint32_t)M : r4d_cliff_rows((uint32_t)M, (uint32_t)n_groups, w_per_wg);
+    const long long gtot = (long long)gx * (long long)n_groups;
+    if (gtot < 1 || gtot > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+    const dim3 grid((uint32_t)gtot, 1u, 1u);
     const hipStream_t st = (hipStream_t)s;
 
     if (grp == 256) {

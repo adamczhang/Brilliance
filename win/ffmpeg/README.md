@@ -204,12 +204,14 @@ mp3, flac, Vorbis, Opus in Ogg and WebM, AAC, m4a, aiff) were generated with Btb
 
 ## Using it
 
-Integrated 2026-11-19:
-- `win\setup.ps1` pins the zip by its SHA-256 and unpacks it into `.toolchain\ffmpeg`, replacing
-  an earlier install (a stamp, `.toolchain\ffmpeg\.archive-sha256`, names the archive it came
-  from). It downloads the zip from the v0.3.0-alpha.1 release, or copies it from
-  `artifacts\ffmpeg`, where `build-ffmpeg.ps1` leaves it, when a copy is there. A rebuilt zip
-  has a new SHA-256: publish it with its `.sha256` and change the pin's `url` and `sha` together.
+- `win\setup.ps1` uses the ZIP in `artifacts\ffmpeg` if present. Otherwise it downloads the
+  Windows ZIP from the [permanent FFmpeg archive](https://github.com/adamczhang/Brilliance/releases/tag/ffmpeg-8.1.3-win64-lgpl-20261118).
+  Setup checks the SHA-256, extracts the libraries into `.toolchain\ffmpeg` and records the
+  installed hash in `.toolchain\ffmpeg\.archive-sha256`.
+- To rebuild, use `ffmpeg-n8.1.3.tar.gz` from that archive. GitHub's automatic source downloads
+  contain the Brilliance repository. For a new build, publish both archives and their checksums
+  under a new versioned tag. Keep existing downloads available. Update setup's URL and hash
+  together with the source notice and documentation.
 - `win\licenses\ffmpeg.SOURCE` and the FFmpeg sections of `win\licenses\THIRD-PARTY.md` come from
   `THIRD-PARTY-ffmpeg.md`; the texts only BtbN's build needed are gone.
 - `core/mm/mp4.cpp` and the LTX-2 round trip in `core/mm/media.cpp` take `h264_amf`, then

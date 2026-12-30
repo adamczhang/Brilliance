@@ -125,7 +125,19 @@ public:
     }
     /* The lowest free covered slot, or -1. Starvation is the normal steady state: callers retry
      * on a later dispatch rather than treat -1 as an error. */
-    int64_t take() { return take_at_least(0); }
+    int64_t take() {
+        while (!free_.empty()) {
+            std::pop_heap(free_.begin(), free_.end(), std::greater<int64_t>());
+            const int64_t s = free_.back();
+            free_.pop_back();
+            if (!covered(s) || held_[(size_t)s]) continue;
+            held_[(size_t)s] = 1;
+            ++n_held_;
+            --n_usable_;
+            return s;
+        }
+        return -1;
+    }
 
     /* Sets where segment `k`'s covered slots end, as a slot number inside it. Growing is
      * immediate (the caller has already backed the memory). Shrinking lowers `live` only past
@@ -176,9 +188,35 @@ public:
         }
         if (best == free_.size()) return -1;
         const int64_t s = free_[best];
-        free_[best] = free_.back();
+        const int64_t moved = free_.back();
         free_.pop_back();
-        std::make_heap(free_.begin(), free_.end(), std::greater<int64_t>());
+        if (best < free_.size()) {
+            free_[best] = moved;
+            size_t idx = best;
+            while (idx > 0) {
+                const size_t parent = (idx - 1) >> 1;
+                if (free_[idx] < free_[parent]) {
+                    std::swap(free_[idx], free_[parent]);
+                    idx = parent;
+                } else {
+                    break;
+                }
+            }
+            const size_t sz = free_.size();
+            for (;;) {
+                const size_t left = (idx << 1) + 1;
+                if (left >= sz) break;
+                size_t small = left;
+                const size_t right = left + 1;
+                if (right < sz && free_[right] < free_[left]) small = right;
+                if (free_[small] < free_[idx]) {
+                    std::swap(free_[idx], free_[small]);
+                    idx = small;
+                } else {
+                    break;
+                }
+            }
+        }
         held_[(size_t)s] = 1;
         ++n_held_;
         --n_usable_;
@@ -201,7 +239,6 @@ public:
     }
     int seg_at(int64_t slot) const { return seg_of(slot); }
     int n_segments() const { return (int)segs_.size(); }
-    int64_t seg_hi(int k) const { return segs_[(size_t)k].hi; }
     int64_t seg_n(int k) const { return segs_[(size_t)k].hi - segs_[(size_t)k].lo; }
     int64_t seg_held(int k) const {
         const Seg& g = segs_[(size_t)k];
@@ -352,17 +389,15 @@ struct MoverConfig {
     /* Whether the turnover slots a class keeps free follow the swaps the engine lately asked for
      * (Mover::swap_demand) instead of always being all of them, and the fewest it keeps then.
      *
-     * The count above is three steps of the full move budget, what a placement that changes
-     * every step needs (the planner.h figures are for a rank with 40% of its experts on the
-     * card). A rank that holds nearly all its experts swaps a few units a step once it has
-     * warmed up, and the 160 free slots a class are then experts left in the pool for nothing:
-     * Qwen3.8-Flash-Next at tp 2 keeps 640 slots a rank free (0.8 GiB) beside ~1000 units read
-     * over the link. Following demand, a class keeps three steps of the swaps a step the engine
-     * has lately proposed (a running mean, so one step's burst lands in the slots already free
-     * and moves nothing), never fewer than `turnover_floor`; the rest is filled like any other
-     * lent slot. A promotion that finds no free slot takes all of them back for a while, by
-     * dropping the coldest lent units, an address change (balance). Off by default, so a caller
-     * that sizes the turnover itself gets what it set. */
+     * The count above is three steps of the full move budget, needed when residency turns over
+     * every step. A rank holding nearly all its experts swaps only a few units a step once warm,
+     * so keeping the full turnover reserve free leaves experts in the host pool needlessly.
+     * Following demand, a class keeps three steps of the recently proposed swap rate (a running
+     * mean, so a single-step burst lands in the already-free slots), never fewer than
+     * `turnover_floor`; the rest is filled like any other lent slot. A promotion that finds no
+     * free slot takes all of them back for a while, by dropping the coldest lent units, an
+     * address change (balance). Off by default, so a caller that sizes the turnover itself gets
+     * what it set. */
     bool turnover_adaptive = false;
     int  turnover_floor = RAD_PLACE_SHADOW_SLOTS;
     int  shadow_ref = RAD_PLACE_SHADOW_SLOTS;
@@ -604,10 +639,9 @@ public:
     int seed_host_copies();
 
     /* The mover's stream, to be shared by any subsystem moving bytes off the critical path. Each
-     * HIP stream costs a hardware queue, and on RDNA4 a fourth one is expensive: on two R9700s
-     * serving Flash-Next, an idle fourth stream takes the decode step from 20.5 to 33.9 ms
-     * (GPU_MAX_HW_QUEUES 1-3 are fine, 4 and 8 are not). The engine already uses three (compute,
-     * the second compute lane, this one).
+     * HIP stream costs a hardware queue, and on RDNA4 adding a fourth queue triggers hardware
+     * time-slicing that degrades decode latency; the engine already uses three (compute, the
+     * second compute lane, and this one).
      *
      * Null before init() and on a rank with nothing to move; the caller then uses its own stream.
      * The run phase issues here too, so a sharer's large copy delays transfers the compute stream
@@ -618,6 +652,10 @@ public:
      * `stage_file_units`, `stage_layer_unit`) keep overlapping compute while swaps and prefetches
      * stay on the DMA ring. */
     RadStream transfer_stream() const { return stage_stream_ ? stage_stream_ : mover_; }
+    /* The DMA mover may use a distinct stream for prefill. Order a consumer
+     * behind its pool reads, or drain both streams before freeing memory. */
+    int wait_stage(RadStream s);
+    int sync_transfers();
 
     ResidencyTable* residency() { return &res_; }
     /* For Tier::Mapped weights, which live in the container mapping the load phase holds: the
@@ -766,8 +804,9 @@ public:
      * next request. Call only while the rank thread is parked. */
     int idle_tick(HeatEngine* heat);
     /* The swaps the heat engine proposed this step (all classes), once a step before they are
-     * issued: what the kept-free turnover follows under MoverConfig::turnover_adaptive, as a
-     * running mean over about kTurnMean steps. */
+     * issued: what the kept-free turnover follows under MoverConfig::turnover_adaptive, as running
+     * means over about kTurnMean steps. The global mean feeds shared arenas; each ordinary slab
+     * class follows its own mean. */
     void swap_demand(const std::vector<Swap>& proposed);
     /* Re-invalidate every range written by async mover copies since the last quiet drain, so a
      * concurrent dev_page_promote() that snapshotted gen mid-copy sees the post-drain write. */
@@ -1314,6 +1353,7 @@ private:
     int  dma_copy(const RadCopySeg* segs, const int32_t* recs, int n);
     int  dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* words);
     int  dma_wait_on_stream();
+    RadEvent  stage_read_ = nullptr;   /* last prefill pool read on transfer_stream() */
     RadEvent  gate_ = nullptr;          /* recorded on compute, waited on by the mover stream */
     std::vector<RadCopySeg> stage_segs_;   /* stage_units' list, kept so a layer allocates nothing */
     struct StagePick { const char* src; int32_t u; int64_t bytes, need; char* dst; };
@@ -1327,6 +1367,7 @@ private:
     std::vector<RadCopySeg> move_segs_;
     std::vector<int32_t>    move_recs_;
     std::vector<std::pair<const void*, int64_t>> pending_inv_;
+    bool inv_overflow_ = false;
     void note_write(const void* dst, int64_t bytes);
     void queue_move_copy(void* dst, const void* src, int64_t bytes, int rec);
     /* `with_held` false keeps paced promotion copies held (publish_landed). */
@@ -1351,11 +1392,20 @@ private:
     std::vector<uint16_t>   copying_;
     /* balance()'s drop candidates, (heat, unit), kept between calls so a step allocates nothing. */
     std::vector<std::pair<float, int32_t>> drop_cand_;
-    /* The running mean of swaps proposed a step (swap_demand), and the steps left for which a
-     * promotion that found no free slab slot keeps every turnover slot free. */
-    float   demand_mean_ = 0.0f;   // shared arena
-    std::vector<float> demand_mean_by_class_;   // independent slab pools
-    int64_t turn_boost_ = 0;
+    /* Reusable scratch for fill() and balance_arena() Step 5 to avoid per-step associative
+     * container allocations. */
+    struct FillCand { float h; int32_t layer; int32_t unit; };
+    std::vector<FillCand>             fill_cand_;
+    std::vector<int32_t>              fill_added_;
+    std::vector<std::vector<int32_t>> fill_by_layer_;
+    std::vector<int32_t>              fill_layers_;
+    std::vector<std::pair<int32_t, int32_t>> fill_heap_;
+    /* Running means of swaps proposed a step (swap_demand), globally for shared arenas and per
+     * class for ordinary slabs, and the steps left for which a promotion that found no free slab
+     * slot keeps every turnover slot free. */
+    float              demand_mean_ = 0.0f;
+    std::vector<float> demand_mean_by_class_;
+    int64_t            turn_boost_ = 0;
     static constexpr float   kTurnMean = 64.0f;
     static constexpr int64_t kTurnBoost = 512;
     /* The most slots a class's kept-free count falls by in one balance(): each slot given up is
@@ -1390,7 +1440,8 @@ private:
     int64_t  file_buf_bytes_ = 0;
     char*    windows_ = nullptr;
     int      n_windows_ = 0;
-    char*    zero_region_ = nullptr; /* zeroed: dummy table entries read zeros, not NaN */
+    char*    zero_region_ = nullptr;     /* zeroed host ptr: freed on destroy */
+    char*    zero_region_dev_ = nullptr; /* device-visible address for dummy table entries */
     int      win_next_ = 0;
     std::vector<RadEvent> win_ev_;
     std::vector<uint8_t>  win_rec_;
@@ -1451,7 +1502,7 @@ private:
     int  read_aligned(int64_t off, int64_t bytes, RelayIn* in, int64_t* skew);
     /* Fills the read windows with frel_'s weights and copies each to its destination on the
      * mover's stream, each window's event recorded behind its copies. */
-    int  stage_relay();
+    int  stage_relay(bool cpu_deposit);
 
     /* The lead gate's ring: one event a dispatch, and a host wait on the one from
      * max_lead_dispatches ago. */
@@ -1493,6 +1544,10 @@ private:
     /* Brilliance (0.4.0): set while idle_tick runs, so a failed device call names the idle
      * lent-slot fill and RADIANCE_LOG=debug lists the fill's copies (mover.cpp, mover_dev_fail). */
     bool idle_fill_ = false;
+    int  drain_and_retire(HeatEngine* heat);
+    bool stage_pending() const;
+    int  class_index(const ClassPools& cp) const;
+    int  check_compute() const;
     int  record_gate();
     /* `readonly`: from the host pool's read-only share (Pools::host_readonly), when it has one. */
     void* reserve(const char* what, int64_t bytes, int kind, bool readonly = false);

@@ -56,6 +56,12 @@ constexpr uint32_t kFKNarrow = 256;
 // ---- the prefill tile: its geometry and body (shared with the IQR tile) ------------------------
 #include "r4d_gemm_8a8_prefill.h"
 
+// Radiance 2.14's shared prefill body reads only blockIdx.x for both weight layouts.
+constexpr uint32_t prefill_blocks(uint32_t m, uint32_t n) {
+    return ((m + kPBM - 1u) / kPBM) * (n / kPBN);
+}
+static_assert(prefill_blocks(kPBM + 1u, 3u * kPBN) == 6u, "cover every N tile and the M tail");
+
 // Blocks the split aims for. A fixed tuning default, not derived from the CU count: `ksplit` sets
 // the order K partials are summed in, so deriving it would make output depend on the card.
 //
@@ -1043,8 +1049,7 @@ static int gemm_i8a8_nt_m16_emit(long long a, long long ascale, long long wq, lo
 }
 
 // The same GEMM for prefill row counts: same operands and layouts, the 128x128 prefill tile
-// (gemm_8a8_prefill_kernel). No split-K: the grid is ceil(M/128) x N/128, hundreds of blocks at any
-// prefill shape.
+// (gemm_8a8_prefill_kernel). No split-K. Launch ceil(M/128) * (N/128) blocks in one dimension.
 template <int RB = 0, uint32_t SB = kBlock>
 static int gemm_8a8_tiled(long long a, long long ascale, long long wq, long long ws, long long c, int M, int K, int N,
                           int a_ld, int sa_ld, int w_ld, int sw_ld, long long stream);
@@ -1089,7 +1094,7 @@ static int gemm_8a8_tiled(long long a, long long ascale, long long wq, long long
     if (!sa_ld) sa_ld = nkb;
     if (!sw_ld) sw_ld = nkb;
 
-    const dim3 grid(((uint32_t)M + kPBM - 1) / kPBM, (uint32_t)N / kPBN, 1);
+    const dim3 grid(prefill_blocks(M, N));
     const int rc = R4D_EMIT((RadStream)(uintptr_t)stream, (gemm_8a8_prefill_kernel<RB, SB>), grid,
                             dim3(kPWaves * kWave), 0, (const uint8_t*)a, (const float*)ascale,
                             (const uint8_t*)wq, (const uint16_t*)ws, (uint16_t*)c, (uint32_t)M,
@@ -1233,7 +1238,7 @@ extern "C" int r4d_rad_gemm_i8a8_row(const RadArgs* a, RadStream s) {
     if (g.K % (int)kBlock || g.N % (int)kPBN) return R4D_NO(RAD_E_SHAPE);
     if (((uintptr_t)g.y->data) & 15u) return R4D_NO(RAD_E_ALIGN);
     const int e = R4D_EMIT(s, gemm_8a8_prefill_row_kernel,
-                           dim3(((uint32_t)g.M + kPBM - 1) / kPBM, (uint32_t)g.N / kPBN, 1),
+                           dim3(prefill_blocks(g.M, g.N)),
                            dim3(kPWaves * kWave), 0, (const uint8_t*)r4d_addr(g.a),
                            (const float*)r4d_addr(g.ascale), (const uint8_t*)r4d_addr(g.b),
                            (const uint16_t*)r4d_addr(g.bscale), (uint16_t*)r4d_addr(g.y),

@@ -36,7 +36,7 @@ int main() {
         require(updated.user() == updated.root / L"user" && updated.state().parent_path() == updated.user(),
                 "versioned-user-data");
         require(updated.python() == updated.active / L"runtime/python/python.exe" &&
-                updated.goose() == updated.active / L"tools/goose/goose-acp.exe", "private-runtime-paths");
+                updated.upi() == updated.active / L"tools/upi/upi.exe", "private-runtime-paths");
         require(updated.root.filename() == L"Brilliance 日本語 é with spaces", "unicode-and-spaces");
 
         const auto previous = resolve_package(args[3]);

@@ -55,7 +55,7 @@ struct Package {
     fs::path host() const { return active / L"bin" / L"BrillianceDashboard.exe"; }
     fs::path script() const { return active / L"dashboard" / L"dashboard.py"; }
     fs::path python() const { return active / L"runtime" / L"python" / L"python.exe"; }
-    fs::path goose() const { return active / L"tools" / L"goose" / L"goose-acp.exe"; }
+    fs::path upi() const { return active / L"tools" / L"upi" / L"upi.exe"; }
 };
 
 Package resolve_package(const fs::path& install_root);

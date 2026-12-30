@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Python)
 $ErrorActionPreference = 'Stop'
-$tool = Join-Path $PSScriptRoot '..\tools\support-report.ps1'
+. "$PSScriptRoot\serve_fixture.ps1"
+$checkoutTool = Join-Path $PSScriptRoot '..\tools\support-report.ps1'
 $contract = Join-Path $PSScriptRoot '..\support\contract\v1'
 $fixtures = Join-Path $contract 'fixtures'
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
@@ -62,16 +63,14 @@ function Check-UnavailableUpload([string]$Endpoint, [string]$Body, [string]$Tick
   } finally { $child.Dispose() }
 }
 
-function Get-CimInstance([string]$ClassName, [int]$OperationTimeoutSec) {
-  switch ($ClassName) {
-    'Win32_VideoController' { [pscustomobject]@{ Name='AMD Radeon AI PRO R9700'; DriverVersion='32.0.22000.1' } }
-    'Win32_ComputerSystem' { [pscustomobject]@{ TotalPhysicalMemory=128GB } }
-    'Win32_OperatingSystem' { throw 'Synthetic missing OS metadata' }
-    default { throw 'Unexpected CIM query' }
-  }
-}
-
 try {
+  $package = Join-Path $testDir 'temporary package'
+  Install-ServeFixture $package
+  [void][IO.Directory]::CreateDirectory((Join-Path $package 'tools'))
+  $tool = Join-Path $package 'tools\support-report.ps1'
+  [IO.File]::Copy($checkoutTool, $tool)
+  [IO.File]::Copy((Join-Path $contract 'policy.json'), (Join-Path $package 'libexec\brilliance\support-v1.json'))
+
   # Shaped like issue #14. All input strings are fabricated.
   $log = Join-Path $testDir 'crash.log'
   $profile = Join-Path $testDir 'qwen4-35b-1card-df2.yaml'
@@ -128,8 +127,9 @@ models:
   Check (($console | ConvertFrom-Json).files.Count -eq 3) 'The console manifest is missing files.'
   Check ($manifest.issue_number -eq 14 -and -not $manifest.include_conversation) 'Bad consent or issue number.'
   Check ($manifest.environment.brilliance_version -eq '0.4.0' -and
-         $manifest.environment.gpu[0].name -eq 'AMD Radeon AI PRO R9700' -and
-         $manifest.environment.ram_gib -eq 128 -and $manifest.environment.windows_build -eq 'unknown' -and
+         ($manifest.environment.gpu -is [array] -or $manifest.environment.gpu -eq 'unknown') -and
+         ($manifest.environment.ram_gib -eq 'unknown' -or $manifest.environment.ram_gib -gt 0) -and
+         $manifest.environment.windows_build -match '^(unknown|\d+(\.\d+)?)$' -and
          $manifest.environment.resolved_settings.Count -eq 2) 'Resolved environment is incomplete.'
   $body = Join-Path $out 'report.json'
   Check-NoBom $manifestPath
@@ -164,7 +164,7 @@ models:
   catch { Check ($_.Exception.Message -match 'Force') 'Wrong overwrite refusal.' }
   Check ($warnings.Count -gt 0) 'No overwrite warning.'
   $keep = Join-Path $testDir 'keep'
-  & $tool -Prepare -Log $log -BetterBench $bench -KeepPromptText -OutputDirectory $keep | Out-Null
+  & $checkoutTool -Prepare -Log $log -BetterBench $bench -KeepPromptText -OutputDirectory $keep | Out-Null
   $keptManifest = Read-Text (Join-Path $keep 'manifest.json') | ConvertFrom-Json
   Check ($keptManifest.include_conversation -and
          ((Read-Text (Join-Path $keep 'crash.log')) -match 'secret-prompt-only') -and

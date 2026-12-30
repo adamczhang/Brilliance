@@ -10,17 +10,19 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
-from urllib.parse import quote
 
-import repo_aliases
-
-
-MODEL_ENTRY = re.compile(r"^ {2}([^\s#][^:]*):\s*(?:#.*)?$")
-SETTING = re.compile(r"^ {4}([\w-]+):\s*(.*)$")
-FETCH = re.compile(
-    r"^[ \t]*#[ \t]*brilliance-fetch(?P<kind>-draft|-template|-sidecar|-adapter)?[ \t]*:"
-    r"[ \t]*([\w.-]+/[\w.-]+)[ \t]+([\w./-]+)(?:[ \t]+([\w./-]+))?(?:[ \t]+(\[archived\]))?[ \t]*$", re.M
+import repo_aliases  # Establish Desktop's trusted engine package before importing its resolver.
+from engine import profile_index
+from engine.model_files import (
+    BUILTIN_BYTES, CATALOG_VERSION, COMPANIONS, FETCH, MODEL_CATALOG_SCHEMA, MODEL_ENTRY, MODEL_PROVIDERS,
+    SETTING, VARIANT_WORDS, VERSIONED_LOCAL, ModelCatalog, canonical_profile, canonical_profile_map, companion_plan,
+    deepseek_tp4_ram, download_info, download_target, load_model_catalog, local_path, models_in, parse_model_catalog,
+    pipeline_required, profile_downloads, profile_providers, profile_sources, repo_names, safe_local_dir,
+    safe_remote_file, safe_size, scalar, select_local_model, versioned_local_dir,
 )
+from engine.settings import Settings, default_model_dir, effective, integrated_adapter, read_settings, windows_adapters
+
+
 # A fact about the model file that Desktop shows with the profile and in its download review, with a link to
 # the model card it comes from: "# brilliance-note: <Hugging Face URL> <text>".
 NOTE = re.compile(r"^# brilliance-note: (https://huggingface\.co/[\w./-]+) (\S.{0,299})$", re.M)
@@ -30,8 +32,6 @@ DOCUMENTED_MODEL = re.compile(
 )
 # memory: gpu-memory-mib caps what a profile asks of each card (the -16g layouts set 14336).
 GPU_MEMORY = re.compile(r"^memory:[ \t]*(?:#.*)?\n(?:(?:[ \t]*#.*|[ \t]*|  .*)\n)*?  gpu-memory-mib:[ \t]*(\d+)", re.M)
-# A pipeline stage profile (PP2xTP2): radiance refuses it as a plain server; tools/serve-pipe.ps1 starts it.
-PIPELINE = re.compile(r"^[ \t]*#[ \t]*brilliance-env[ \t]*:.*\bRADIANCE_PIPE_REQUIRED=(?!0\b)\S", re.M)
 # Opt-in BF16 sliding-window KV for a Muse Glimmer profile with an INT8 global cache.
 SWA_KV_OPTION = "swa-kv-bf16"
 SWA_KV_PLUGINS = ("museglimmer", "museglimmer_ktq")
@@ -39,15 +39,18 @@ GLIMMER_NAME = re.compile(r"muse[-_. ]?glimmer", re.I)
 KTQ_TOKEN = re.compile(r"(?<![a-z0-9])ktq(?![a-z0-9])", re.I)
 PLUGIN_OPTIONS_KEY = re.compile(r"(?m)^[ \t]*plugin-options[ \t]*:")
 YAML_INDICATOR = re.compile(r"(?<![A-Za-z0-9_/.:-])[&*]|(?<!\S)!(?:[!<]|\w)|<<:")
-# tools/serve-pipe.ps1 starts a pipeline profile as two stages (RADIANCE_PIPE_STAGE=0/2 and 1/2), each on the
+# The pipeline manager starts two stages (RADIANCE_PIPE_STAGE=0/2 and 1/2), each on the
 # profile's own tp cards, so it uses stages x tp GPUs.
 PIPE_STAGES = 2
 PROCESS_PER_CARD = re.compile(r"^  process-per-card:\s*(true|false)\b", re.M | re.I)
+PPC_LIMIT = re.compile(r"^  ppc-pin-limit-gib:[ \t]*(.+)$", re.M)
 
 HOST_RAM_FLOOR_MIB = 6144  # core/place/host_admit.h kHostRamFloor; core/ppc/job.h kDefaultFloor
 HOST_MISC_MIB = 8192  # core/place/host_admit.h kHostMiscAllowance; core/ppc/job.h kLeaderMisc
 PPC_FOLLOWER_MISC_MIB = 2048  # core/ppc/job.h kFollowerMisc
 PPC_ROWS_MIB, PPC_FOLLOWER_ROWS_MIB = 32, 8  # core/ppc/job.h kRowsDownBytes, kRowsUpBytes
+PPC_MAX_RANKS = 8  # core/ppc/job.h kMaxRanks
+PPC_ROWS_HEADER, PPC_ROWS_REPLY = 4096, 4096  # rows_section_bytes, kRowsReplyBytes
 
 
 # The engine's machine report schema (core/ppc/supervise.h kReportSchema, kReportMajor). A report without
@@ -55,8 +58,6 @@ PPC_ROWS_MIB, PPC_FOLLOWER_ROWS_MIB = 32, 8  # core/ppc/job.h kRowsDownBytes, kR
 REPORT_SCHEMA = "brilliance.machine-report"
 REPORT_MAJOR = 1
 UTC_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z")
-# Byte counts the Desktop passes on are integers in [0, 2^53): exact in JavaScript. Anything else is unknown.
-SAFE_INTEGER = 2**53
 # The session's machine reading (Catalog.read_budget) runs outside any request, one reader at a time. A failed
 # reading is tried again after each of these waits in turn (seconds), then not again this session. A caller that
 # needs the reading (a launch) waits at most BUDGET_WAIT_S for one in flight, well inside the page's 12 s request
@@ -99,11 +100,6 @@ def sample_span(value):
     if stamp_order(stamps[0]) > stamp_order(stamps[1]):
         return "malformed"
     return {"from": stamps[0], "to": stamps[1]}
-
-
-def safe_size(value):
-    """A byte count or other size in [0, 2^53), else None (unknown, never 0)."""
-    return value if type(value) is int and 0 <= value < SAFE_INTEGER else None
 
 
 def report_facts(report):
@@ -268,16 +264,7 @@ def profile_title(source, stem):
 
 
 # What a profile name's extra words mean, for telling a family's variants apart in Local Models' All list.
-VARIANT_WORDS = {
-    "eagle": "EAGLE drafter", "mtp": "MTP drafting", "df2": "DFlash2 drafter", "dflash2": "DFlash2 drafter",
-    "dfly": "DFly drafter", "dspark": "DSpark drafter", "vision": "pictures", "16g": "16 GB cards",
-    "b32": "bus 32 trimmed", "ppc": "process per card", "decode": "decode split", "oneproc": "one process",
-    "looper": "Looper", "ktq": "KTQ", "pp2tp2": "PP2xTP2 pipeline", "fixed": "fixed draft", "hc": "",
-    "wave4": "Wave 4 DSpark", "pearcenator": "Pearcenator prefill with DSpark",
-    "pool36": "42 GiB BF16, no recording", "heat36": "42 GiB BF16, recorded experts",
-    "cascade": "HC-Cascade (Looper)", "nodraft": "no drafting", "preview": "preview",
-    "m555": "M555", "m595": "M595 v2.2", "iqr": "IQR",
-}
+# VARIANT_WORDS (below) is derived from the bundled JSON catalog and can be overridden per installation.
 CARD_WORD = re.compile(r"\d+card")
 # Words that name a feature: a variant carrying one says so even when its family's recommended profile does.
 FEATURES = {"eagle", "mtp", "df2", "dflash2", "dfly", "dspark", "vision", "16g", "b32", "ppc", "decode",
@@ -303,10 +290,11 @@ def fallback_title(name, titles):
     return None
 
 
-def variant_words(word):
+def variant_words(word, variants=None):
     lower = word.casefold()
-    if lower in VARIANT_WORDS:
-        return VARIANT_WORDS[lower]
+    words = VARIANT_WORDS if variants is None else variants
+    if lower in words:
+        return words[lower]
     if re.fullmatch(r"\d+k", lower):
         return f"{lower[:-1]}K context"
     if re.fullmatch(r"batch\d+", lower):
@@ -314,14 +302,16 @@ def variant_words(word):
     return word.upper() if re.search(r"\d", word) else word
 
 
-def family_and_variant(entries, recommendations):
+def family_and_variant(entries, recommendations, variants=None):
     """Each catalog entry's family and a short variant label for Local Models' All list.
 
     The family follows README by model stem or title prefix (a "…, 16 GB cards" family
     joins its model's family), else the entry's own title. The label says what sets the entry apart from
     the family's recommended profile (or its shortest-named one): the extra words of its name, plus the
     feature words it carries ("EAGLE drafter", "process per card"); else the rest of its title
-    ("IQR-V4 u3"); else the features it lacks ("without MTP drafting"). The recommended one has none."""
+    ("IQR-V4 u3"); else the features it lacks ("without MTP drafting"). The recommended one has none.
+    `variants` overrides the word-to-label table (otherwise the bundled catalog's)."""
+    word_labels = VARIANT_WORDS if variants is None else variants
     families = sorted({re.sub(r",\s*16 GB cards$", "", r["family"]) for r in recommendations.values()
                        if r.get("family")}, key=len, reverse=True)
     # Variant headers can use a vendor prefix or a short name. Match the same
@@ -331,7 +321,10 @@ def family_and_variant(entries, recommendations):
     by_stem = {m[1]: re.sub(r",\s*16 GB cards$", "", r["family"])
                for name, r in recommendations.items() if r.get("family") and (m := stems.match(name))}
     members = {}
+    by_name = {item["profile"]: item for item in entries}
     for item in entries:
+        if item.get("stream_base") in by_name:
+            continue  # Derive the exact variant after labeling the ordinary presets.
         title = item["title"]
         item["family"] = next((f for f in families if title.casefold().startswith(f.casefold())), title)
         match = stems.match(item["profile"].removeprefix("red/"))
@@ -347,65 +340,44 @@ def family_and_variant(entries, recommendations):
             base = next((b for b in bases if cards and cards[0] in stem_words(b)), bases[0])
             label = ""
             if item["recommended"]:
-                label = VARIANT_WORDS["16g"] if "16g" in words else ""
+                label = word_labels.get("16g", "") if "16g" in words else ""
             elif item["profile"].removeprefix("red/").startswith("nemochonk-flash-pruned-"):
                 quant = "IQ3R GPTQ" if "gptq" in words else "IQ3R-S"
-                label = f"Pruned {quant}" + (" · " + VARIANT_WORDS["b32"] if "b32" in words else "")
+                label = f"Pruned {quant}" + (" · " + word_labels.get("b32", "") if "b32" in words else "")
             elif item["profile"] in ("muse-glimmer-1.5-30b-ktq-1card", "muse-glimmer-1.5-30b-ktq-2card"):
                 label = "KTQ · M500" if "1card" in words else "KTQ · H650"
             elif re.fullmatch(r"deepseek41-\d+card-pearcenator", item["profile"]):
-                label = VARIANT_WORDS["pearcenator"]
+                label = word_labels.get("pearcenator", "")
             elif item["profile"] != base:
                 known = set(stem_words(base))
-                extra = [variant_words(w) for w in words
+                extra = [variant_words(w, word_labels) for w in words
                          if not CARD_WORD.fullmatch(w) and (w not in known or w.casefold() in FEATURES or w.startswith("batch"))]
                 label = " · ".join(dict.fromkeys(w for w in extra if w))
                 if not label and item["title"].casefold().startswith(family.casefold()):
                     label = item["title"][len(family):].strip(" ,+·-")
                 if not label:
-                    lacks = [variant_words(w) for w in stem_words(base)
+                    lacks = [variant_words(w, word_labels) for w in stem_words(base)
                              if w.casefold() in FEATURES and w not in words]
                     label = "without " + ", ".join(dict.fromkeys(w for w in lacks if w)) if lacks else ""
             if item["profile"].startswith("red/") and "b32" in words:
                 # A trimmed variant can share its quantization with the base
                 # while a second trimmed file in the group lacks that word.
                 for word in words:
-                    if re.fullmatch(r"iq\d*r", word) and variant_words(word) not in label:
-                        label = f"{variant_words(word)} · {label}"
+                    if re.fullmatch(r"iq\d*r", word) and variant_words(word, word_labels) not in label:
+                        label = f"{variant_words(word, word_labels)} · {label}"
             if item["profile"].startswith("red/") and any(
                     other["profile"] == item["profile"][4:] for other in group):
                 label = " · ".join(filter(None, (label, "local test")))
+            display = item.get("display")
+            if display and (display["offload"] == "disk" or
+                            display["cache"] == "fixed" and item["profile"].endswith(("-stream-fixed", "-pinned-fixed"))):
+                label = display["label"]
             item["variant"] = label
-
-
-# A profile can be present without a setup recommendation. Only apply the hint to the pinned revision and file.
-BUILTIN_BYTES = {
-    ("33ce285c5efb83f2dd819afb6ad4d589d76ae9ff", "Hy4.1-Flash-INT4-W4A8-FP8-Radiance-DFLY2.rad"): 215406645248,
-    ("3a006e789ba65bf03668cd455ec4e477ed02da71", "hy41-flash-iqr-v4-4.66bpw.rad"): 164831170560,
-    ("bbfe74f8c95c39353072cc727fd380566df14641", "hy41-flash-ktq-m350.rad"): 161565141384,
-    ("40b413d454d254c9ee8747bb3e6ec3e3d74af52f", "ornith-1.5-9b-iq8r.rad"): 11501137920,
-    ("56f4a30001c89cef3c8cda023dea960d8818c090", "ornith-1.5-35b-a3b-w4a8.rad"): 21203038208,
-    ("e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e", "inkling-2-mini-iq4r-v4.rad"): 15496360448,
-    ("472a709314553e215275d34685f6848e42a4b6e3", "nemotron-3.5-bolt-e4b-i8g.rad"): 13797441536,
-    ("11bc838b60d36f8c5e60165e7e9f05cba9570017", "nemochonk-nano-iq2r-xl-df2.rad"): 36871710720,
-    ("6e0e1ad31e24051eb59482c971890188511fae0e", "nemochonk-flash-422b-pruned-iq3r-gptq.rad"): 177944342528,
-    ("16fc920c6f5c94c0a53bae26ee6de13d23841b5d", "muse-glimmer-1.5-30b-ktq-v1-m555-dflash2.rad"): 27466985472,
-    ("a2ace7fe31e40f991c7fb1d3c4606fa56e6c86c4", "muse-glimmer-1.5-30b-ktq-v1-m595-dflash2.rad"): 28646588416,
-    ("a9a26d7b790a1c94ff9f315a5e392419c22c1d29", "nemochonk-flash-422b-iq3r-s-pruned.rad"): 172288323584,
-    ("50f2f4ff3e0e54f6613e276d434c31243bd34371", "deepseek-v4.1-flash-1214-tp4-phaseb-b5-mxfp4.rad"): 253613703168,
-    ("65e6540f35e0cd196385f21a917ae71ea6d92256", "nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad"): 54690541568,
-    ("9974d467bb246b76f7f2783e1abf1f70a88e7268", "v1-next/nemochonk-nano-95b-a7b-preview-ktq-v1-next-m382.rad"): 54287888384,
-    ("68675b76221ad90de109982d763fd0b489ea6e60", "nemochonk-flash-422b-a24b-preview-iq8r.rad"): 246696266440,
-}
-
-
-def download_info(kind, repo, rev, filename):
-    return {"kind": kind, "repo": repo, "revision": rev, "file": filename,
-            "url": f"https://huggingface.co/{repo}/tree/{quote(rev, safe='')}"}
-
-
-def scalar(value):
-    return re.split(r"\s+#", value, maxsplit=1)[0].strip().strip("\"'")
+    for item in entries:
+        if base_name := item.get("stream_base"):
+            base = by_name.get(base_name, item)
+            item["family"] = base["family"]
+            item["variant"] = " · ".join(filter(None, (base["variant"], "Optional expert streaming")))
 
 
 def swa_kv_plugin(lines):
@@ -416,7 +388,7 @@ def swa_kv_plugin(lines):
     basename. A `ktq` token selects museglimmer_ktq, otherwise museglimmer. Never reads the model file.
     """
     text = "\n".join(lines)
-    if PIPELINE.search(text) or PLUGIN_OPTIONS_KEY.search(text):
+    if pipeline_required(text) or PLUGIN_OPTIONS_KEY.search(text):
         return None
     entries = list(models_in(lines))
     if len(entries) != 1:
@@ -444,203 +416,6 @@ def swa_kv_plugin(lines):
     return "museglimmer_ktq" if KTQ_TOKEN.search(name) else "museglimmer"
 
 
-INTEGRATED_MEMORY = 2 * 1024**3
-# AMD's names for integrated graphics: "AMD Radeon(TM) Graphics", "Radeon 890M Graphics", "Radeon Vega 8".
-INTEGRATED_NAME = re.compile(r"radeon\s*(?:\(tm\)\s*)?(?:graphics|\d{3,4}m\b|vega\b)", re.I)
-
-
-def integrated_adapter(name, memory, known=True):
-    """Whether an adapter is integrated graphics. Windows records only the dedicated carve-out, and an
-    APU's can be exactly 2 GiB, so 2 GiB or less counts as integrated, as does no dedicated memory at all
-    (shared system memory only) and an integrated-graphics name. When the driver key couldn't be read
-    (known False), a card isn't hidden just because its memory is unknown."""
-    if INTEGRATED_NAME.search(name or ""):
-        return True
-    if memory is None:
-        return known
-    return memory <= INTEGRATED_MEMORY
-
-
-def windows_adapters():
-    """Read the present PCI display devices from SetupAPI without loading HIP."""
-    if os.name != "nt":
-        return []
-    import ctypes
-    import uuid
-    import winreg
-    from ctypes import wintypes as win
-
-    class Info(ctypes.Structure):
-        _fields_ = [("size", win.DWORD), ("guid", ctypes.c_ubyte * 16),
-                    ("device", win.DWORD), ("reserved", ctypes.c_void_p)]
-
-    api = ctypes.WinDLL("setupapi")
-    guid = (ctypes.c_ubyte * 16).from_buffer_copy(uuid.UUID("4d36e968-e325-11ce-bfc1-08002be10318").bytes_le)
-    api.SetupDiGetClassDevsW.argtypes = (ctypes.c_void_p, win.LPCWSTR, win.HWND, win.DWORD)
-    api.SetupDiGetClassDevsW.restype = win.HANDLE
-    api.SetupDiEnumDeviceInfo.argtypes = (win.HANDLE, win.DWORD, ctypes.POINTER(Info))
-    api.SetupDiGetDeviceRegistryPropertyW.argtypes = (win.HANDLE, ctypes.POINTER(Info), win.DWORD,
-        ctypes.POINTER(win.DWORD), ctypes.c_void_p, win.DWORD, ctypes.POINTER(win.DWORD))
-    api.SetupDiDestroyDeviceInfoList.argtypes = (win.HANDLE,)
-    group = api.SetupDiGetClassDevsW(guid, None, None, 2)  # DIGCF_PRESENT
-    if group == ctypes.c_void_p(-1).value:
-        return []
-
-    def prop(info, code):
-        buffer = ctypes.create_string_buffer(4096)
-        size = win.DWORD()
-        if api.SetupDiGetDeviceRegistryPropertyW(group, ctypes.byref(info), code, None,
-                                                 buffer, len(buffer), ctypes.byref(size)):
-            return buffer.raw[:size.value]
-        return b""
-
-    def description(info, code):
-        return prop(info, code).decode("utf-16-le", "replace").rstrip("\0")
-
-    devices = []
-    try:
-        for index in range(256):
-            info = Info(size=ctypes.sizeof(Info))
-            if not api.SetupDiEnumDeviceInfo(group, index, ctypes.byref(info)):
-                break
-            hardware = description(info, 1)
-            bus = prop(info, 0x15)
-            if not hardware.upper().startswith("PCI\\VEN_1002&") or len(bus) != 4:
-                continue
-            name = description(info, 0xC) or description(info, 0) or "AMD display adapter"
-            name = name.rsplit(";", 1)[-1]
-            memory = None
-            known = False
-            driver = description(info, 0x9)
-            if driver:
-                try:
-                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
-                                        r"SYSTEM\CurrentControlSet\Control\Class" + "\\" + driver) as key:
-                        known = True
-                        memory, _ = winreg.QueryValueEx(key, "HardwareInformation.qwMemorySize")
-                        if isinstance(memory, bytes):
-                            memory = int.from_bytes(memory, "little")
-                except OSError:
-                    pass
-            memory = memory if type(memory) is int and memory > 0 else None
-            devices.append({"bus": int.from_bytes(bus, "little"), "name": name,
-                            "bytes": memory, "integrated": integrated_adapter(name, memory, known)})
-    finally:
-        api.SetupDiDestroyDeviceInfoList(group)
-    return sorted(devices, key=lambda item: item["bus"])
-
-
-def models_in(lines):
-    """The block layout also read by serve.ps1. Leave YAML validation to Radiance."""
-    in_models = False
-    start = None
-    for i, line in enumerate([*lines, "end:"]):
-        if re.match(r"^[\w-]+:", line):
-            if start is not None:
-                yield start, i
-                start = None
-            in_models = line.split(":", 1)[0] == "models"
-        elif in_models and MODEL_ENTRY.fullmatch(line):
-            if start is not None:
-                yield start, i
-            start = i
-
-
-def local_path(raw, base=None):
-    """Accept only local paths. Resolve junctions before accessing files."""
-    path = Path(raw)
-    if not path.is_absolute():
-        if base is None or path.anchor:
-            raise ValueError("Enter an absolute local path.")
-        path = base / path
-    if str(path).startswith("\\\\"):
-        raise ValueError("Choose a local drive.")
-    if os.name == "nt":
-        import ctypes
-        if ctypes.windll.kernel32.GetDriveTypeW(str(path.anchor)) == 4:
-            raise ValueError("Choose a local drive.")
-    path = path.resolve()
-    if str(path).startswith("\\\\"):
-        raise ValueError("Choose a local drive.")
-    if os.name == "nt":
-        import ctypes
-        if ctypes.windll.kernel32.GetDriveTypeW(str(path.anchor)) == 4:
-            raise ValueError("Choose a local drive.")
-    return path
-
-
-COMPANIONS = {"draft": "draft-model", "sidecar": "weight-sidecar", "template": "override-chat-template",
-              "adapter": "looper-adapter"}
-
-
-def companion_plan(text, downloads, folder, store, win, drafting="default"):
-    """Mirror serve.ps1's single-entry lookup, including the different sidecar/template priority.
-    Return ordered hfget calls and the local files that replace transfers."""
-    lines = text.splitlines()
-    (start, end), = models_in(lines)
-    options = {m[1]: scalar(m[2]) for line in lines[start + 1:end]
-               if (m := re.fullmatch(r"\s{3,}([\w-]+)\s*:\s*(.*)", line))}
-    missing, resolved = [], {}
-
-    def existing(raw, pair=False):
-        try:
-            path = local_path(raw, win)
-            if path.is_file() and (not pair or path.with_suffix(".json").is_file()):
-                return path
-        except (OSError, ValueError):
-            pass
-        return None
-
-    for kind, key in COMPANIONS.items():
-        value = options.get(key, "")
-        if not value or (kind != "template" and value.lower() == "none"):
-            continue
-        if kind == "draft" and drafting == "off":
-            continue
-        adapter = kind == "adapter"
-        if adapter and (value.lower() == "off" or options.get("looper-mode", "").lower() == "off"):
-            continue
-        sources = [d for d in downloads if d["kind"] == kind]
-        source = sources[0] if sources else None
-        found = existing(value, adapter)
-        if not found and adapter and source and source["file"]:
-            # These are Get-AdapterRoots, not arbitrary scan folders.
-            roots = [store, win / "user/models", win / "models"]
-            hf = re.split("/hf/", value.replace("\\", "/"), maxsplit=1, flags=re.I)
-            if len(hf) == 2:
-                roots.append(Path(hf[0] + "/hf"))
-            if folder and len(folder.parents) >= 2:
-                roots.append(folder.parents[1])
-            names = repo_aliases.names(source["repo"])
-            for root in roots:
-                if root:
-                    found = existing(Path(root) / names[0] / source["file"], True)
-                    # A renamed repository (repo_aliases): the same file under an old name's folder.
-                    for old in names[1:]:
-                        if not found and repo_aliases.checked(Path(root) / old, old, source["file"]):
-                            found = existing(Path(root) / old / source["file"], True)
-                    if found:
-                        break
-        if not found and not adapter:
-            beside = folder / value.replace("\\", "/").split("/")[-1] if folder and kind != "draft" else None
-            if beside and kind == "template":
-                found = existing(beside)
-            if not found and store and source and source["file"]:
-                # A complete fetch under any name of a renamed repository, the current name first.
-                dest = repo_aliases.held_folder(store, source["repo"], source["file"])
-                if dest:
-                    found = existing(dest / source["file"])
-            if not found and beside and kind == "sidecar":
-                found = existing(beside)
-        if found:
-            resolved[kind] = found
-            if adapter:
-                resolved["adapter_json"] = found.with_suffix(".json")
-        else:
-            missing.extend(sources)
-    return missing, resolved
-
-
 @dataclass
 class Profile:
     path: Path
@@ -648,22 +423,15 @@ class Profile:
     source: str
     download_gib: float | None
     budget: dict | None = None
+    stream_base: str | None = None
 
-    def info(self, roots, win, source=None):
+    def info(self, roots, win, source=None, metadata=None):
+        metadata = metadata if metadata is not None else load_model_catalog(win)
         lines = (self.path.read_text(encoding="utf-8-sig") if source is None else source).splitlines()
         entries = []
         text = "\n".join(lines)
-        downloads = []
+        downloads = profile_downloads(text, self.source)
         generated_fetch = None
-        if self.source != "Custom":
-            for match in FETCH.finditer(text):
-                kind, repo, rev, name, archived = match.groups()
-                downloads.append(download_info((kind or "-model")[1:], repo, rev, name))
-                if archived and not kind:
-                    downloads[-1]["unavailable"] = "Not downloadable: the source repository is archived. Use a local copy."
-                # A Looper adapter is read with its same-stem .json (serve.ps1 fetches both).
-                if kind == "-adapter" and name and name.endswith(".safetensors"):
-                    downloads.append(download_info("adapter", repo, rev, name[:-len(".safetensors")] + ".json"))
         primary = next((x for x in downloads if x["kind"] == "model"), None)
         for start, end in models_in(lines):
             options = {m[1]: scalar(m[2]) for s in lines[start + 1:end]
@@ -683,40 +451,7 @@ class Profile:
                 elif primary is not None and primary["file"] is None:
                     primary["file"] = filename
                     generated_fetch = f"# brilliance-fetch: {primary['repo']} {primary['revision']} {filename}"
-                try:
-                    selected = local_path(target, win)
-                    if not selected.is_file():
-                        selected = None
-                except (OSError, ValueError):
-                    pass
-                if selected is None:
-                    # A renamed repository (repo_aliases): the configured path's file under its other name.
-                    renamed = repo_aliases.copy_under_other_name(target)
-                    try:
-                        selected = local_path(renamed) if renamed else None
-                    except (OSError, ValueError):
-                        selected = None
-                if selected is None:
-                    candidates = []
-                    # The repository layout is more specific than a same-named root file.
-                    repo_file = target.replace("\\", "/").split("/hf/", 1)
-                    for root in roots:
-                        if primary:
-                            names = repo_aliases.names(primary["repo"])
-                            candidates.append(root / names[0] / (primary["file"] or filename))
-                            candidates.extend(root / old / (primary["file"] or filename) for old in names[1:]
-                                              if repo_aliases.checked(root / old, old, primary["file"] or filename))
-                        if len(repo_file) == 2:
-                            candidates.append(root / repo_file[1])
-                        candidates.append(root / filename)
-                    for p in candidates:
-                        try:
-                            candidate = local_path(p)
-                            if candidate.is_file():
-                                selected = candidate
-                                break
-                        except (OSError, ValueError):
-                            continue
+                selected = select_local_model(target, roots, win, primary, metadata)
             model = MODEL_ENTRY.fullmatch(lines[start])[1].strip("\"'")
             try:
                 detected_bytes = selected.stat().st_size if selected is not None else None
@@ -732,7 +467,7 @@ class Profile:
                 "placement": options.get("placement") or None,
             })
         # Optional fit hint in bytes (container, then tables). No extra model reads during discovery.
-        pinned_size = (BUILTIN_BYTES.get((primary["revision"], primary["file"]))
+        pinned_size = (metadata.pinned_bytes(primary)
                        if primary and self.source == "Built-in" else None)
         # The Windows KTQ reader always maps packed Engram from disk. It bypasses
         # the native n-gram placement option and rejects a whole-table RAM lock.
@@ -744,32 +479,27 @@ class Profile:
                 entries[0]["disk_ngram_bytes"] = int(hint[2])
                 entries[0]["container_bytes"] = container_bytes
         download_gib = round(pinned_size / 2**30, 2) if pinned_size else self.download_gib
-        pool = None
-        prefix = 0
+        host_bytes = pool = None
+        prefix = handoff = 0
+        ppc = False
         try:
-            host_bytes = self.switch_host_bytes(text) if len(entries) == 1 else None
             if len(entries) == 1:
-                pool = int(options.get("host-pool-mib", 0))
-                prefix = int(options.get("prefix-cache-mib", 0))
+                host_bytes, ppc, pool, prefix, handoff = self._host_estimate(text, options)
         except (ValueError, TypeError):
-            host_bytes = None
+            pass
         cap = GPU_MEMORY.search(text + "\n")
-        pipeline = bool(PIPELINE.search(text))
+        pipeline = pipeline_required(text)
         swa_plugin = swa_kv_plugin(lines) if len(entries) == 1 and not pipeline else None
         if swa_plugin:
             entries[0]["swa_kv_plugin"] = swa_plugin
         ranks = profile_gpus(entries[0]["defaults"].get("tp", 1) if entries else 1, False)
-        try:
-            ppc = len(entries) == 1 and self.split(text, options)
-        except (ValueError, TypeError):
-            ppc = False
         visible = 1 if ppc else ranks
         room = self.budget["rooms"].get(visible) if self.budget else None
         note = NOTE.search(text)
         return {"title": self.title, "source": self.source, "entries": entries,
                 "note": {"url": note[1], "text": note[2]} if note else None, "host_bytes": host_bytes,
                 "host_estimated": self.budget is None, "host_pool_mib": pool, "prefix_cache_mib": prefix,
-                "pin_room": room, "pin_ranks": ranks if ppc else 1,
+                "handoff_pool_mib": handoff, "pin_room": room, "pin_ranks": ranks if ppc else 1,
                 "download_gib": download_gib,
                 "gpu_memory_mib": int(cap[1]) if cap else None,
                 "mesh": bool(re.search(r"(?m)^# brilliance-plugin: mesh\s*$", text)),
@@ -780,17 +510,32 @@ class Profile:
                 "missing_companions": [],
                 "generated_fetch": generated_fetch}
 
-    def split(self, source, options):
-        """Whether the engine serves this with one process a card. `process-per-card: auto`, the default,
-        does when the pinned pools alone are more than one process may pin (core/ppc/choose.cpp). What it
-        settles by a plan of the model reads as one process here."""
+    def _split(self, source, options, ranks, pinned):
+        """Estimate only decisions visible before planning. Live RAM and model plans belong to the engine."""
+        if not 2 <= ranks <= PPC_MAX_RANKS:
+            return False
         said = PROCESS_PER_CARD.search(source)
         if said:
             return said[1].lower() == "true"
-        ranks = int(options.get("tp", 1))
         room = self.budget["rooms"].get(ranks) if self.budget else None
-        pinned = sum(int(options.get(key, 0)) for key in ("host-pool-mib", "prefix-cache-mib")) << 20
-        return ranks > 1 and room is not None and pinned > room
+        if room is None or pinned <= room or options.get("p2p") == "on":
+            return False
+        if os.getenv("BRILLIANCE_MAILBOX_SECTIONS") in ("0", "off"):
+            return False
+        # choose.cpp compares the job limit with the full process cap, before staging.
+        caps = {row["visible"]: row["proc_pin_cap"] for row in self.budget.get("caps", ())}
+        cap = caps.get(ranks)
+        if cap is None or (caps.get(1) is not None and caps[1] * ranks <= cap):
+            return False
+        limit = PPC_LIMIT.search(source)
+        for value in (scalar(limit[1]) if limit else "", os.getenv("BRILLIANCE_PPC_PIN_LIMIT_GIB", "")):
+            try:
+                gib = float(value)
+            except ValueError:
+                continue
+            if 0 < gib <= 1e6 and int(gib * 2**30) <= cap:
+                return False
+        return True
 
     def switch_host_bytes(self, source):
         """Estimate explicit host tiers and engine allowances, without touching a GPU."""
@@ -798,9 +543,19 @@ class Profile:
         (start, end), = models_in(lines)
         options = {match[1]: scalar(match[2]) for line in lines[start + 1:end]
                    if (match := SETTING.fullmatch(line))}
-        tiers = sum(int(options.get(key, 0)) for key in ("host-pool-mib", "expert-ram-mib", "prefix-cache-mib"))
-        ppc = self.split(source, options)
-        followers = max(0, int(options.get("tp", 1)) - 1) if ppc else 0
+        return self._host_estimate(source, options)[0]
+
+    def _host_estimate(self, source, options):
+        ranks = max(1, int(options.get("tp", 1)))
+        # config.cpp divides the total pool and RAM store into whole MiB per rank.
+        pool = int(options.get("host-pool-mib", 0)) // ranks * ranks
+        store = int(options.get("expert-ram-mib", 0)) // ranks * ranks
+        prefix = (0 if options.get("no-prefix-cache", "").lower() == "true"
+                  else int(options.get("prefix-cache-mib", 0)))
+        handoff = int(options.get("handoff-pool-mib", 0))
+        pinned = (pool + prefix + handoff) << 20
+        ppc = self._split(source, options, ranks, pinned)
+        followers = ranks - 1 if ppc else 0
         if self.budget is None:
             floor = HOST_RAM_FLOOR_MIB << 20
             misc = (HOST_MISC_MIB + followers * PPC_FOLLOWER_MISC_MIB) << 20
@@ -809,7 +564,21 @@ class Profile:
             misc = self.budget["leader_misc" if ppc else "misc"] + followers * self.budget["follower_misc"]
         if followers:
             misc += (PPC_ROWS_MIB + followers * PPC_FOLLOWER_ROWS_MIB) << 20
-        return max(floor, int(options.get("host-headroom-mib", 0)) << 20) + (tiers << 20) + misc
+            misc += PPC_ROWS_HEADER + followers * PPC_ROWS_REPLY
+        required = max(floor, int(options.get("host-headroom-mib", 0)) << 20) + pinned + (store << 20) + misc
+        return required, ppc, pool, prefix, handoff
+
+    def launch_path(self, run, source, context, parallel, swa_kv, *, snapshot=False, generated_fetch=None):
+        """Use the original profile or write the run's private copy with its requested overrides."""
+        if context is None and parallel is None and not (swa_kv or snapshot or generated_fetch):
+            return self.path
+        text = self.tuned(source, context, parallel, swa_kv=swa_kv)
+        if generated_fetch:
+            text = re.sub(r"^[ \t]*#[ \t]*brilliance-fetch[ \t]*:.*\n", "", text, flags=re.M)
+            text = generated_fetch + "\n" + text
+        config = run / self.path.name
+        config.write_text(text, encoding="utf-8")
+        return config
 
     def tuned(self, source, context, parallel, swa_kv=False):
         if type(swa_kv) is not bool:
@@ -848,52 +617,46 @@ def index_models(models):
     return by_name
 
 
-def canonical_profile(name):
-    """Accept saved names from before the built-in profiles shared a directory."""
-    if isinstance(name, str) and re.fullmatch(r"experimental[\\/][a-zA-Z0-9][a-zA-Z0-9._-]*", name):
-        stem = name[13:]
-        return stem + "-legacy" if stem == "hy4-2card-m300-batch2048" else stem
-    return name
-
-
-def canonical_profile_map(mapping):
-    """Rekey a profile-keyed mapping to canonical names; a canonical (new) key wins over legacy aliases."""
-    if not isinstance(mapping, dict):
-        return {}
-    direct = {key for key in mapping if isinstance(key, str) and canonical_profile(key) == key}
-    result = {}
-    for key, value in mapping.items():
-        if not isinstance(key, str):
-            continue
-        name = canonical_profile(key)
-        if key != name and name in direct:
-            continue
-        result[name] = value
-    return result
+def preset_display(data):
+    """Only descriptive fields from the selected installation. Never merge a row into launch data."""
+    if not isinstance(data, dict):
+        return None
+    strings = ("canonical", "label", "model", "quant", "hardware", "family", "credit")
+    numbers = ("budget_mib", "context", "slots")
+    features = data.get("features", [])
+    if (not all(isinstance(data.get(key, ""), str) for key in strings)
+            or not data.get("label", "").strip() or not data.get("canonical", "").strip()
+            or not isinstance(features, list) or not all(isinstance(feature, str) for feature in features)
+            or data.get("offload") not in (None, "pinned", "stream", "disk", "vram")
+            or data.get("cache") not in (None, "dynamic", "fixed")
+            or any(data.get(key) is not None and safe_size(data[key]) is None for key in numbers)):
+        return None
+    return {**{key: data.get(key, "") for key in strings}, "features": list(dict.fromkeys(features)),
+            **({"opt_in": True} if data.get("opt_in") is True else {}),
+            **({"automatic_fallback": True} if data.get("automatic_fallback") is True else {}),
+            **{key: data.get(key) for key in (*numbers, "offload", "cache")}}
 
 
 class Catalog:
-    def __init__(self, win, user, configured_dirs=(), desktop=False, exe=None):
+    def __init__(self, win, user, configured_dirs=(), desktop=False, exe=None, *, checkout=None):
         self.win = win
+        self.checkout = not (win / "MANIFEST.json").exists() if checkout is None else checkout
+        self.model_metadata = load_model_catalog(win)
         self._checkout_recommendations = None
         self.exe = exe
         self.model_scan = None
-        settings = {}
+        path = user / "settings.json"
         try:
-            value = json.loads((user / "settings.json").read_text(encoding="utf-8-sig"))
-            if isinstance(value, dict):
-                settings = value
+            settings = read_settings(path)
         except (OSError, ValueError):
-            pass
-        profile = settings.get("profile_default")
-        self.default_profile = canonical_profile(profile) if isinstance(profile, str) else None
-        default = os.environ.get("LOCALAPPDATA")
-        default = str(Path(default) / "radiance" / "hf") if default else ""
-        xdg = os.environ.get("XDG_CACHE_HOME")
-        cache = str(Path(xdg) / "radiance" / "hf") if xdg else default
-        self.download_root = (os.environ.get("BRILLIANCE_HF_CACHE") or settings.get("model_dir")
-                              or (str(user / "models") if desktop else cache))
-        self.configured_dirs = (*configured_dirs, self.download_root, cache,
+            # Keep the catalog browsable even if the manager would refuse to launch.
+            settings = Settings(path)
+        values = effective(settings)
+        self.default_profile = values["profile_default"][0]
+        store, source = values["model_dir"]
+        # Desktop's portable default is the only difference from CLI precedence.
+        self.download_root = str(user / "models") if desktop and source == "default" else store or ""
+        self.configured_dirs = (*configured_dirs, self.download_root, default_model_dir(),
                                 str(user / "models"), str(win / "models"))
         self.user = user
         self.stores = {}
@@ -996,15 +759,37 @@ class Catalog:
                 continue
         return found
 
-    def recommendations(self):
+    def recommendations(self, *, providers=None, displays=None):
         stamp = None
+        # Packaged and source-tree installs with schema 1 profiles/catalog.json supersede recommended.json.
+        path = self.win / "profiles/catalog.json"
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict) and data.get("schema") == 1 \
+                    and isinstance(data.get("version"), str) and CATALOG_VERSION.fullmatch(data["version"]) \
+                    and isinstance(data.get("recommended"), list) \
+                    and all(isinstance(item, dict) and isinstance(item.get("profile"), str)
+                            for item in data["recommended"]) \
+                    and (data.get("first_test") is None
+                         or (isinstance(data["first_test"], dict)
+                             and isinstance(data["first_test"].get("profile"), str))):
+                if providers is not None:
+                    providers.update(profile_providers(data.get("profiles")))
+                if displays is not None and isinstance(data.get("profiles"), dict):
+                    for stem, row in data["profiles"].items():
+                        if isinstance(row, dict) and (display := preset_display(row.get("display"))):
+                            displays[stem] = display
+                return self._recommendation_entries(data)
         path = self.win / "libexec/brilliance/recommended.json"
         if path.is_file():
             try:
                 data = json.loads(path.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
                 return {}
-        elif (self.win / "tools/recommended_quants.py").is_file():
+        elif self.checkout and (self.win / "tools/recommended_quants.py").is_file():
             # The checkout uses the same generator that creates the ZIP's recommended.json.
             generator_path = self.win / "tools/recommended_quants.py"
             inputs = [generator_path, self.win.parent / "README.md", self.win / "tools/profile-scope.json",
@@ -1026,6 +811,9 @@ class Catalog:
             data, _ = generator.setup_list(self.win.parent)
         else:
             return {}
+        return self._recommendation_entries(data, stamp)
+
+    def _recommendation_entries(self, data, stamp=None):
         entries = {item["profile"]: item for item in data.get("recommended", [])}
         first = data.get("first_test")
         if isinstance(first, dict) and isinstance(first.get("profile"), str):
@@ -1041,12 +829,7 @@ class Catalog:
         if budget is WAIT_FOR_BUDGET:
             budget = self.budget
         items = {}
-        sources = (
-            (self.win / "profiles", "", "Built-in"),
-            (self.win / "profiles" / "red", "red/", "Local test"),
-            (self.user / "profiles", "custom/", "Custom"),
-        )
-        for directory, prefix, source in sources:
+        for directory, prefix, source in profile_sources(self.win, self.user):
             for path in sorted(directory.glob("*.yaml")):
                 name = prefix + path.stem
                 recommendation = recommendations.get(name, {})
@@ -1064,6 +847,13 @@ class Catalog:
         for name, profile in items.items():
             if profile.title == profile.path.stem and name != "sandbox":
                 profile.title = fallback_title(name, titles) or profile.title
+        # Keep the full source prefix. A local test can share a stem with a built-in.
+        for name, profile in items.items():
+            if profile.source != "Custom" and name.endswith("-stream"):
+                profile.stream_base = name.removesuffix("-stream")
+                base = items.get(profile.stream_base)
+                if base:
+                    profile.title, profile.download_gib = base.title, base.download_gib
         return items
 
     def profile_info(self, profile, roots, source=None, local_models=None, *, name=None, models_by_name=None):
@@ -1072,36 +862,48 @@ class Catalog:
             roots = (*roots, Path(store))
         if source is None:
             source = profile.path.read_text(encoding="utf-8-sig")
-        info = profile.info(roots, self.win, source)
+        info = profile.info(roots, self.win, source, metadata=self.model_metadata)
         pool = info["host_pool_mib"]
-        u2fast_ram = {36864: 98, 45056: 90, 43008: 80, 53248: 90}
-        if (pool in u2fast_ram and info["gpus"] == 4
-                and info["entries"][0]["id"] == "deepseek-v4.1-flash"):
-            available = u2fast_ram[pool]
-            info["profile_warning"] = f"{pool // 1024} GiB host pool. Allow {available} GiB available RAM."
-        if (pool == 32768 and info["gpus"] == 4
-                and Path(info["entries"][0]["configured"]).name == "deepseek-v4.1-flash-1214-tp4-phaseb-b5-mxfp4.rad"):
-            info["profile_warning"] = "32 GiB host pool. Allow 78 GiB available RAM."
+        if info["gpus"] == 4 and info["entries"][0]["id"] == "deepseek-v4.1-flash":
+            available = deepseek_tp4_ram(pool, info["entries"][0]["configured"])
+            if available:
+                info["profile_warning"] = f"{pool // 1024} GiB host pool. Allow {available} GiB available RAM."
         if (pool in (53248, 55296) and info["gpus"] == 4
                 and info["entries"][0]["id"] == "nemochonk-flash-iq3r"):
             info["profile_warning"] = (f"{pool // 1024} GiB host pool. Allow "
                                        f"{102 if pool == 55296 else 100} GiB available RAM.")
+        if profile.stream_base:
+            info["stream_base"] = profile.stream_base
+            info["profile_warning"] = "Expert streaming uses less pinned memory and can slow down generation."
         if models_by_name is None:
             if local_models is None:
                 local_models = self.model_scan.catalog() if self.model_scan else []
             models_by_name = index_models(local_models)
+        primary = next((d for d in info["downloads"] if d["kind"] == "model"), None)
+        # The base release can share its filename with a newer, versioned release.
+        # Neither revision can be inferred from a loose scanned basename.
+        if primary and primary["file"] and self.model_metadata.versioned:
+            repos = {repo.casefold() for repo in repo_names(self.win, primary["repo"])}
+            if any(repo.casefold() in repos and file.casefold() == primary["file"].casefold()
+                   for repo, _, file in self.model_metadata.versioned):
+                info["revision_sensitive"] = True
         for entry in info["entries"]:
             if entry["detected"] or not entry["configured"].casefold().endswith(".rad"):
+                continue
+            if info.get("revision_sensitive"):
                 continue
             leaf = entry["configured"].replace("\\", "/").split("/")[-1].casefold()
             matches = models_by_name.get(leaf, ())
             if len(matches) == 1:
                 entry["detected"] = matches[0]["path"]
                 entry["detected_bytes"] = matches[0]["bytes"]
-        if info["downloads"]:
+        if primary:
             detected = info["entries"][0]["detected"]
+            folder = Path(detected).parent if detected else None
+            if not folder and store:
+                folder = download_target(self.win, local_path(store, self.win), primary).path.parent
             info["missing_companions"], _ = companion_plan(
-                source, info["downloads"], Path(detected).parent if detected else None, store, self.win)
+                source, info["downloads"], folder, store, self.win)
         return info
 
     def list(self, budget=None, reading=None):
@@ -1113,7 +915,11 @@ class Catalog:
         roots = self.roots()
         models = self.model_scan.catalog() if self.model_scan else []
         models_by_name = index_models(models)
-        recommendations = self.recommendations()
+        # Provider hints describe the selected installation. An older package may have
+        # different presets even when their names match Desktop's bundled catalog.
+        providers = {} if self.model_metadata is load_model_catalog() else self.model_metadata.profile_providers.copy()
+        displays = {}
+        recommendations = self.recommendations(providers=providers, displays=displays)
         texts = {}
         entries = []
         for name, profile in self.profiles(recommendations, sources_out=texts, budget=budget).items():
@@ -1125,16 +931,32 @@ class Catalog:
                 continue
             if len(info["entries"]) == 1:
                 del info["generated_fetch"]
-                entries.append({"profile": name, "recommended": name in recommendations and not recommendations[name].get("first_test"), **info})
+                if profile.source == "Built-in":
+                    info.update(providers.get(name, {}))
+                    # An older selected Server may reuse a stem with different settings.
+                    # Only a source checkout falls back to Desktop's own index.
+                    display = displays.get(name)
+                    if not display and self.checkout:
+                        display = preset_display(profile_index.describe(name))
+                    if display:
+                        info["display"] = display
+                        if display.get("opt_in"):
+                            info["opt_in"] = True
+                recommended = name in recommendations and not recommendations[name].get("first_test")
+                entries.append({"profile": name, "recommended": recommended and not info.get("stream_base") and not info.get("opt_in"), **info})
         drives = []
         if os.name == "nt":
             import ctypes
             drives = [d for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
                       if ctypes.windll.kernel32.GetDriveTypeW(d := f"{letter}:\\") in (2, 3)]
-        family_and_variant(entries, recommendations)
+        family_and_variant(entries, recommendations, self.model_metadata.variants)
         names = {e["profile"] for e in entries}
-        custom = f"custom/{self.default_profile}"
-        default = custom if custom in names else self.default_profile
+        default = canonical_profile(self.default_profile)
+        description = profile_index.describe(default) if default else None
+        for stem in (self.default_profile, default, description["canonical"] if description else default):
+            if f"custom/{stem}" in names:
+                default = f"custom/{stem}"
+                break
         return {"profiles": entries, "local_models": models, "roots": [str(r) for r in roots], "drives": drives,
                 "default_profile": default, "download_root": self.download_root, "memory_reading": reading}
 

@@ -1,0 +1,30 @@
+# Brilliance profile: Muse Glimmer 1.5 30B, KTQ M450 with DFlash2 on one Radeon AI PRO R9700.
+# Eight requests share the INT8 cache. The per-request limit is 1,048,576 tokens.
+# The vision tower uses host RAM. Use low reasoning effort for shorter replies.
+#   .\serve.ps1 muse-glimmer-1.5-30b-ktq-1card-m450 -Bus 3
+# 23.73 GiB (25,479,135,232 bytes). SHA-256 8f8f018546574e854b7af7f2df2a99814a87615ad776d7c86a83b560f9756d4d
+# Apache 2.0 and Meta's Muse Glimmer Usage Policy apply. See TERMS-OF-USE.md
+# before serving others. You must prevent uses prohibited by the policy.
+# brilliance-fetch: keptn/muse-glimmer-1.5-30b-ktq bf2c21ea870f4a6e978609d59a2ce56e47d50bdc muse-glimmer-1.5-30b-ktq-v1-m450-tp1.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+models:
+  muse-glimmer-1.5:
+    model: D:/models/hf/keptn/muse-glimmer-1.5-30b-ktq/muse-glimmer-1.5-30b-ktq-v1-m450-tp1.rad
+    tp: 1
+    max-num-seqs: 8
+    max-model-len: 1048576
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: auto
+    vision-tower-placement: ram
+    prefix-cache-mib: 4096
+    checkpoint-slots: 32
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64
+    reasoning-effort: high
+    reasoning-effort-map: max=xhigh
+    default-max-tokens: 16384
+    max-tokens-cap: 16384

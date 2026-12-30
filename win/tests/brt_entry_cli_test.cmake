@@ -86,11 +86,7 @@ function(run exe value)
   string(REPLACE "\r" "" stderr "${stderr}")
   # These commands have a small set of defined exits. Reject launch errors, timeouts,
   # aborts and exception statuses even if every selector produces the same failure.
-  # rad-sidecar may return RAD_E_IO (-13), reported as unsigned by some runners.
-  if(code STREQUAL "4294967283")
-    set(code "-13")
-  endif()
-  if(NOT code MATCHES "^(0|1|2|77|-13)$")
+  if(NOT code MATCHES "^(0|1|2|77)$")
     set(rc "${code}")
     set(out "${stdout}")
     set(err "${stderr}")
@@ -326,7 +322,8 @@ set(sidecar_args "${WORK}/no-such-model.rad" -o "${sidecar}" --home "${PLUGINS}"
 run("${RAD_SIDECAR}" UNSET ${sidecar_args})
 silent("rad-sidecar --quant, selector unset")
 has("${out}${err}" "usage: rad-sidecar" ok)
-if(NOT rc STREQUAL "-13" OR ok OR EXISTS "${sidecar}")
+has("${err}" "no-such-model.rad" missing_input)
+if(NOT rc STREQUAL "1" OR NOT missing_input OR ok OR EXISTS "${sidecar}")
   fail("rad-sidecar --quant on a missing model, selector unset: expected a failure past its command "
        "line (no usage, no output)")
 endif()

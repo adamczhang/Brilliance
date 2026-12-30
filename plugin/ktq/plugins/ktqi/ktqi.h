@@ -12,8 +12,8 @@
 
 #include "ktqi_abi.h"
 
-#if KTQI_IFACE_VERSION != 10
-#error "ktqi is written against KTQI_IFACE_VERSION 10 (include/ktqi_abi.h: sandwich norm post/scale, row spans, int8_verify, 129-row AQ threshold, 6-plane ktqi_actq, codebook mad)"
+#if KTQI_IFACE_VERSION != 11
+#error "ktqi is written against KTQI_IFACE_VERSION 11 (include/ktqi_abi.h: sandwich norm post/scale, row spans, int8_verify, 129-row AQ threshold, 6-plane ktqi_actq, codebook mad, fused softcap)"
 #endif
 #if KTQI_DECODE_API_VERSION != 4 || KTQI_ENCODING_VERSION != 4
 #error "ktqi is written against KTQI_DECODE_API_VERSION 4 and KTQI_ENCODING_VERSION 4"
@@ -28,7 +28,9 @@ extern "C" {
  * launch writes output s at row ktqi_r16_row(s, N). */
 enum { KTQI_DT_TILES = RAD_DT_PLUGIN_BASE + 0, KTQI_DT_TILES_R16 = RAD_DT_PLUGIN_BASE + 1 };
 
-/* ktqi_nt_prep: single-read multi-suh f16 input rotation for up to 6 dense consumers sharing one x.
+/* ktqi_nt_prep: single-read multi-suh f16 input rotation for up to 6 dense consumers sharing one x,
+ * with optional fused pre-stage (rmsnorm, silu_mul, gelu_mul, mul, sigmoid_mul, swiglu_clamped), residual
+ * add (res = 1), and sandwich post-norm + layer scalar (post = 1, scale = 1).
  * Output layout per row: [planes][K] f16 (out->stride[0] >= planes * K, stride[0] % 8 == 0). Consumers
  * pass this RAD_F16 tensor in ktqi_dense operand KTQI_OPD_AQ with aq_plane / aq_planes. */
 #define KTQI_OP_PREP "ktqi_nt_prep"
@@ -36,42 +38,74 @@ enum {
     KTQI_PREP_X = 0,
     KTQI_PREP_S0 = 1,
     KTQI_PREP_OUT = 7,
-    KTQI_PREP_N_OPD = 8,
+    KTQI_PREP_N_OPD_MIN = 8,
+    KTQI_PREP_X2 = 8,
+    KTQI_PREP_G = 9,
+    KTQI_PREP_H = 10,
+    KTQI_PREP_RES = 11,
+    KTQI_PREP_XO = 12,
+    KTQI_PREP_WPOST = 13,
+    KTQI_PREP_SCALAR = 14,
+    KTQI_PREP_N_OPD = 15,
     KTQI_PREP_MAX_PLANES = 6
 };
 
 static inline int64_t ktqi_prep_row_elems(int64_t K, int planes) { return (int64_t)planes * K; }
 
-static inline int ktqi_prep_parse(const RadParam* p, int n_p, int64_t* M, int64_t* K, int* planes) {
+static inline int ktqi_prep_parse_pre(const RadParam* p, int n_p, int64_t* M, int64_t* K, int* planes, int* pre) {
     if (!rad_param_find(p, n_p, "M") || !rad_param_find(p, n_p, "K") || !rad_param_find(p, n_p, "planes"))
         return RAD_E_SCHEMA;
     *M = rad_param_getdim(p, n_p, "M", 0);
     *K = rad_param_geti(p, n_p, "K", 0);
     *planes = (int)rad_param_geti(p, n_p, "planes", 0);
     if (*M < 1 || *K < 128 || *K % 128 || *planes < 1 || *planes > KTQI_PREP_MAX_PLANES) return RAD_E_SHAPE;
+    const int pr = ktqi_aq_pre_parse(rad_param_gets(p, n_p, "pre", 0));
+    if (pr < 0) return RAD_E_SCHEMA;
+    const int r = ktqi_aq_res(p, n_p), po = ktqi_aq_post(p, n_p), sc = ktqi_aq_scale(p, n_p);
+    if (r < 0 || po < 0 || sc < 0) return RAD_E_SCHEMA;
+    if (r && pr != KTQI_AQ_PRE_RMSNORM) return RAD_E_SCHEMA;
+    if ((po || sc) && !r) return RAD_E_SCHEMA;
+    if (pre) *pre = pr;
     return RAD_OK;
 }
 
 static inline const RadOpSchema* ktqi_prep_schema(void) {
     static const RadParamSpec p_prep[] = {
-        { "M",      RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
-        { "K",      RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
-        { "planes", RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "M",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "K",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "planes",   RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "pre",      RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "eps",      RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "wadd",     RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "res",      RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "limit",    RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "post",     RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "scale",    RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "post_eps", RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
     };
     static const RadOperandSpec prep_opd[KTQI_PREP_N_OPD] = {
-        { "x",   RAD_OPD_IN,     0 },
-        { "s0",  RAD_OPD_WEIGHT, 0 },
-        { "s1",  RAD_OPD_WEIGHT, 1 },
-        { "s2",  RAD_OPD_WEIGHT, 1 },
-        { "s3",  RAD_OPD_WEIGHT, 1 },
-        { "s4",  RAD_OPD_WEIGHT, 1 },
-        { "s5",  RAD_OPD_WEIGHT, 1 },
-        { "out", RAD_OPD_OUT,    0 },
+        { "x",      RAD_OPD_IN,     0 },
+        { "s0",     RAD_OPD_WEIGHT, 0 },
+        { "s1",     RAD_OPD_WEIGHT, 1 },
+        { "s2",     RAD_OPD_WEIGHT, 1 },
+        { "s3",     RAD_OPD_WEIGHT, 1 },
+        { "s4",     RAD_OPD_WEIGHT, 1 },
+        { "s5",     RAD_OPD_WEIGHT, 1 },
+        { "out",    RAD_OPD_OUT,    0 },
+        { "x2",     RAD_OPD_IN,     1 },
+        { "g",      RAD_OPD_WEIGHT, 1 },
+        { "h",      RAD_OPD_OUT,    1 },
+        { "res",    RAD_OPD_IN,     1 },
+        { "xo",     RAD_OPD_OUT,    1 },
+        { "w_post", RAD_OPD_WEIGHT, 1 },
+        { "scalar", RAD_OPD_WEIGHT, 1 },
     };
     static const RadOpSchema s = {
         KTQI_OP_PREP, p_prep, (int)(sizeof p_prep / sizeof p_prep[0]), prep_opd, KTQI_PREP_N_OPD,
         "KTQ single-read multi-suh f16 input rotation for up to six dense consumers sharing one x: "
-        "per row and plane i, f16(had128(f16(x * s_i)) / sqrt(128)) packed as [planes][K] f16."
+        "per row and plane i, f16(had128(f16(pre(x) * s_i)) / sqrt(128)) packed as [planes][K] f16, "
+        "with optional pre (rmsnorm, silu_mul, mul, gelu_mul, sigmoid_mul, swiglu_clamped), res = 1, and "
+        "post = 1 / scale = 1 sandwich norm."
     };
     return &s;
 }
@@ -101,6 +135,7 @@ int     ktqi_nt_relayout(const RadParam* p, int n_p, int operand, const RadEncod
 int     ktqi_nt_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
                             const void* src, int64_t src_bytes, const RadTensor* planes, int n_planes);
 int     ktqi_rerank_launch(const RadArgs* a, RadStream s);                 /* ktqi_rerank (rerank.c) */
+int64_t ktqi_rerank_scratch(const RadArgs* a);
 int     ktqi_rerank_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 void    ktqi_rows_to_tiles(const uint32_t* rec, int64_t rows, int64_t cols, int m, uint32_t* out);
 void    ktqi_tiles_to_rows(const uint32_t* tiles, int64_t rows, int64_t cols, int m, uint32_t* out);
@@ -108,6 +143,11 @@ int     ktqi_check_kfd_topology(const char* root);
 void    ktqi_ks_env_init(void);
 void    ktqi_ks_env_reload_for_test(void);
 int     ktqi_ks_slices_for_test(int64_t T, int64_t N, int64_t K);
+int     ktqi_wcache_on(void);
+void    ktqi_wcache_freed(const void* base, int64_t bytes);
+uint64_t ktqi_wcache_hits_for_test(void);
+uint64_t ktqi_wcache_misses_for_test(void);
+void    ktqi_wcache_reset_for_test(void);
 
 #ifdef __cplusplus
 }  /* extern "C" */

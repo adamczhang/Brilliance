@@ -7,6 +7,7 @@
 #include "rad_test.h"
 
 #include "build/rad_build.h"
+#include "build/startup.h"
 #include "plugin/registry.h"
 #include "rad_builder.h"
 
@@ -39,6 +40,45 @@ std::string errors(const Registry& r) {
 }
 
 }  /* namespace */
+
+#if defined(_WIN32)
+TEST(packaged_architectures_activate_on_demand_across_shared_engines) {
+    radtest::TempDir root;
+    REQUIRE(root.ok());
+    const auto copy = [&](std::string dll) {
+        return std::filesystem::copy_file(home() + "/architectures/" + dll, root / dll);
+    };
+    REQUIRE(copy("llama_fp8.dll"));
+    REQUIRE(copy("qwen3_embed.dll"));
+    const auto index = Registry::make_arch_index({root.path});
+    REQUIRE(!index.empty());
+    REQUIRE(copy("museglimmer.dll")); // a later addition must still register eagerly
+    Registry r;
+    REQUIRE_EQ(r.load_dirs({root.path}, {}, index), RAD_OK);
+    REQUIRE_EQ(r.plugins().size(), (size_t)3);
+    CHECK(r.plugins()[0].deferred && !r.plugins()[0].handle);
+    CHECK(r.plugins()[1].handle && !r.plugins()[1].deferred);
+    CHECK(r.plugins()[2].deferred && !r.plugins()[2].options.empty());
+    auto engine = r.share();
+    const auto* first = r.plugin("llama_fp8");
+    REQUIRE(first && first->arch_step && first->arch_claims.size() > 1);
+    const auto* second = engine->plugin("qwen3_embed");
+    REQUIRE(second && second->arch_declare && !second->options.empty());
+    CHECK(first == engine->plugin("llama_fp8"));
+    r.close();
+    CHECK(second == engine->plugin("qwen3_embed"));
+    engine.reset();
+
+    auto altered = index;
+    REQUIRE(altered.find("llama_fp8") != std::string::npos);
+    altered[altered.find("llama_fp8")] = 'x';
+    for (const auto& bad : {std::string{}, std::string{"{"}, altered}) {
+        REQUIRE_EQ(r.load_dirs({root.path}, {}, bad), RAD_OK);
+        for (const auto& arch : r.plugins()) CHECK(arch.handle && !arch.deferred);
+        r.close();
+    }
+}
+#endif
 
 /* The CPU-only engine's kernels: libavx ahead of libref, as `--kernels libavx,libref` orders them.
  * They load with no refusal (the loader refuses two plugins that disagree on an op's schema),
@@ -113,9 +153,14 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
     REQUIRE(bailing_exl3 != keys.end());
     CHECK_EQ(bailing_exl3->second, std::string("bailing_ktq"));
 #if defined(_WIN32)
-    const auto coder = keys.find({ "qwen4exp", "gguf" });
-    REQUIRE(coder != keys.end());
-    CHECK_EQ(coder->second, std::string("qwen4exp_gguf"));
+    for (const char* quant : { "ktq", "exl3" }) {
+        const auto embed = keys.find({ "mistral3", quant });
+        REQUIRE(embed != keys.end());
+        CHECK_EQ(embed->second, std::string("nemotron35_embed_ktq"));
+        const auto gemma = keys.find({ "gemma4", quant });
+        REQUIRE(gemma != keys.end());
+        CHECK_EQ(gemma->second, std::string("gemma4_ktq"));
+    }
 #endif
 }
 
@@ -226,24 +271,24 @@ TEST(glimmer_imports_the_head_comparison) {
     }
 }
 
-TEST(gguf_coder_kernels_are_isolated_from_default_discovery) {
+TEST(ktq_delta_kernels_are_isolated_from_default_discovery) {
     Registry stock;
     REQUIRE_OK(stock.load_dir(dir_of("kernels"), {}));
-    CHECK(!stock.plugin("q4g_kernels"));
-    CHECK(!stock.plugin("q4g_ref"));
     CHECK(!stock.plugin("libr4d_nemochonk"));
     CHECK(!stock.plugin("libr4d_museglimmer"));
-    const auto dir = home() + "/../radiance_home_q4g/kernels";
-    if (!std::filesystem::exists(dir + "/q4g_kernels.dll")) SKIP("no RDNA4 build");
-    Registry coder;
-    const int rc = coder.load_dirs({dir, dir_of("kernels")},
-        {"q4g_kernels", "libr4d", "libgeneric", "spechub", "libavx", "libref"});
-    if (!coder.load_errors().empty()) fprintf(stderr, "%s", errors(coder).c_str());
-    REQUIRE_OK(rc);
-    REQUIRE(coder.plugin("q4g_kernels"));
-    REQUIRE(coder.plugin("libr4d"));
-    CHECK(coder.plugin("q4g_kernels")->order < coder.plugin("libr4d")->order);
-    CHECK(!coder.plugin("q4g_ref"));
+}
+
+TEST(qwen4exp_rejects_the_retired_container_descriptor_and_keeps_native_gguf) {
+    LoadedPlugins selected;
+    auto select = [&](const char* quant) {
+        return rad_tools_load_plugins(home(), {"libref"}, "qwen4exp", quant, &selected,
+                                      /*imported=*/false, /*load_tune=*/false);
+    };
+    CHECK_EQ(select("gguf"), RAD_E_NOTFOUND);
+    CHECK(selected.arch_plugin.empty());
+    CHECK_OK(select("gguf_ftype_15"));
+    CHECK_EQ(selected.arch_plugin, std::string("qwen4exp_fp8"));
+    rad_tools_registry().close();
 }
 
 TEST(windows_package_uses_stock_qwen4_without_disabled_plugins) {
@@ -367,13 +412,13 @@ TEST(every_shipped_family_has_at_most_one_plugin_for_an_imported_checkpoint) {
     CHECK_EQ(takers["qwen35"][0], std::string("qwen35_fp8"));
     const Plugin* q35 = r.plugin("qwen35_fp8");
     REQUIRE(q35 != nullptr);
-    bool saw_w8 = false;
+    int saw_int8 = 0;
     for (const Plugin::ArchClaim& c : q35->arch_claims)
-        if (c.arch_id == "qwen35" && c.quant == "w8a8_fwht128") {
-            saw_w8 = true;
+        if (c.arch_id == "qwen35" && (c.quant == "w8a8_fwht128" || c.quant == "w2a8_hadamard")) {
+            ++saw_int8;
             CHECK(!c.serves_imports);
         }
-    CHECK(saw_w8);
+    CHECK_EQ(saw_int8, 2);
 }
 
 /* drama-3's input as fish-speech's server writes it (chunking.py, generate.py): each speaker's turn
@@ -683,7 +728,7 @@ TEST(opencast_is_isolated_and_registers_cast_rows) {
     CHECK_OK(registry.load_dirs({home() + "/../radiance_home_opencast/kernels", dir_of("kernels")}, libraries));
     REQUIRE(registry.plugin("opencast") != nullptr);
     REQUIRE(registry.plugin("libref") != nullptr);
-    CHECK_EQ(registry.plugin("opencast")->version, "6.5.0");
+    CHECK_EQ(registry.plugin("opencast")->version, "7.0.0");
     CHECK(registry.plugin("opencast")->order < registry.plugin("libref")->order);
     for (const char* op : {"hc_cast_route", "hc_cast_add", "hc_token_gate_eval", "hc_token_gate_add", "hc_cast_tgate_add", "hc_token_gate_pid"}) {
         REQUIRE(registry.schema(op) != nullptr);
@@ -1261,4 +1306,44 @@ TEST(flux2_plugin_declares_cleanly_at_tp1_and_tp2_against_host_kernels) {
         CHECK(b.errors().empty());
         CHECK_OK(b.finish());
     }
+}
+
+TEST(glm_plugin_reports_host_target_and_parses_kfd_properties_line_by_line) {
+    const std::string path = dir_of("kernels") + "/glm.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) SKIP("glm.so not built here");
+
+    auto info_fn  = (const RadPluginInfo* (*)())dlsym(h, "rad_plugin_info");
+    auto cnt_fn   = (int (*)())dlsym(h, "rad_kernel_count");
+    auto check_fn = (int (*)(const char*))dlsym(h, "rad_glm_machine_check");
+    REQUIRE(info_fn && cnt_fn && check_fn);
+
+    const RadPluginInfo* pi = info_fn();
+    REQUIRE(pi != nullptr && pi->build_target != nullptr);
+    /* Host-only build has 1 reference row and must report "host", not a hardcoded GPU target. */
+    if (cnt_fn() == 1)
+        CHECK_EQ(std::string(pi->build_target), std::string("host"));
+
+    /* Non-numeric lines preceding gfx_target_version in a KFD properties file must not stop
+     * parsing early. */
+    const std::string root = radtest::make_tmp_dir("glm_kfd");
+    std::filesystem::create_directories(root + "/0");
+    auto write_props = [&](const char* body) {
+        FILE* f = std::fopen((root + "/0/properties").c_str(), "wb");
+        REQUIRE(f != nullptr);
+        std::fputs(body, f);
+        std::fclose(f);
+    };
+    write_props("cpu_cores_count 0\n"
+                "name gfx1100_string_value\n"
+                "single_token_line\n"
+                "gfx_target_version 110000\n");
+    CHECK_EQ(check_fn(root.c_str()), (int)RAD_E_UNSUPPORTED);
+
+    write_props("name gfx1201_string_value\n"
+                "gfx_target_version 120100\n");
+    CHECK_EQ(check_fn(root.c_str()), (int)RAD_OK);
+
+    std::filesystem::remove_all(root);
+    dlclose(h);
 }

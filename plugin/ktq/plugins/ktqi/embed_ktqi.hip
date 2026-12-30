@@ -189,8 +189,10 @@ __device__ __forceinline__ void chunk(const EmbedKtqiCall& c, Lds& L, long long 
 template <int CB>
 __device__ __forceinline__ void embed_ktqi_cols_body(const EmbedKtqiCall& c, Lds& L) {
     const int t = (int)threadIdx.x;
-    const long long mi = blockIdx.x;
-    const int g = (int)blockIdx.y;
+    const uint32_t lin = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const uint32_t um = (uint32_t)c.M;
+    const long long mi = (long long)(lin % um);
+    const int g = (int)(lin / um);
     unsigned short* xr = c.x + mi * c.x_pitch;
     const long long id = c.tokens[mi];
     if (id < 0 || id >= c.n_vocab) {
@@ -209,16 +211,18 @@ __global__ __launch_bounds__(256) void embed_ktqi_cols(EmbedKtqiCall c) {
     if constexpr (CH::on) r4d_chain_done();
 }
 
-/* Large batches (prefill): gridDim.y workgroups split a token's 128-column chunks to keep CUs busy at
+/* Large batches (prefill): splits workgroups split a token's 128-column chunks to keep CUs busy at
  * M = 65..255; a token whose id occurs earlier in the batch returns at once (embed_ktqi_copy writes its row). */
 template <int CB>
-__global__ __launch_bounds__(256) void embed_ktqi_rows(EmbedKtqiCall c) {
+__global__ __launch_bounds__(256) void embed_ktqi_rows(EmbedKtqiCall c, uint32_t splits) {
     __shared__ Lds L;
     const int t = (int)threadIdx.x;
-    /* Materialize architected ttmp workgroup IDs into plain SGPRs before chunk() so LLVM
+    /* Materialize workgroup coordinates into plain SGPRs before chunk() so LLVM
      * cannot schedule a ttmp read between v_cmp and v_cndmask (radisa ALU_WAIT_TTMP). */
-    int bx = (int)blockIdx.x;
-    int by = (int)blockIdx.y;
+    const uint32_t lin = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const uint32_t um = (uint32_t)c.M;
+    int bx = (int)(lin % um);
+    int by = (int)(lin / um);
 #ifdef __HIP_DEVICE_COMPILE__
     asm volatile("" : "+s"(bx), "+s"(by));
 #endif
@@ -233,7 +237,7 @@ __global__ __launch_bounds__(256) void embed_ktqi_rows(EmbedKtqiCall c) {
     if (mi > 0 && first_of(c.tokens, mi, t, 256, &L.red) != mi) return;
     fill_lut<CB>(L, t);
     const long long n = embed_ktqi_row(id, c.n_vocab, c.r16);
-    for (int g = by; g < (int)(c.n_embd / 128); g += (int)gridDim.y) chunk<CB>(c, L, n, g, xr, t);
+    for (int g = by; g < (int)(c.n_embd / 128); g += (int)splits) chunk<CB>(c, L, n, g, xr, t);
 }
 
 /* A repeated token's row (an id seen earlier in the batch): copied from its first occurrence after embed_ktqi_rows. */
@@ -262,7 +266,9 @@ extern "C" int embed_ktqi_device_launch(const RadArgs* a, RadStream stream) {
                            c.M <= EMBED_KTQI_DEDUP_M && c.M <= KTQI_CHAIN_MAX_M;
     void* kargs[] = {&c};
     if (c.M <= EMBED_KTQI_DEDUP_M) {
-        const dim3 grid((unsigned)c.M, (unsigned)(c.n_embd / 128));
+        const int64_t nblk = c.M * (c.n_embd / 128);
+        if (nblk > 0x7fffffffLL) return RAD_E_SHAPE;
+        const dim3 grid((unsigned)nblk);
         const void* fn = nullptr;
         switch (c.cb) {
         case KTQI_CB_MAD:
@@ -276,14 +282,17 @@ extern "C" int embed_ktqi_device_launch(const RadArgs* a, RadStream stream) {
         unsigned splits = 1u;
         const int ng = (int)(c.n_embd / 128);
         while (c.M * (long long)splits < 256LL && ng >= (int)(splits * 2u)) splits <<= 1;
-        const dim3 grid_rows((unsigned)c.M, splits);
+        if (c.M * (long long)splits > 0x7fffffffLL) return RAD_E_SHAPE;
+        uint32_t splits_arg = splits;
+        void* rows_args[] = {&c, &splits_arg};
+        const dim3 grid_rows((unsigned)(c.M * (long long)splits));
         const dim3 grid_copy((unsigned)c.M);
         const void* fn_rows = nullptr;
         switch (c.cb) {
         case KTQI_CB_MAD: fn_rows = (const void*)embed_ktqi_rows<KTQI_CB_MAD>; break;
         default: return RAD_E_INVAL;
         }
-        if (hipLaunchKernel(fn_rows, grid_rows, dim3(256), kargs, 0, st) != hipSuccess)
+        if (hipLaunchKernel(fn_rows, grid_rows, dim3(256), rows_args, 0, st) != hipSuccess)
             return RAD_E_DEVICE;
         return hipLaunchKernel((const void*)embed_ktqi_copy, grid_copy, dim3(256), kargs, 0, st) == hipSuccess
                    ? RAD_OK : RAD_E_DEVICE;

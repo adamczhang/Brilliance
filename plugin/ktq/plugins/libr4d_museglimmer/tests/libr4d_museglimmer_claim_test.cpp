@@ -43,6 +43,16 @@ const RadConstraint* find_constraint(const RadKernelInfo* k, const char* key) {
     return nullptr;
 }
 
+const RadConstraint* find_constraint_op(const RadKernelInfo* k, const char* key, int op) {
+    if (!k || !k->constraints) return nullptr;
+    for (int i = 0; i < k->n_constraints; ++i) {
+        if (k->constraints[i].key && std::strcmp(k->constraints[i].key, key) == 0 &&
+            k->constraints[i].op == op)
+            return &k->constraints[i];
+    }
+    return nullptr;
+}
+
 bool ends_with(const char* s, const char* suffix) {
     if (!s || !suffix) return false;
     const size_t ns = std::strlen(s), nf = std::strlen(suffix);
@@ -131,7 +141,7 @@ int main(int argc, char** argv) {
     const int ns = sc_count();
     const int nk = k_count();
     assert(ns == 18);
-    assert(nk == 49);  /* 43 base + 6 _host twins */
+    assert(nk == 55);  /* 49 base + 6 _host twins */
 
     int n_coll = 0;
     int n_attn_scratch = 0;
@@ -156,7 +166,7 @@ int main(int argc, char** argv) {
         const int coll = k_coll(i);
         if (coll) {
             ++n_coll;
-            assert(coll == 2);  /* ABI 52 early DMA link-gate release via r4d_ar_link_landed */
+            assert(coll == 2);  /* ABI 53 early DMA link-gate release via r4d_ar_link_landed */
             assert(k->init != nullptr && k->fini != nullptr);
             assert(k_conc(i) == 0);
             assert(p2p != nullptr && p2p->op == RAD_C_EQ);
@@ -170,7 +180,7 @@ int main(int argc, char** argv) {
         }
     }
     assert(n_coll == 12);
-    assert(n_attn_scratch == 28);  /* 4 gate + 4 gate_rot + 4 gate_tree + 4 gate_tree_rot + 4 qrow_tree + 4 gqa16/16w + 4 gqa8/8w */
+    assert(n_attn_scratch == 34);  /* 4 gate + 4 gate_rot + 4 gate_tree + 4 gate_tree_rot + 4 qrow_tree + 4 gqa16/16w + 4 gqa8/8w + 6 bidir (gqa16/8/4) */
     assert(p2p_ar.size() == 6 && host_ar.size() == 6);
     for (const auto& kv : p2p_ar) {
         const auto it = host_ar.find(kv.first + "_host");
@@ -237,17 +247,19 @@ int main(int argc, char** argv) {
         assert(by_name.count("muse_attn_paged_h128_gqa4w_i8") == 0);
     }
     {
-        /* Split gqa=16 and gqa=8 stock attn_paged rows: window == 0 constrains q_len >= 17 (gqa=16)
-         * and q_len >= 9 (gqa=8) so plugin_order under RADIANCE_HOME=/oot:/stock auto-load never
-         * shadows stock libr4d chained decode (q_len <= 16 / <= 8). */
+        /* Split gqa=16 and gqa=8 stock attn_paged rows: window == 0 constrains q_len in [17, 32]
+         * so stock libr4d serves both chained decode (q_len <= 16) and TILE=48 full-attention
+         * prefill (q_len >= 33), while window >= 1 SWA prefill stays on libr4d_museglimmer. */
         static_assert(R4D_PRIO_MUSE_ATTN_GQA16_FULL == 65, "gqa16 full must yield to stock chained 70");
         static_assert(R4D_PRIO_MUSE_ATTN_GQA8 == 65, "gqa8 full must yield to stock chained 70");
         for (const char* nm : { "muse_attn_paged_h128_gqa16_bf16", "muse_attn_paged_h128_gqa16_i8" }) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
                    k->priority == R4D_PRIO_MUSE_ATTN_GQA16_FULL && k->priority < 70);
-            const RadConstraint* cq = find_constraint(k, "q_len");
-            assert(cq != nullptr && cq->op == RAD_C_GE && cq->ival == 17);
+            const RadConstraint* cq_lo = find_constraint_op(k, "q_len", RAD_C_GE);
+            const RadConstraint* cq_hi = find_constraint_op(k, "q_len", RAD_C_LE);
+            assert(cq_lo != nullptr && cq_lo->ival == 17);
+            assert(cq_hi != nullptr && cq_hi->ival == 32);
             const RadConstraint* cw = find_constraint(k, "window");
             assert(cw != nullptr && cw->op == RAD_C_EQ && cw->ival == 0);
         }
@@ -255,6 +267,7 @@ int main(int argc, char** argv) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
                    k->priority == R4D_PRIO_MUSE_ATTN && k->priority > 70);
+            assert(find_constraint_op(k, "q_len", RAD_C_LE) == nullptr);
             const RadConstraint* cw = find_constraint(k, "window");
             assert(cw != nullptr && cw->op == RAD_C_GE && cw->ival == 1);
         }
@@ -262,8 +275,10 @@ int main(int argc, char** argv) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
                    k->priority == R4D_PRIO_MUSE_ATTN_GQA8 && k->priority < 70);
-            const RadConstraint* cq = find_constraint(k, "q_len");
-            assert(cq != nullptr && cq->op == RAD_C_GE && cq->ival == 9);
+            const RadConstraint* cq_lo = find_constraint_op(k, "q_len", RAD_C_GE);
+            const RadConstraint* cq_hi = find_constraint_op(k, "q_len", RAD_C_LE);
+            assert(cq_lo != nullptr && cq_lo->ival == 17);
+            assert(cq_hi != nullptr && cq_hi->ival == 32);
             const RadConstraint* cw = find_constraint(k, "window");
             assert(cw != nullptr && cw->op == RAD_C_EQ && cw->ival == 0);
         }
@@ -271,8 +286,19 @@ int main(int argc, char** argv) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
                    k->priority == R4D_PRIO_MUSE_ATTN && k->priority > 70);
+            assert(find_constraint_op(k, "q_len", RAD_C_LE) == nullptr);
             const RadConstraint* cw = find_constraint(k, "window");
             assert(cw != nullptr && cw->op == RAD_C_GE && cw->ival == 1);
+        }
+        for (const char* nm : { "muse_attn_paged_h128_gqa16_bidir_bf16", "muse_attn_paged_h128_gqa16_bidir_i8",
+                                "muse_attn_paged_h128_gqa8_bidir_bf16",  "muse_attn_paged_h128_gqa8_bidir_i8",
+                                "muse_attn_paged_h128_gqa4_bidir_bf16",  "muse_attn_paged_h128_gqa4_bidir_i8" }) {
+            const RadKernelInfo* k = by_name[nm];
+            assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0);
+            const RadConstraint* cc = find_constraint(k, "causal");
+            assert(cc != nullptr && cc->op == RAD_C_EQ && cc->ival == 0);
+            const RadConstraint* cw = find_constraint(k, "window");
+            assert(cw != nullptr && cw->op == RAD_C_GE && cw->ival == 0);
         }
         const RadKernelInfo* k_full = by_name["muse_attn_paged_h128_gqa16_i8"];
         RadParam p_full[] = {
@@ -359,7 +385,7 @@ int main(int argc, char** argv) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr);
             const RadConstraint* cm = find_constraint(k, "M");
-            (void)cm;
+            assert(cm != nullptr && cm->op == RAD_C_GE && cm->ival == 1);
             const int ws = std::strstr(nm, "4rank") ? 4 : 2;
             const RadConstraint* cw = find_constraint(k, "world_size");
             assert(cw != nullptr && cw->op == RAD_C_EQ && cw->ival == ws);
@@ -509,6 +535,6 @@ int main(int argc, char** argv) {
 
     test_kfd_topology(check_kfd);
     dlclose(dl);
-    std::printf("PASS libr4d_museglimmer_claim_test (18 schemas, 49 chained kernels [43+6 host], 12 collectives [abi=2])\n");
+    std::printf("PASS libr4d_museglimmer_claim_test (18 schemas, 55 chained kernels [49+6 host], 12 collectives [abi=2])\n");
     return 0;
 }

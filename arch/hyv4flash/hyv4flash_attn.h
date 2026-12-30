@@ -241,6 +241,14 @@ struct Attn {
             return RAD_OK;
         };
         q_b.block_fp8 = gate.block_fp8 = out.block_fp8 = s.hy41_int4 && l > 0;
+        /* Upstream containers can carry a whole, block-scaled q_b without the
+         * Windows INT4 import flag. Its scales span the nope/rope boundary. */
+        const char* qbn = nm.f("blk.%d.attn_q_b.weight", l);
+        RAD_ARCH_TRY(map_copy(b, qbn, qsrc));
+        RadEncoding qb_enc{};
+        if (weight_enc(b, qbn, &qb_enc) && linear_is_fp8_block(qb_enc))
+            q_b.block_fp8 = true;
+        q_b.mapped = q_b.block_fp8;
         if (!q_b.block_fp8) {
             RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_nope.weight", l), 0, N));
             RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_rope.weight", l), N, R));
@@ -254,7 +262,7 @@ struct Attn {
          * had_quant_act_i8g. */
         const CodeForm fn = q_b.block_fp8 ? CodeForm{} : code_form(b, nm.f("blk.%d.attn_q_nope.weight", l));
         qfuse = fused_quant_on() && (q_b.block_fp8
-            ? s.q_lora % RAD_SCALE_GROUP == 0 && rad_op_declared(b, "rmsnorm_quant_fp8")
+            ? s.hy41_int4 && s.q_lora % RAD_SCALE_GROUP == 0 && rad_op_declared(b, "rmsnorm_quant_fp8")
             : fn.rot && fn.same(code_form(b, nm.f("blk.%d.attn_q_rope.weight", l))) &&
               s.q_lora % fn.g8 == 0 && rad_op_declared(b, "rmsnorm_had_quant_i8g"));
         if (qfuse && !wire.qa_raw) {
@@ -366,7 +374,7 @@ struct Attn {
         /* The row's norm, the key part's rotary and the store as one op, where a library has it and
          * nothing reads between them (the taps); declared after kv_store, whose block size the group
          * takes. The streamed store and the staged pass keep the three. */
-        if (cache_row_on() && !taps_on() && rad_op_declared(b, "mla_row_norm_rope_store")) {
+        if (!ki8 && cache_row_on() && !taps_on() && rad_op_declared(b, "mla_row_norm_rope_store")) {
             op_row_front =
                 sec && *sec
                     ? mk(b, "mla_row_norm_rope_store",
@@ -823,13 +831,13 @@ struct Attn {
                         brow_slice(w.gate, g0, T - g0, vw), brow_slice(w.ag, g0, T - g0, vw));
         }
         out.step(c, act(w.ag), w.o, T, 0, 0, -1, fused_q);
+        /* After every attention launch of this layer (core/kvstream/stage.h). */
+        if (kb && kb->stream) kv_stage_next(c, kv, layer);
         if (fused_tail) return;
         issue_all_reduce(c, op_ar, w.o, T, s.n_embd);
         t_o_proj.step(c, brows(w.o, T), T);
         RAD_ISSUE_N(c, op_post_norm, T, brows(w.o, T), RAD_W(post_gain), brows(ya, T));
         t_out.step(c, brows(ya, T), T);
-        /* After every attention launch of this layer (core/kvstream/stage.h). */
-        if (kb && kb->stream) kv_stage_next(c, kv, layer);
     }
     void tail_taps(RadCtx* c, int64_t T) const {
         t_o_proj.step(c, brows(w.o, T), T);

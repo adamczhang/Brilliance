@@ -1,0 +1,17 @@
+# Brilliance profile: Nemotron 3.5 Embed 8B KTQ M488 on one Radeon AI PRO R9700.
+# Use /v1/embeddings for query and document vectors. Up to four sequences
+# share a batch of 8,192 tokens. The per-input limit is 8,192 tokens.
+#   .\serve.ps1 nemotron-3.5-embed-8b-ktq-v1-m488-1card -Bus 3
+# 6.02 GiB (6,464,503,808 bytes). SHA-256 b6f43af27231193c12eaacfcfe958d44c7bfd5d861580d7f21d5b1a185b1b2d7
+# brilliance-fetch: ktquant/nemotron-3.5-embed-8b-ktq 63284199ed6e50766f19020ba6730072c9f84607 nemotron-3.5-embed-8b-ktq-v1-m488.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+models:
+  nemotron-3.5-embed-8b-ktq-v1-m488:
+    model: D:/models/hf/ktquant/nemotron-3.5-embed-8b-ktq/nemotron-3.5-embed-8b-ktq-v1-m488.rad
+    tp: 1
+    max-model-len: 8192
+    max-num-seqs: 4
+    max-num-batched-tokens: 8192
+    num-speculative-tokens: 0

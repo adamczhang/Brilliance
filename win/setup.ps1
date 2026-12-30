@@ -40,8 +40,8 @@
   Re-extract and recreate everything under .toolchain\ (the downloads are kept when they match).
 .PARAMETER GpuTarget
   New installations default to the package pair gfx1201 (R9700 and RX 9070) and
-  gfx1200 (RX 9060). For a Radeon RX 7900 source build, specify -GpuTarget gfx1100.
-  Repeated setup keeps the last selection.
+  gfx1200 (RX 9060). For a separate RDNA3 source build use gfx1100 (RX 7900)
+  or gfx1101 (RX 7800 XT). Repeated setup keeps the last selection.
 #>
 [CmdletBinding()]
 param(
@@ -65,12 +65,12 @@ $Manifest  = Join-Path $Toolchain 'toolchain.json'
 # an array or as one string split on commas or semicolons (powershell -File joins an array into one
 # comma-joined argument).
 $DefaultTargets = @('gfx1201', 'gfx1200')
-$KnownTargets = $DefaultTargets + @('gfx1100')
+$KnownTargets = $DefaultTargets + @('gfx1100', 'gfx1101')
 function ConvertTo-TargetList([string[]]$Names) {
   $want = @($Names | ForEach-Object { "$_" -split '[,; ]+' } | Where-Object { $_ } | ForEach-Object { $_.Trim().ToLowerInvariant() })
   foreach ($t in $want) { if ($KnownTargets -notcontains $t) { throw "-GpuTarget: '$t' is not one of $($KnownTargets -join ', ')" } }
-  if ($want -contains 'gfx1100' -and ($want -match '^gfx12')) {
-    throw 'Build gfx1100 separately from RDNA4. Use -GpuTarget gfx1100 in a clean checkout.'
+  if (($want -match '^gfx110[01]$') -and ($want -match '^gfx12')) {
+    throw 'Build RDNA3 and RDNA4 in separate checkouts. Choose targets from one family.'
   }
   return @($KnownTargets | Where-Object { $want -contains $_ })
 }
@@ -84,19 +84,20 @@ else {
     try {
       $prevM = Get-Content -Raw -Path $Manifest | ConvertFrom-Json
       $prev = $(if ($prevM.PSObject.Properties['gpu_targets'] -and $prevM.gpu_targets) { @($prevM.gpu_targets) } else { @("$($prevM.gpu_target)") })
-      $prevList = @(ConvertTo-TargetList $prev)
-      if ($prevList.Count) { $GpuTargets = $prevList }
-    } catch { }
+    } catch { $prev = @() }
+    # A readable manifest must pass the same family check as an explicit selection.
+    if ($prev) { $GpuTargets = @(ConvertTo-TargetList $prev) }
   }
 }
 if (-not $GpuTargets -or $GpuTargets.Count -eq 0) { throw '-GpuTarget names no target' }
 
 # ------------------------------------------------------------------------------------------ pins
 $RocmVersion = '10.2.0'
-# The device wheel's pin, per architecture (-GpuTarget): one wheel per target. gfx1200's was computed
-# from the file as downloaded (2026-12-10), the same way as the others.
+# One device wheel per target. SHA-256 computed from AMD's Windows wheels, including
+# gfx1200 on 2026-12-10 and gfx1101 on 2026-12-29 (independent check of jazzatar's PR #69).
 $DeviceSha = @{
   gfx1100 = '3b7e70b6ac994570c3167efd1347501c05fdce81a0c1a52b5befd83a4cab13c7'
+  gfx1101 = '4f6d0be252216e5788625591289f2219637a803665e0c15df457ec3a88bd4a85'
   gfx1201 = '1a002f3552287c49886f57afc8868db34603cd7189fd3431256dc7c724e57577'
   gfx1200 = '7f1145898c2c7789c96696dcfa7fba2b94326e97fdbfb677ddc6ac6b11c4d3d0'
 }
@@ -130,11 +131,12 @@ $Pins = @(
      sha='96715919ce8089884c0e2c799f4934fefc80e41712a199fcfdd0fb4bc76f3566' },
   # Brilliance's FFmpeg, built from the recipe in win\ffmpeg (its README) and pinned by the zip's
   # SHA-256. It replaces BtbN's LGPL build (ffmpeg-n8.1.3-35-gf1acb0a266-win64-lgpl-shared-8.1.zip,
-  # c11b3c0e...), which carried OpenH264. The zip is an asset of the v0.3.0-alpha.1 release (url).
+  # c11b3c0e...), which carried OpenH264. The zip is an asset of the permanent FFmpeg release
+  # ffmpeg-8.1.3-win64-lgpl-20261118 (url), independent of the app releases.
   # A copy the recipe left in artifacts\ffmpeg ('local', relative to the checkout) is taken first
   # when present, hash-checked like a download.
   @{ key='ffmpeg'; file='brilliance-ffmpeg-8.1.3-win64-lgpl-20261118.zip'
-     url='https://github.com/adamczhang/Brilliance/releases/download/v0.3.0-alpha.1/brilliance-ffmpeg-8.1.3-win64-lgpl-20261118.zip'
+     url='https://github.com/adamczhang/Brilliance/releases/download/ffmpeg-8.1.3-win64-lgpl-20261118/brilliance-ffmpeg-8.1.3-win64-lgpl-20261118.zip'
      local='artifacts\ffmpeg\brilliance-ffmpeg-8.1.3-win64-lgpl-20261118.zip'
      sha='1ebb1bdab0a56d1a47b342a5e4abbd9c7db21f507c7a7c711a11077e9e4a7f18' }
 )
@@ -187,6 +189,7 @@ Say-Step 'AMD driver'
 # Installation hints only. HIP supplies the architecture when a device is opened.
 function Get-BrillianceSetupChip([string]$Name) {
   if ($Name -match '\bRX\s*7900(?:\s|XT|GRE|$)') { return 'gfx1100' }
+  if ($Name -match '\bRX\s*7[78]00\s*XT\b') { return 'gfx1101' }
   if ($Name -match '\bRX\s*9060') { return 'gfx1200' }
   if ($Name -match '\bR9[67]00\b|\bRX\s*9070') { return 'gfx1201' }
 }

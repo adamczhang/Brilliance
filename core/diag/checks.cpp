@@ -14,6 +14,7 @@
 #include "rad_internal.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -24,7 +25,6 @@ namespace diag {
 namespace {
 
 constexpr int64_t kGiB = (int64_t)1 << 30;
-/* kMiB is shared in core/rad_internal.h. */
 
 void add(std::vector<Finding>* out, Finding::Level lv, const char* id, std::string what,
          std::string why, std::string fix) {
@@ -199,6 +199,7 @@ void check_power_cap(const Facts& f, std::vector<Finding>* out) {
 
 void check_small_bar(const Facts& f, std::vector<Finding>* out) {
     for (const CardFacts* c : served(f)) {
+        if (c->integrated) continue;
         if (c->vram_visible <= 0 || c->vram_total <= 0) continue;
         if (c->vram_visible * 10 >= c->vram_total * 9) continue;
         add(out, Finding::Warn, "small-bar",
@@ -413,12 +414,10 @@ void check_engine(const Facts& f, const RunFacts& r, std::vector<Finding>* out) 
             "drop --no-prefix-cache");
     if (r.host_weight_bytes > 0)
         add(out, Finding::Note, "experts-from-host",
-            fmt("%s of weights a rank live in the pinned host pool and cross PCIe when they are "
-                "used", humanb(r.host_weight_bytes).c_str()),
-            "a prefill step streams every routed layer's pooled experts onto the card, so its speed "
-            "is bounded by the link; decode reads the ones it routes to",
-            "more VRAM for the experts: a shorter --max-model-len or fewer --max-num-seqs, "
-            "--embedding-placement ram, --kv-cache-dtype i8, or more cards (--tp)");
+            fmt("up to %s of weights per rank are in the pinned host pool", humanb(r.host_weight_bytes).c_str()),
+            "accessing weights across PCIe can slow prompt processing and decoding",
+            "to free VRAM for experts, try a shorter --max-model-len or fewer --max-num-seqs. "
+            "If supported, consider --embedding-placement ram, a smaller --kv-cache-dtype or more cards (--tp)");
     if (r.ram_weight_bytes > 0)
         add(out, Finding::Note, "experts-from-ram",
             fmt("%s of routed experts a rank are held in ordinary RAM (--expert-ram-mib) and "

@@ -1,3 +1,4 @@
+import { connect } from "./packaged_cdp.mjs";
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -20,33 +21,8 @@ async function wait(check) {
   throw new Error("Timed out waiting for the Desktop renderer.");
 }
 
-const page = await wait(async () => {
-  const tabs = await fetch(`http://127.0.0.1:${debugPort}/json/list`).then((r) => r.json());
-  return tabs.find((tab) => tab.type === "page" && tab.url.startsWith(`http://127.0.0.1:${appPort}/`));
-});
-const wire = new WebSocket(page.webSocketDebuggerUrl);
-const pending = new Map();
-let next = 0;
-await new Promise((resolve, reject) => {
-  wire.addEventListener("open", resolve, { once: true });
-  wire.addEventListener("error", reject, { once: true });
-});
-wire.addEventListener("message", (event) => {
-  const { id, result, error } = JSON.parse(event.data);
-  const entry = pending.get(id);
-  if (!entry) return;
-  pending.delete(id);
-  if (error) entry.reject(new Error(error.message));
-  else entry.resolve(result);
-});
-
-function call(method, params = {}) {
-  const id = ++next;
-  return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
-    wire.send(JSON.stringify({ id, method, params }));
-  });
-}
+const wire = await connect(debugPort, appPort);
+const call = wire.send;
 
 async function evaluate(expression) {
   const { result, exceptionDetails } = await call("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
@@ -112,7 +88,7 @@ async function auditWordmarks(selector) {
         const style = getComputedStyle(word);
         const mark = word.querySelector('[aria-hidden="true"]');
         return word.textContent === 'Brilliance!' && mark?.textContent === '!' &&
-          getComputedStyle(mark).color === style.color && style.fontWeight === '700' &&
+          getComputedStyle(mark).color === style.color && Number(style.fontWeight) >= 700 &&
           parseFloat(style.letterSpacing) < 0 && style.color !== getComputedStyle(word.parentElement).color;
       })
     }));
@@ -129,12 +105,12 @@ const close = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).c
 const view = (id) => evaluate(`location.hash = ${JSON.stringify(id)}`);
 
 async function changeTheme(value) {
-  await close("welcome");
   await click("#open-settings");
   await evaluate(`(() => {const theme = document.querySelector('#theme');
     theme.value = ${JSON.stringify(value)}; theme.dispatchEvent(new Event('change'));})()`);
   await wait(() => evaluate("!document.querySelector('#theme').disabled"));
-  assert.equal(await evaluate("(async () => (await (await import('/dashboard.js')).json('/api/preferences')).preferences.theme)()"), value);
+  await wait(() => evaluate(`fetch("/api/preferences", { headers: { "X-Brilliance-Dashboard": "1" } })
+    .then(r => r.json()).then(data => data.preferences.theme === ${JSON.stringify(value)})`));
   await audit(`${value} settings`, "#settings");
   await close("settings");
 }
@@ -169,15 +145,17 @@ async function auditAttachmentControls(theme, width) {
   await view("chat");
   await wait(() => evaluate("!document.querySelector('#chat').hidden"));
   const setModel = (vision) => evaluate("document.dispatchEvent(new CustomEvent('brilliance:status', { detail: " +
-    JSON.stringify({ attachmentFixture: true, models: ["appearance-fixture"], attachment_models: {
-      "appearance-fixture": vision ? ["image", "video", "audio"] : [],
-    } }) + " }))");
+    JSON.stringify({ attachmentFixture: true, stage: "ready", ready: true,
+      models: ["appearance-fixture"], chat_models: ["appearance-fixture"],
+      active: { chat_model: "appearance-fixture", model: "appearance-fixture" },
+      attachment_models: { "appearance-fixture": vision ? ["image"] : [] },
+    }) + " }))");
   await setModel(false);
-  assert.equal(await evaluate("document.querySelector('#attachment-picker').accept.includes('image/png')"), false);
-  await audit(theme + " attachment availability", "#attachment-status");
+  assert.equal(await evaluate("document.querySelector('#attach-files').hidden"), true);
   await setModel(true);
-  assert.equal(await evaluate("document.querySelector('#attach-files').disabled"), false);
-  assert.equal(await evaluate("document.querySelector('#attachment-picker').accept.includes('video/mp4')"), true);
+  await wait(() => evaluate("document.querySelector('#attach-files').matches(':enabled:not([hidden])')"));
+  assert.equal(await evaluate("document.querySelector('#attachment-picker').accept.includes('image/png')"), true);
+  assert.equal(await evaluate("document.querySelector('#attachment-picker').accept.includes('video/')"), false);
   await evaluate("(" + (async () => {
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = 32;
@@ -187,7 +165,7 @@ async function auditAttachmentControls(theme, width) {
     const transfer = new DataTransfer();
     transfer.items.add(file);
     document.querySelector("#prompt").dispatchEvent(new ClipboardEvent("paste", { clipboardData: transfer, bubbles: true }));
-    document.querySelector(".composer-field").dispatchEvent(new DragEvent("drop", { dataTransfer: transfer, bubbles: true }));
+    document.querySelector("#chat-form").dispatchEvent(new DragEvent("drop", { dataTransfer: transfer, bubbles: true }));
   }).toString() + ")()");
   await wait(() => evaluate("(" + (() => {
     const thumbs = [...document.querySelectorAll("#attachment-previews img")];
@@ -195,13 +173,13 @@ async function auditAttachmentControls(theme, width) {
   }).toString() + ")()"));
   await audit(theme + " attachment composer", "#chat-form");
   assert.equal(await evaluate("(" + (() => {
-    const field = document.querySelector(".composer-field");
+    const field = document.querySelector("#chat-form");
     return field.scrollWidth <= field.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth;
   }).toString() + ")()"), true);
   assert.equal(await evaluate("(" + (() => {
     const remove = document.querySelector("#attachment-previews button");
     remove.focus();
-    return document.activeElement === remove && remove.getAttribute("aria-label").startsWith("Remove attachment");
+    return document.activeElement === remove && /remove/i.test(remove.getAttribute("aria-label") || remove.textContent);
   }).toString() + ")()"), true);
   await capture(theme + "-" + width + "-attachments");
   await call("Input.dispatchKeyEvent", { type: "rawKeyDown", key: " ", code: "Space", windowsVirtualKeyCode: 32 });
@@ -213,92 +191,43 @@ async function auditAttachmentControls(theme, width) {
 
 try {
   await call("Emulation.setFocusEmulationEnabled", { enabled: true });
-  assert.equal(await wait(() => evaluate("document.title === 'Brilliance Desktop' && document.querySelector('#welcome').open")), true);
-  assert.equal(await evaluate("document.documentElement.dataset.theme"), "dark");
-  assert.equal(await evaluate("document.querySelector('.brand').getAttribute('aria-label')"), "Brilliance Desktop");
-  assert.equal(await evaluate("document.querySelector('#welcome-title').textContent"), "Welcome to Brilliance!");
-  assert.deepEqual(await evaluate("[...document.querySelectorAll('.welcome-cards h2')].map(node => node.textContent)"),
-    ["Brilliance! Desktop App", "Agent-driven", "Brilliance! Server"]);
-  assert.equal(await evaluate("document.querySelector('.welcome-cards > section:first-child p').textContent"),
-    "Chat with an AI model that runs on your own Radeon card. Nothing leaves this PC.");
-  assert.equal(await evaluate("document.querySelector('#welcome-developer').open"), false);
-  await click("#welcome-developer > summary");
-  const promptCopy = await evaluate("(" + (async () => {
-    const prompt = document.querySelector("#welcome-prompt");
-    let copied;
-    const ownClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
-    Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
-      writeText: async (text) => { copied = text; },
-    } });
-    try {
-      document.querySelector("#welcome-copy").click();
-      const preferences = await (await import("/dashboard.js")).preferences;
-      return { copied, visible: prompt.checkVisibility(), readonly: prompt.readOnly,
-        value: prompt.value, path: preferences.install_path, guide: preferences.agent_instructions };
-    } finally {
-      if (ownClipboard) Object.defineProperty(navigator, "clipboard", ownClipboard);
-      else delete navigator.clipboard;
-    }
-  }).toString() + ")()");
-  assert.equal(promptCopy.visible && promptCopy.readonly, true);
-  assert.equal(promptCopy.copied, promptCopy.value);
-  assert.ok(promptCopy.value.includes(promptCopy.path) && promptCopy.value.includes(promptCopy.guide));
-  assert.equal(await evaluate("document.querySelector('.nav-item[href=\"#models\"]').textContent"), "Local Models");
-  assert.equal(await evaluate("document.querySelector('#models-title').textContent"), "Local Models");
-  assert.equal(await evaluate("Boolean(document.querySelector('.nav-item[href=\"#monitor\"], #monitor'))"), false);
-  const catalog = await evaluate("(async () => {const {json}=await import('/dashboard.js'); return json('/api/catalog');})()");
-  assert.ok(catalog.profiles.some((profile) => profile.profile === "minicpm5-2b-1card" && profile.recommended), "Shipped MiniCPM profile missing");
-  await wait(() => evaluate("Boolean(document.querySelector('#model-list [data-profile]'))"));
+  await wait(() => evaluate("document.readyState === 'complete' && !document.querySelector('#models').hidden"));
+  assert.equal(await evaluate("document.title"), "Brilliance Desktop");
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('.app-bar nav a')].map(a => a.hash)"),
+    ["#models", "#chat", "#benchmarks"]);
+  assert.equal(await evaluate("Boolean(document.querySelector('a[href=\"#updates\"], #updates, .update-icon'))"), false,
+    "embedded updater UI is absent");
+  assert.equal(await evaluate("document.querySelector('#bench-options').open"), false);
+  assert.match(await evaluate("document.querySelector('#chat-title').textContent"), /µPi/);
   for (const theme of ["dark", "light"]) {
     await changeTheme(theme);
-    await view("monitor");
-    await wait(() => evaluate("location.hash === '#models' && !document.querySelector('#models').hidden"));
-    assert.equal(await evaluate("document.querySelector('#observed-resources').hidden"), true);
-    await view("chat");
     for (const [width, height] of [[390, 844], [1120, 760]]) {
       await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
-      assert.equal(await auditWordmarks(".rail"), 1);
-      await capture(`${theme}-${width}-rail`, ".rail");
-      for (const id of ["chat", "models", "benchmarks", "updates"]) {
+      assert.equal(await auditWordmarks(".app-bar"), 1);
+      await capture(`${theme}-${width}-navigation`, ".app-bar");
+      for (const id of ["models", "chat", "benchmarks"]) {
         await view(id);
         await wait(() => evaluate(`!document.getElementById(${JSON.stringify(id)}).hidden`));
         await audit(`${theme} ${id}`, `#${id}`);
-        if (id === "updates") {
-          await wait(() => evaluate("document.querySelector('#app-version').textContent.startsWith('Brilliance! ')"));
-          assert.equal(await auditWordmarks("#updates"), 1);
-          await audit(`${theme} package version`, "#app-version");
-        }
-        await audit(`${theme} navigation`, ".rail");
-        assert.equal(await evaluate("[...document.querySelectorAll('.nav-item')].every(x => x.querySelector('.nav-icon'))"), true);
+        await audit(`${theme} navigation`, ".app-bar");
+        await audit(`${theme} server`, ".server-status");
+        assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), true, id);
         await capture(`${theme}-${width}-${id}`);
       }
-      await click("#open-welcome");
-      if (!await evaluate("document.querySelector('#welcome-developer').open")) await click("#welcome-developer > summary");
-      assert.equal(await auditWordmarks("#welcome"), 3);
-      assert.deepEqual(await evaluate(`(() => {
-        const readme = document.querySelector('#welcome-readme');
-        const mark = readme.querySelector('.welcome-help-mark');
-        const brand = document.querySelector('#welcome-title .brand-word');
-        return [readme.textContent, readme.getAttribute('aria-label'), mark.textContent,
-          getComputedStyle(mark).color === getComputedStyle(brand).color];
-      })()`), ["?: README", "Read the README", "?", true]);
-      await audit(`${theme} Welcome`, "#welcome");
-      assert.equal(await evaluate("(() => {const w=document.querySelector('#welcome');return w.scrollWidth > w.clientWidth;})()"), false);
-      await capture(`${theme}-${width}-welcome`);
+      await click("#open-help");
+      await wait(() => evaluate("document.querySelector('#help').open"));
+      await audit(`${theme} Help`, "#help");
       for (const doc of ["server", "readme"]) {
-        await click(`[data-welcome-doc="${doc}"]`);
-        await wait(() => evaluate("!document.querySelector('#welcome-document').hidden"));
-        await audit(`${theme} Welcome ${doc}`, "#welcome-document");
-        if (doc !== "readme") assert.ok(await auditWordmarks("#welcome-document"), `${doc} guide heading`);
+        const previous = await evaluate("document.querySelector('#guide-text').textContent");
+        await click(`[data-guide="${doc}"]`);
+        await wait(() => evaluate(`!document.querySelector('#guide-document').hidden &&
+          !!document.querySelector('#guide-text').textContent &&
+          document.querySelector('#guide-text').textContent !== ${JSON.stringify(previous)}`));
+        await audit(`${theme} Help ${doc}`, "#guide-document");
       }
-      await click("#welcome-close");
-      await view("chat");
-      await click("#open-goose-settings");
-      await wait(() => evaluate("!document.querySelector('#goose-settings-fields').hidden"));
-      await audit(`${theme} Goose settings`, "#goose-settings");
-      await capture(`${theme}-${width}-goose-settings`);
-      await close("goose-settings");
-      for (const id of ["settings", "scan-settings", "download", "picker", "history", "update-confirm"]) {
+      await capture(`${theme}-${width}-help`);
+      await close("help");
+      for (const id of ["settings", "scan-settings", "download", "picker", "new-chat-dialog"]) {
         await open(id);
         await audit(`${theme} ${id} dialog`, `#${id}`);
         await close(id);
@@ -306,20 +235,14 @@ try {
       await auditComposer(theme, width);
     }
   }
-  await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
   await changeTheme("system");
-  assert.equal(await evaluate("document.documentElement.dataset.theme"), "light");
-  await audit("System light navigation", ".rail");
-  await click("#open-welcome");
-  await audit("System light Welcome", "#welcome");
-  await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
-  await wait(() => evaluate("document.documentElement.dataset.theme === 'dark'"));
-  await audit("System dark navigation", ".rail");
-  await audit("System dark Welcome", "#welcome");
-  await close("welcome");
   for (const scheme of ["light", "dark"]) {
     await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
     await wait(() => evaluate("document.documentElement.dataset.theme === " + JSON.stringify(scheme)));
+    await audit(`System ${scheme} navigation`, ".app-bar");
+    await click("#open-help");
+    await audit(`System ${scheme} Help`, "#help");
+    await close("help");
     for (const [width, height] of [[390, 844], [1120, 760]]) {
       await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
       await auditComposer("system-" + scheme, width);

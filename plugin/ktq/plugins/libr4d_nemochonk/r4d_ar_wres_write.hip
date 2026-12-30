@@ -41,6 +41,25 @@
 #include "r4d_plugin.h"
 #include "../../common/r4d/r4d_ppc_section.h"  /* Brilliance: the meeting under one process per card */
 
+/* Entry scalar D-cache flush for pre-wait link wake and immutable coefficient preload under GFX12
+ * kernarg-ring reuse. Splits the entry basic block on an opaque uniform SGPR predicate so LLVM
+ * sinks all kernarg s_loads from s[0:1] behind s_dcache_inv + s_wait_kmcnt 0x0 (Rule 1). */
+#if !defined(R4D_CHAIN_SURVEY_NO_SCALAR)
+#if defined(__GFX12__)
+#define AR2_CHAIN_PREWAIT_FLUSH()                                              \
+    do {                                                                       \
+        r4d_chain_flush_scalar();                                              \
+        unsigned r4d_z_ = 0u;                                                  \
+        asm volatile("" : "+s"(r4d_z_));                                       \
+        if (__builtin_expect(r4d_z_ != 0u, 0)) return;                         \
+    } while (0)
+#else
+#define AR2_CHAIN_PREWAIT_FLUSH() do { r4d_chain_flush_scalar(); } while (0)
+#endif
+#else
+#define AR2_CHAIN_PREWAIT_FLUSH() do {} while (0)
+#endif
+
 namespace {
 
 constexpr int  kMaxStreams   = 8;
@@ -401,6 +420,26 @@ __device__ __forceinline__ float coef_f32(const void* p, int is_bf16, int64_t st
                    : ((const float*)p)[(int64_t)k * st];
 }
 
+/* Constant-payload pre-wait link wake: runs behind AR2_CHAIN_PREWAIT_FLUSH() before
+ * r4d_chain_wait[_vec](), avoiding a divergent blockIdx.x PHI across tid == 0. */
+__device__ __forceinline__ void ar2_link_wake(unsigned int* peer_flags, unsigned int nbw) {
+    if (threadIdx.x == 0u)
+        __hip_atomic_store(&peer_flags[3u * nbw], 1u, __ATOMIC_RELAXED,
+                           __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+/* Explicit compile-time index dispatch avoids dynamic s_pre[s] indexing and Clang 24 uint4
+ * ternary lowering to private scratch alloca. */
+template <int N>
+__device__ __forceinline__ uint4 ar2_load_s_pre(const uint4 (&s_pre)[N], int s,
+                                                const uint4* fallback) {
+    if constexpr (N >= 1) { if (s == 0) return s_pre[0]; }
+    if constexpr (N >= 2) { if (s == 1) return s_pre[1]; }
+    if constexpr (N >= 3) { if (s == 2) return s_pre[2]; }
+    if constexpr (N >= 4) { if (s == 3) return s_pre[3]; }
+    return *fallback;
+}
+
 __device__ __forceinline__ int4 fold2_bf16(const int4 a, const int4 b) {
     const uint32_t wa[4] = { (uint32_t)a.x, (uint32_t)a.y, (uint32_t)a.z, (uint32_t)a.w };
     const uint32_t wb[4] = { (uint32_t)b.x, (uint32_t)b.y, (uint32_t)b.z, (uint32_t)b.w };
@@ -435,7 +474,7 @@ __device__ __forceinline__ void apply_wres_word8(
         }
     }
     for (int k = 0; k < ns; ++k) {
-        const uint4 in = (k < 4) ? s_pre[k] : *(const uint4*)(srow + (int64_t)k * n + col);
+        const uint4 in = ar2_load_s_pre(s_pre, k, (const uint4*)(srow + (int64_t)k * n + col));
         const uint32_t w[4] = { in.x, in.y, in.z, in.w };
         const float g = gamma[k], b = beta[k];
         uint32_t o[4];
@@ -467,8 +506,7 @@ void ar_wres_write_2rank_reg_kernel(
     unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw)
 {
-    if constexpr (CH::on) r4d_chain_wait_vec();
-    r4d_ar_link_wake(peer_flags, nbw);
+    if constexpr (CH::on) AR2_CHAIN_PREWAIT_FLUSH();
 
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_beta[kMaxStreams], s_gamma[kMaxStreams];
@@ -478,11 +516,13 @@ void ar_wres_write_2rank_reg_kernel(
     const uint32_t wpr  = n >> 3;
     const uint32_t row0 = bk * rpb;
 
+    ar2_link_wake(peer_flags, nbw);
     if (tid < (uint32_t)ns) {
         s_beta[tid]  = rnd_bf16(2.0f * sigm_f32(coef_f32(wl, w_bf16, w_st, (int)tid)));
         const float fg = mf * sigm_f32(-coef_f32(rl, r_bf16, r_st, (int)tid));
         s_gamma[tid] = rnd_bf16(1.0f - fg);
     }
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     const uint32_t nrow    = (row0 < M) ? ((M - row0 < rpb) ? (M - row0) : rpb) : 0u;
     const uint32_t local_r = tid / wpr;
@@ -496,9 +536,10 @@ void ar_wres_write_2rank_reg_kernel(
     uint16_t* const srow = S + (int64_t)row * s_ld;
 
     /* Preload u, optional u2, and up to 4 streams of S BEFORE PCIe handshake. */
-    int4 v = live ? u4[k] : make_int4(0, 0, 0, 0);
-    uint4 u2_pre = (live && u2) ? *(const uint4*)(u2 + (int64_t)row * u2_ld + 8u * qq)
-                                : make_uint4(0u, 0u, 0u, 0u);
+    int4 v = make_int4(0, 0, 0, 0);
+    if (live) v = u4[k];
+    uint4 u2_pre = make_uint4(0u, 0u, 0u, 0u);
+    if (live && u2) u2_pre = *(const uint4*)(u2 + (int64_t)row * u2_ld + 8u * qq);
     if (live && u2 && reduce_u2)
         v = fold2_bf16(v, make_int4((int)u2_pre.x, (int)u2_pre.y, (int)u2_pre.z, (int)u2_pre.w));
     uint4 s_pre[4];
@@ -554,8 +595,7 @@ void ar_wres_write_2rank_loop_kernel(
     unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, int64_t stage)
 {
-    if constexpr (CH::on) r4d_chain_wait();
-    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
+    if constexpr (CH::on) AR2_CHAIN_PREWAIT_FLUSH();
 
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_beta[kMaxStreams], s_gamma[kMaxStreams];
@@ -565,11 +605,13 @@ void ar_wres_write_2rank_loop_kernel(
     const uint32_t wpr = n >> 3;
     const uint32_t total_words = M * wpr;
 
+    if (!stage) ar2_link_wake(peer_flags, nbw);
     if (tid < (uint32_t)ns) {
         s_beta[tid]  = rnd_bf16(2.0f * sigm_f32(coef_f32(wl, w_bf16, w_st, (int)tid)));
         const float fg = mf * sigm_f32(-coef_f32(rl, r_bf16, r_st, (int)tid));
         s_gamma[tid] = rnd_bf16(1.0f - fg);
     }
+    if constexpr (CH::on) r4d_chain_wait();
 
     r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
     const unsigned int sq = s_seq;
@@ -621,8 +663,8 @@ void ar_wres_write_2rank_loop_kernel(
         const uint32_t row = k / wpr;
         const uint32_t qq  = k - row * wpr;
         uint16_t* const srow = S + (int64_t)row * s_ld;
-        const uint4 u2_pre = u2 ? *(const uint4*)(u2 + (int64_t)row * u2_ld + 8u * qq)
-                                : make_uint4(0u, 0u, 0u, 0u);
+        uint4 u2_pre = make_uint4(0u, 0u, 0u, 0u);
+        if (u2) u2_pre = *(const uint4*)(u2 + (int64_t)row * u2_ld + 8u * qq);
         int4 v = u4[k];
         if (u2 && reduce_u2)
             v = fold2_bf16(v, make_int4((int)u2_pre.x, (int)u2_pre.y, (int)u2_pre.z, (int)u2_pre.w));
@@ -761,8 +803,7 @@ void ar_wres_write_read_i8g_kernel(
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, int64_t stage,
     long long* link_gate, unsigned int* gate_ctr)
 {
-    if constexpr (CH::on) r4d_chain_wait_vec();
-    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
+    if constexpr (CH::on) AR2_CHAIN_PREWAIT_FLUSH();
 
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_beta[kMaxStreams], s_gamma[kMaxStreams];
@@ -776,8 +817,8 @@ void ar_wres_write_read_i8g_kernel(
     const int      lane = (int)(tid & 31u);
     constexpr uint32_t kN = 3072u;
     constexpr uint32_t kWpr = kN >> 3; /* 384 */
-    const long long gword = nemo_ar_link_word(link_gate, tid);
 
+    if (!stage) ar2_link_wake(peer_flags, nbw);
     if (tid < (uint32_t)ns) {
         s_beta[tid]  = rnd_bf16(2.0f * sigm_f32(coef_f32(wl, w_bf16, w_st, (int)tid)));
         const float fg = mf * sigm_f32(-coef_f32(rl, r_bf16, r_st, (int)tid));
@@ -786,6 +827,8 @@ void ar_wres_write_read_i8g_kernel(
         if constexpr (PORTS == 2)
             s_f2[tid] = rnd_bf16(sigm_f32(coef_f32(r2_l, r2_bf16, r2_st, (int)tid)));
     }
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    const long long gword = nemo_ar_link_word(link_gate, tid);
 
     const uint32_t k = row * kWpr + tid;
     int4* const u4 = reinterpret_cast<int4*>(u);
@@ -793,8 +836,8 @@ void ar_wres_write_read_i8g_kernel(
 
     /* Preload u, optional u2, S[0..ns-1], and norm gain(s) BEFORE PCIe P2P handshake. */
     int4 v = u4[k];
-    const uint4 u2_pre = u2 ? *(const uint4*)(u2 + (int64_t)row * u2_ld + 8u * tid)
-                            : make_uint4(0u, 0u, 0u, 0u);
+    uint4 u2_pre = make_uint4(0u, 0u, 0u, 0u);
+    if (u2) u2_pre = *(const uint4*)(u2 + (int64_t)row * u2_ld + 8u * tid);
     if (u2 && reduce_u2)
         v = fold2_bf16(v, make_int4((int)u2_pre.x, (int)u2_pre.y, (int)u2_pre.z, (int)u2_pre.w));
     const float4 g1_0 = *(const float4*)(w1_g + 8u * tid);
@@ -880,7 +923,7 @@ void ar_wres_write_read_i8g_kernel(
     }
     if constexpr (FIXED_NS == 0) {
         for (int s = 0; s < n_loop; ++s) {
-            const uint4 in = (s < 4) ? s_pre[s] : *(const uint4*)(srow + (int64_t)s * kN + 8u * tid);
+            const uint4 in = ar2_load_s_pre(s_pre, s, (const uint4*)(srow + (int64_t)s * kN + 8u * tid));
             const uint32_t sw[4] = { in.x, in.y, in.z, in.w };
             const float gm = s_gamma[s], bt = s_beta[s];
             const float f1 = s_f1[s];
@@ -966,8 +1009,7 @@ void ar_wres_write_readout_rmsnorm_kernel(
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, int64_t stage,
     long long* link_gate, unsigned int* gate_ctr)
 {
-    if constexpr (CH::on) r4d_chain_wait_vec();
-    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
+    if constexpr (CH::on) AR2_CHAIN_PREWAIT_FLUSH();
 
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_beta[kMaxStreams], s_gamma[kMaxStreams], s_fo[kMaxStreams];
@@ -979,22 +1021,24 @@ void ar_wres_write_readout_rmsnorm_kernel(
     const int      lane = (int)(tid & 31u);
     constexpr uint32_t kN   = 3072u;
     constexpr uint32_t kWpr = kN >> 3;
-    const long long gword = nemo_ar_link_word(link_gate, tid);
 
+    if (!stage) ar2_link_wake(peer_flags, nbw);
     if (tid < (uint32_t)ns) {
         s_beta[tid]  = rnd_bf16(2.0f * sigm_f32(coef_f32(wl, w_bf16, w_st, (int)tid)));
         const float fg = mf * sigm_f32(-coef_f32(rl, r_bf16, r_st, (int)tid));
         s_gamma[tid] = rnd_bf16(1.0f - fg);
         s_fo[tid]    = rnd_bf16(sigm_f32(coef_f32(ro_l, ro_bf16, ro_st, (int)tid)));
     }
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    const long long gword = nemo_ar_link_word(link_gate, tid);
 
     const uint32_t k = row * kWpr + tid;
     int4* const u4 = reinterpret_cast<int4*>(u);
     uint16_t* const srow = S + (int64_t)row * s_ld;
 
     int4 v = u4[k];
-    const uint4 u2_pre = u2 ? *(const uint4*)(u2 + (int64_t)row * u2_ld + 8u * tid)
-                            : make_uint4(0u, 0u, 0u, 0u);
+    uint4 u2_pre = make_uint4(0u, 0u, 0u, 0u);
+    if (u2) u2_pre = *(const uint4*)(u2 + (int64_t)row * u2_ld + 8u * tid);
     if (u2 && reduce_u2)
         v = fold2_bf16(v, make_int4((int)u2_pre.x, (int)u2_pre.y, (int)u2_pre.z, (int)u2_pre.w));
     const float4 g0 = *(const float4*)(wo_g + 8u * tid);
@@ -1062,7 +1106,7 @@ void ar_wres_write_readout_rmsnorm_kernel(
         }
     } else {
         for (int s = 0; s < ns; ++s) {
-            const uint4 in = (s < 4) ? s_pre[s] : *(const uint4*)(srow + (int64_t)s * kN + 8u * tid);
+            const uint4 in = ar2_load_s_pre(s_pre, s, (const uint4*)(srow + (int64_t)s * kN + 8u * tid));
             const uint32_t sw[4] = { in.x, in.y, in.z, in.w };
             const float gm = s_gamma[s], bt = s_beta[s], fo = s_fo[s];
             uint32_t o[4];
@@ -1135,8 +1179,9 @@ void ar_moe_gather_rmsnorm_had_quant_i8g_kernel(
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, int64_t stage,
     long long* link_gate, unsigned int* gate_ctr)
 {
+    if constexpr (CH::on) AR2_CHAIN_PREWAIT_FLUSH();
+    if (!stage) ar2_link_wake(peer_flags, nbw);
     if constexpr (CH::on) r4d_chain_wait_vec();
-    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
 
     constexpr uint32_t NT = RPB * kLatWpr;
     __shared__ unsigned int s_seq, s_slot_p2p;
@@ -1316,18 +1361,23 @@ void mtp_ar_enorm_hnorm_had_quant_i8g_kernel(
     unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, int64_t stage)
 {
-    if constexpr (CH::on) r4d_chain_wait_vec();
+    if constexpr (CH::on) AR2_CHAIN_PREWAIT_FLUSH();
 
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_ss[kJuncWaves];
 
-    const uint32_t row  = blockIdx.x;
-    const uint32_t half = (fixed_half >= 0) ? (uint32_t)fixed_half : blockIdx.y;
+    const uint32_t lin  = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const uint32_t row  = (fixed_half >= 0) ? lin : (lin >> 1u);
+    const uint32_t nrow = (fixed_half >= 0) ? gridDim.x : (gridDim.x >> 1u);
+    const uint32_t half = (fixed_half >= 0) ? (uint32_t)fixed_half : (lin & 1u);
     const uint32_t tid  = threadIdx.x;
     const int      wave = (int)(tid >> 5);
     const int      lane = (int)(tid & 31u);
     constexpr uint32_t kN   = 3072u;
     constexpr uint32_t kWpr = kN >> 3; /* 384 */
+
+    if ((half == 0u || fixed_half >= 0) && !stage) ar2_link_wake(peer_flags, nbw);
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     const float* const gain = half ? hn : en;
     const float4 g0 = *(const float4*)(gain + 8u * tid);
@@ -1335,12 +1385,11 @@ void mtp_ar_enorm_hnorm_had_quant_i8g_kernel(
 
     uint32_t w[4];
     if (half == 0u || fixed_half >= 0) {
-        if (!stage) r4d_ar_link_wake(peer_flags, nbw);
         const uint4 ev = *(const uint4*)(emb + (int64_t)row * emb_ld + 8u * tid);
         uint4 hv = make_uint4(0u, 0u, 0u, 0u);
         if (half != 0u) hv = *(const uint4*)(hid + (int64_t)row * hid_ld + 8u * tid);
         const int4 v = make_int4((int)ev.x, (int)ev.y, (int)ev.z, (int)ev.w);
-        r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
+        r4d_ar_seq_take_bn(seq_ctrs, nbw, row, nrow, s_seq, s_slot);
         const unsigned int sq = s_seq;
         int4*       const ps = peer_base + (size_t)s_slot * slot_stride16;
         const int4* const ms = my_base   + (size_t)s_slot * slot_stride16;
@@ -1392,82 +1441,6 @@ void mtp_ar_enorm_hnorm_had_quant_i8g_kernel(
     if constexpr (CH::on) r4d_chain_done();
 }
 
-/* 1b. TP2 exact-wire P2P AR(x0) in-place + RMSNorm(an) + FWHT128 + i8g (for col-sharded eh_proj). */
-template <int SUB, class CH>
-__global__ __launch_bounds__(kJuncThreads)
-void mtp_ar_x0_rmsnorm_had_quant_i8g_kernel(
-    uint16_t*       __restrict__ x0,
-    const float*    __restrict__ an,
-    int8_t*         __restrict__ q8,
-    float*          __restrict__ s8,
-    uint16_t*       __restrict__ xo,
-    int64_t x0_ld, int64_t q_ld, int64_t sc_ld, int64_t xo_ld, float eps,
-    int4* peer_base, const int4* my_base,
-    unsigned int* peer_flags, unsigned int* my_flags,
-    unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, int64_t stage)
-{
-    if constexpr (CH::on) r4d_chain_wait_vec();
-    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
-
-    __shared__ unsigned int s_seq, s_slot;
-    __shared__ float s_ss[kJuncWaves];
-
-    const uint32_t row  = blockIdx.x;
-    const uint32_t tid  = threadIdx.x;
-    const int      wave = (int)(tid >> 5);
-    const int      lane = (int)(tid & 31u);
-    constexpr uint32_t kN   = 3072u;
-    constexpr uint32_t kWpr = kN >> 3;
-
-    const uint4 xv = *(const uint4*)(x0 + (int64_t)row * x0_ld + 8u * tid);
-    const float4 g0 = *(const float4*)(an + 8u * tid);
-    const float4 g1 = *(const float4*)(an + 8u * tid + 4u);
-
-    const int4 v = make_int4((int)xv.x, (int)xv.y, (int)xv.z, (int)xv.w);
-    r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
-    const unsigned int sq = s_seq;
-    int4*       const ps = peer_base + (size_t)s_slot * slot_stride16;
-    const int4* const ms = my_base   + (size_t)s_slot * slot_stride16;
-    const uint32_t    ki = row * kWpr + tid;
-
-    int4 m = make_int4(0, 0, 0, 0);
-    r4d_ar_word_handshake(
-        peer_flags, my_flags, nbw, s_slot, row, sq,
-        [&](unsigned int& hh) { ps[ki] = v; hh = r4d_archk_u4(v, 4u * ki); },
-        [&](unsigned int& hh) {
-            m = ms[ki];
-            hh += r4d_archk_u4(m, 4u * ki);
-        });
-    const int4 sum = fold2_bf16(v, m);
-    *(int4*)(x0 + (int64_t)row * x0_ld + 8u * tid) = sum;
-
-    const uint32_t sw[4] = { (uint32_t)sum.x, (uint32_t)sum.y,
-                             (uint32_t)sum.z, (uint32_t)sum.w };
-    float x[8];
-    float ss = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float a = bf_f32((uint16_t)sw[i]);
-        const float b = bf_f32((uint16_t)(sw[i] >> 16));
-        x[2 * i]     = a;
-        x[2 * i + 1] = b;
-        ss = fmaf(a, a, ss);
-        ss = fmaf(b, b, ss);
-    }
-    ss = j_wave_sum_f(ss);
-    if (lane == 0) s_ss[wave] = ss;
-    lds_barrier();
-    float tot = 0.0f;
-#pragma unroll
-    for (int i = 0; i < kJuncWaves; ++i) tot += s_ss[i];
-    const float rs = rsqrtf(tot * (1.0f / (float)kN) + eps);
-
-    j_emit_port_g<SUB>(x, rs, g0, g1, q8, s8, xo, row, tid, wave, lane,
-                       0u, 0u, q_ld, sc_ld, xo_ld);
-
-    if constexpr (CH::on) r4d_chain_done();
-}
-
 /* 2. TP2 exact-wire P2P AR(br[src]) + optional gather + r1=x0+br + dual RMSNorm/FWHT128/i8g.
  * On history pass (ids != nullptr), gathers & all-reduces ONLY the L proposal rows (<= 64). */
 template <int SUB, class CH>
@@ -1492,8 +1465,9 @@ void mtp_ar_join_dual_norm_had_quant_i8g_kernel(
     unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, int64_t stage)
 {
+    if constexpr (CH::on) AR2_CHAIN_PREWAIT_FLUSH();
+    if (!stage) ar2_link_wake(peer_flags, nbw);
     if constexpr (CH::on) r4d_chain_wait_vec();
-    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
 
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_ss_r[kJuncWaves];
@@ -1606,8 +1580,9 @@ void mtp_ar_add2_rmsnorm_quant_i8_kernel(
     unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, int64_t stage)
 {
+    if constexpr (CH::on) AR2_CHAIN_PREWAIT_FLUSH();
+    if (!stage) ar2_link_wake(peer_flags, nbw);
     if constexpr (CH::on) r4d_chain_wait();
-    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
 
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_ss[kJuncWaves];
@@ -1771,8 +1746,7 @@ void ar_wres_write_read_moe_gather_i8g_kernel(
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, int64_t stage,
     long long* link_gate, unsigned int* gate_ctr)
 {
-    if constexpr (CH::on) r4d_chain_wait_vec();
-    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
+    if constexpr (CH::on) AR2_CHAIN_PREWAIT_FLUSH();
 
     __shared__ unsigned int s_seq, s_slot_p2p;
     __shared__ float   s_beta[kMaxStreams], s_gamma[kMaxStreams], s_f1[kMaxStreams];
@@ -1786,6 +1760,15 @@ void ar_wres_write_read_moe_gather_i8g_kernel(
     const int      wave = (int)(tid >> 5);
     const int      lane = (int)(tid & 31u);
     constexpr uint32_t kN = 3072u;
+
+    if (!stage) ar2_link_wake(peer_flags, nbw);
+    if (tid < (uint32_t)ns) {
+        s_beta[tid]  = rnd_bf16(2.0f * sigm_f32(coef_f32(wl, w_bf16, w_st, (int)tid)));
+        const float fg = mf * sigm_f32(-coef_f32(rl, r_bf16, r_st, (int)tid));
+        s_gamma[tid] = rnd_bf16(1.0f - fg);
+        s_f1[tid]    = rnd_bf16(sigm_f32(coef_f32(r1_l, r1_bf16, r1_st, (int)tid)));
+    }
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     const long long gword = nemo_ar_link_word(link_gate, tid);
 
@@ -1816,12 +1799,6 @@ void ar_wres_write_read_moe_gather_i8g_kernel(
         g1 = *(const float4*)(w_lnorm + 8u * q + 4u);
     }
 
-    if (tid < (uint32_t)ns) {
-        s_beta[tid]  = rnd_bf16(2.0f * sigm_f32(coef_f32(wl, w_bf16, w_st, (int)tid)));
-        const float fg = mf * sigm_f32(-coef_f32(rl, r_bf16, r_st, (int)tid));
-        s_gamma[tid] = rnd_bf16(1.0f - fg);
-        s_f1[tid]    = rnd_bf16(sigm_f32(coef_f32(r1_l, r1_bf16, r1_st, (int)tid)));
-    }
     if (tid < top_k) {
         s_slot[tid] = -1;
         s_wt[tid]   = 0.0f;
@@ -1917,8 +1894,8 @@ void ar_wres_write_read_moe_gather_i8g_kernel(
             }
         } else {
             for (int s = 0; s < ns; ++s) {
-                const uint4 in = (s < 4) ? s_pre[s]
-                                         : *(const uint4*)(srow + (int64_t)s * kN + 8u * tid);
+                const uint4 in = ar2_load_s_pre(s_pre, s,
+                                                (const uint4*)(srow + (int64_t)s * kN + 8u * tid));
                 const uint32_t sw[4] = { in.x, in.y, in.z, in.w };
                 const float gm = s_gamma[s], bt = s_beta[s], f1 = s_f1[s];
                 uint32_t o[4];
@@ -1992,8 +1969,9 @@ void sdsa_tp2_q_exchange_kernel(
     unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int cap_nbw, int64_t stage)
 {
+    if constexpr (CH::on) AR2_CHAIN_PREWAIT_FLUSH();
+    if (!stage) ar2_link_wake(peer_flags, cap_nbw);
     if constexpr (CH::on) r4d_chain_wait_vec();
-    if (!stage) r4d_ar_link_wake(peer_flags, cap_nbw);
 
     __shared__ unsigned int s_seq, s_slot;
     const uint32_t bk  = blockIdx.x;
@@ -2065,8 +2043,9 @@ void sdsa_tp2_o_exchange_i8g_kernel(
     unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int cap_nbw, int64_t stage)
 {
+    if constexpr (CH::on) AR2_CHAIN_PREWAIT_FLUSH();
+    if (!stage) ar2_link_wake(peer_flags, cap_nbw);
     if constexpr (CH::on) r4d_chain_wait_vec();
-    if (!stage) r4d_ar_link_wake(peer_flags, cap_nbw);
 
     __shared__ unsigned int s_seq, s_slot;
     const uint32_t bk   = blockIdx.x;
@@ -2143,7 +2122,7 @@ void sdsa_tp2_o_exchange_i8g_kernel(
 }
 
 /* Fused TP2 exact-wire AR + optional residual add + RMSNorm + FWHT128 + per-group int8 quant
- * at n = 768 (3 waves = 96 threads, supports overlap=1 CU cap and ABI 52 RAD_LINK_ENDED). */
+ * at n = 768 (3 waves = 96 threads, supports overlap=1 CU cap and ABI 53 RAD_LINK_ENDED). */
 template <bool WF32, int SUB, class CH>
 __global__ __launch_bounds__(kLatWpr)
 void ar_2rank_rmsnorm_had_quant_i8g_kernel(
@@ -2161,8 +2140,9 @@ void ar_2rank_rmsnorm_had_quant_i8g_kernel(
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, int64_t stage,
     long long* link_gate, unsigned int* gate_ctr)
 {
+    if constexpr (CH::on) AR2_CHAIN_PREWAIT_FLUSH();
+    if (!stage) ar2_link_wake(peer_flags, nbw);
     if constexpr (CH::on) r4d_chain_wait_vec();
-    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
 
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_ss[3];
@@ -2235,8 +2215,14 @@ void ar_2rank_rmsnorm_had_quant_i8g_kernel(
         for (uint32_t lr = r0; lr < r1; ++lr) {
             const uint32_t row = c_base + lr;
             const uint32_t ki  = lr * kLatWpr + tid;
-            const int4 self_v  = single ? make_int4(so0, so1, so2, so3) : *(const int4*)(x + (int64_t)row * x_ld + c0);
-            const int4 peer_v  = single ? make_int4(po0, po1, po2, po3) : msrc[ki];
+            int4 self_v, peer_v;
+            if (single) {
+                self_v = make_int4(so0, so1, so2, so3);
+                peer_v = make_int4(po0, po1, po2, po3);
+            } else {
+                self_v = *(const int4*)(x + (int64_t)row * x_ld + c0);
+                peer_v = msrc[ki];
+            }
             const int4 u_sum   = fold2_bf16(self_v, peer_v);
             *(int4*)(x + (int64_t)row * x_ld + c0) = u_sum;
 
@@ -2395,7 +2381,7 @@ extern "C" int r4d_rad_nemo_ar_wres_write(const RadArgs* a, RadStream s) {
     const int64_t n   = (int64_t)r4d_geti_or(a, "n", (int64_t)tu->shape[1]);
     const int  ns  = (int)r4d_geti_or(a, "streams", 3);
     const float mf = (float)r4d_getf(a, "max_forget", 0.1);
-    /* Stock v2.11.0 ar_wres_write adds optional u2 locally in bf16 before the 2-rank exact AR. */
+    /* Stock ar_wres_write adds optional u2 locally in bf16 before the 2-rank exact AR. */
     const int  red_u2 = (tu2 && tu2->data) ? 1 : 0;
 
     if (M < 1 || n < 8 || (n & 7) != 0 || ns < 1 || ns > kMaxStreams) return R4D_NO(RAD_E_SHAPE);
@@ -2965,7 +2951,10 @@ extern "C" int r4d_rad_nemo_mtp_ar_enorm_hnorm_had_quant_i8g(const RadArgs* a, R
     unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
     const uint32_t cap_nbw  = (uint32_t)in->flag_blocks;
-    const dim3 grid((unsigned)M, (shard_rank >= 0) ? 1u : 2u);
+    const uint32_t gy = (shard_rank >= 0) ? 1u : 2u;
+    const long long gtot = (long long)M * (long long)gy;
+    if (gtot < 1 || gtot > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+    const dim3 grid((uint32_t)gtot);
 
 #define MTP_AR_EH_EMIT(SUB_, CH_) \
     R4D_EMIT(st, (mtp_ar_enorm_hnorm_had_quant_i8g_kernel<SUB_, CH_>), grid, dim3(kJuncThreads), 0, \
@@ -2978,65 +2967,6 @@ extern "C" int r4d_rad_nemo_mtp_ar_enorm_hnorm_had_quant_i8g(const RadArgs* a, R
     if (grp == 256) return ch ? MTP_AR_EH_EMIT(2, r4dchain) : MTP_AR_EH_EMIT(2, R4dUnchained);
     return ch ? MTP_AR_EH_EMIT(1, r4dchain) : MTP_AR_EH_EMIT(1, R4dUnchained);
 #undef MTP_AR_EH_EMIT
-}
-
-extern "C" int r4d_rad_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
-    NemoArInst* in = static_cast<NemoArInst*>(a->instance);
-    if (!in || !in->peer_scratch || !in->my_scratch) return R4D_NO(RAD_E_STATE);
-    if (a->n_t < 4) return R4D_NO(RAD_E_INVAL);
-    const RadTensor* tx0 = r4d_opt(a, 0);
-    const RadTensor* tan = r4d_opt(a, 1);
-    const RadTensor* tq  = r4d_opt(a, 2);
-    const RadTensor* ts  = r4d_opt(a, 3);
-    const RadTensor* txo = r4d_opt(a, 4);
-    if (!tx0 || !tan || !tq || !ts || !tx0->data || !tan->data || !tq->data || !ts->data)
-        return R4D_NO(RAD_E_INVAL);
-    if (tx0->dtype != RAD_BF16 || tan->dtype != RAD_F32 ||
-        tq->dtype != RAD_I8 || ts->dtype != RAD_F32 ||
-        (txo && txo->data && txo->dtype != RAD_BF16))
-        return R4D_NO(RAD_E_DTYPE);
-
-    const int64_t n   = (int64_t)r4d_geti_or(a, "n", 3072);
-    const int64_t grp = (int64_t)r4d_geti_or(a, "group", 256);
-    const float eps = (float)r4d_getf(a, "eps", 1e-5);
-    const int64_t M   = std::min<int64_t>((int64_t)tx0->shape[0], (int64_t)r4d_geti_or(a, "M", (int64_t)tx0->shape[0]));
-    if (n != 3072 || (grp != 128 && grp != 256) || M < 1 || M > in->max_blocks || M * n > in->max_numel)
-        return R4D_NO(RAD_E_SHAPE);
-    if (tx0->rank != 2 || tq->rank != 2 || ts->rank != 2 ||
-        tx0->stride[1] != 1 || tq->stride[1] != 1 || ts->stride[1] != 1 ||
-        (int64_t)tx0->shape[1] < n || (int64_t)tq->shape[1] < n || (int64_t)ts->shape[1] < n / grp ||
-        r4d_numel(tan) < n || ((uintptr_t)tx0->data & 15u) || ((uintptr_t)tan->data & 15u) ||
-        ((uintptr_t)tq->data & 7u) || (tx0->stride[0] & 7) || (tq->stride[0] & 7))
-        return R4D_NO(RAD_E_UNSUPPORTED);
-
-    uint16_t* xoptr = (txo && txo->data) ? (uint16_t*)txo->data : nullptr;
-    int64_t xo_ld = 0;
-    if (xoptr) {
-        if (txo->rank != 2 || txo->stride[1] != 1 || (int64_t)txo->shape[0] < M ||
-            (int64_t)txo->shape[1] < n || ((uintptr_t)xoptr & 15u) || (txo->stride[0] & 7))
-            return R4D_NO(RAD_E_UNSUPPORTED);
-        xo_ld = (int64_t)txo->stride[0];
-    }
-
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
-    const hipStream_t st = (hipStream_t)s;
-    int4*         const pb  = reinterpret_cast<int4*>(in->peer_scratch);
-    const int4*   const mb  = reinterpret_cast<const int4*>(in->my_scratch);
-    unsigned int* const pf  = reinterpret_cast<unsigned int*>(in->peer_flags);
-    unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
-    unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
-    const uint32_t cap_nbw  = (uint32_t)in->flag_blocks;
-
-#define MTP_AR_X0_EMIT(SUB_, CH_) \
-    R4D_EMIT(st, (mtp_ar_x0_rmsnorm_had_quant_i8g_kernel<SUB_, CH_>), dim3((unsigned)M), \
-             dim3(kJuncThreads), 0, \
-             (uint16_t*)tx0->data, (const float*)tan->data, \
-             (int8_t*)tq->data, (float*)ts->data, xoptr, \
-             (int64_t)tx0->stride[0], (int64_t)tq->stride[0], (int64_t)ts->stride[0], xo_ld, eps, \
-             pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage)
-    if (grp == 256) return ch ? MTP_AR_X0_EMIT(2, r4dchain) : MTP_AR_X0_EMIT(2, R4dUnchained);
-    return ch ? MTP_AR_X0_EMIT(1, r4dchain) : MTP_AR_X0_EMIT(1, R4dUnchained);
-#undef MTP_AR_X0_EMIT
 }
 
 extern "C" int r4d_rad_nemo_mtp_ar_join_dual_norm_had_quant_i8g(const RadArgs* a, RadStream s) {

@@ -23,9 +23,12 @@
 #include <random>
 #include <vector>
 
+#include "embed_eblock.h"
 #include "embed_ktqi.h"
 #include "embed_tq.h"
 #include "ktq_decode.h"
+#include "ktq_eblock_codec.h"
+#include "ktq_eblock_quant.h"
 #include "ktqi_encoding.h"
 #include "rad_plugin.h"
 
@@ -175,8 +178,161 @@ void check_one(int64_t nv, int64_t ne, int m, int cb, int r16, unsigned seed) {
     std::printf("m=%3d %-6s r16=%d: device rc %d / %d / %d, %lld of %lld (M %lld), %lld of %lld (M 40+64), "
                 "%lld chain1!=chain0\n", m, ktqi_codebook_name(cb), r16, rc, rc2, rc3, (long long)diff,
                 (long long)xd.size(), (long long)M, (long long)diff2, (long long)small_elems, (long long)diff3);
+    if (!rc && !rc2 && !rc3 && !diff && !diff2 && !diff3) {}
     if (rc != RAD_OK || rc2 != RAD_OK || rc3 != RAD_OK || diff || diff2 || diff3) ++failures;
     (void)hipFree(dtok); (void)hipFree(drec); (void)hipFree(dsuh); (void)hipFree(dsvh); (void)hipFree(dx);
+}
+
+void check_eblock_gpu() {
+    std::printf("[GPU] embed_eblock device == host (VRAM + mapped pinned RAM, bf16/f32, i32/i64, exceptions, chain=0/1)...\n");
+    for (int64_t cols : { 48LL, 96LL, 256LL, 1024LL }) {
+        const int64_t rows = cols == 1024 ? 133 : 533; /* non-multiple of 16 exercises partial last block */
+        std::mt19937_64 rng((uint64_t)cols * 1315423911ULL);
+        std::vector<uint16_t> raw((size_t)(rows * cols));
+        for (int64_t r = 0; r < rows; ++r) {
+            const bool wild = (r % 29 == 13); /* force exception vectors */
+            for (int64_t c = 0; c < cols; ++c) {
+                const uint64_t u = rng();
+                const int drop = u ? __builtin_ctzll(u) : 12;
+                const uint32_t e = wild ? ((uint32_t)(u >> 40) & 255u)
+                                        : (uint32_t)(121 - std::min(drop, 12));
+                raw[(size_t)(r * cols + c)] = (uint16_t)(((u >> 20) & 0x807fu) | (e << 7));
+            }
+        }
+        RadParam qo[1] = { RAD_F64("exc", 0.25) };
+        RadQuantWeight qw{};
+        qw.name = "blk.1.engram_table.weight";
+        qw.rank = 2;
+        qw.shape[0] = qw.rows = rows;
+        qw.shape[1] = qw.cols = cols;
+        RadEncoding enc{};
+        if (kEblockQuant.encoding(qo, 1, &qw, &enc) != RAD_OK) { ++failures; return; }
+        int64_t cap = 0;
+        if (ktq_eblock_encoding_read(&enc, nullptr, &cap) != RAD_OK) { ++failures; return; }
+        std::vector<uint8_t> codes((size_t)(rows * ktq_eblock_row_bytes(cols)), 0xEE);
+        std::vector<uint8_t> header(KTQ_EBLOCK_HEADER_BYTES, 0);
+        std::vector<uint8_t> exc((size_t)(cap * (cols + 4)), 0);
+        std::vector<float> f32_in((size_t)(rows * cols));
+        for (size_t i = 0; i < raw.size(); ++i) {
+            const uint32_t u = (uint32_t)raw[i] << 16;
+            std::memcpy(&f32_in[i], &u, 4);
+        }
+        void* planes[3] = { codes.data(), header.data(), exc.data() };
+        if (kEblockQuant.quantize(qo, 1, &qw, f32_in.data(), 0, rows, planes) != RAD_OK) {
+            std::printf("FAIL eblock quantize cols=%lld\n", (long long)cols);
+            ++failures;
+            return;
+        }
+
+        const int64_t voff = 10;
+        std::vector<int32_t> tok32;
+        for (int64_t r = 0; r < rows; ++r) tok32.push_back((int32_t)(r + voff));
+        tok32.push_back(-1);
+        tok32.push_back(3); /* < voff -> negative shifted id -> zero row */
+        tok32.push_back((int32_t)(rows + voff + 5)); /* >= rows with voff > 0 -> zero row */
+        const int64_t M = (int64_t)tok32.size();
+        std::vector<int64_t> tok64(tok32.begin(), tok32.end());
+
+        for (bool pinned_ram : { false, true }) {
+            for (bool use_f32 : { false, true }) {
+                for (bool use_i64 : { false, true }) {
+                    const size_t elem_b = use_f32 ? 4 : 2;
+                    std::vector<uint8_t> xh((size_t)(M * cols) * elem_b, 0xAA);
+                    std::vector<uint8_t> xd0((size_t)(M * cols) * elem_b, 0xBB);
+                    std::vector<uint8_t> xd1((size_t)(M * cols) * elem_b, 0xCC);
+                    const uint32_t tok_dt = use_i64 ? RAD_I64 : RAD_I32;
+                    const uint32_t out_dt = use_f32 ? RAD_F32 : RAD_BF16;
+                    const char* dt_str = use_f32 ? "f32" : "bf16";
+
+                    RadTensor ht[EMBED_EBLOCK_N_OPD] = {
+                        tensor(use_i64 ? (void*)tok64.data() : (void*)tok32.data(), tok_dt, { M }),
+                        tensor(codes.data(), RAD_U11, { rows, cols }),
+                        tensor(header.data(), RAD_U8, { 1, KTQ_EBLOCK_HEADER_BYTES }),
+                        tensor(exc.data(), RAD_U8, { cap, cols + 4 }),
+                        tensor(xh.data(), out_dt, { M, cols }),
+                        RadTensor{},
+                    };
+                    RadParam hp[] = {
+                        RAD_INT("M", M), RAD_INT("n_embd", cols), RAD_INT("n_vocab", rows),
+                        RAD_STR("dtype", dt_str), RAD_INT("vocab_offset", voff),
+                    };
+                    RadArgs ha{};
+                    ha.t = ht; ha.n_t = EMBED_EBLOCK_N_OPD; ha.p = hp; ha.n_p = 5; ha.world_size = 2;
+                    if (embed_eblock_host_launch(&ha, nullptr) != RAD_OK) {
+                        std::printf("FAIL eblock host launch cols=%lld\n", (long long)cols);
+                        ++failures;
+                        return;
+                    }
+
+                    const bool prev_host = g_host;
+                    g_host = pinned_ram;
+                    uint8_t* d_codes = tab_copy(codes);
+                    uint8_t* d_hdr   = tab_copy(header);
+                    uint8_t* d_exc   = tab_copy(exc);
+                    g_host = prev_host;
+
+                    void* d_tok = use_i64 ? (void*)dev_copy(tok64) : (void*)dev_copy(tok32);
+                    uint8_t* d_x0 = dev_copy(xd0);
+                    uint8_t* d_x1 = dev_copy(xd1);
+
+                    RadTensor dt0[EMBED_EBLOCK_N_OPD] = {
+                        tensor(d_tok, tok_dt, { M }),
+                        tensor(d_codes, RAD_U11, { rows, cols }),
+                        tensor(d_hdr, RAD_U8, { 1, KTQ_EBLOCK_HEADER_BYTES }),
+                        tensor(d_exc, RAD_U8, { cap, cols + 4 }),
+                        tensor(d_x0, out_dt, { M, cols }),
+                        RadTensor{},
+                    };
+                    RadTensor dt1[EMBED_EBLOCK_N_OPD] = {
+                        dt0[0], dt0[1], dt0[2], dt0[3],
+                        tensor(d_x1, out_dt, { M, cols }),
+                        RadTensor{},
+                    };
+                    /* Use M_ch = min(M, 384) for chain=1 so it exercises the <= 96-WG r4dchain path. */
+                    const int64_t M_ch = std::min<int64_t>(M, 256);
+                    dt1[0] = tensor(d_tok, tok_dt, { M_ch });
+                    dt1[4] = tensor(d_x1, out_dt, { M_ch, cols });
+
+                    RadParam dp0[] = {
+                        RAD_INT("M", M), RAD_INT("n_embd", cols), RAD_INT("n_vocab", rows),
+                        RAD_STR("dtype", dt_str), RAD_INT("vocab_offset", voff),
+                        RAD_STR("site", pinned_ram ? "ram" : "vram"), RAD_INT("chain", 0),
+                    };
+                    RadParam dp1[] = {
+                        RAD_INT("M", M_ch), RAD_INT("n_embd", cols), RAD_INT("n_vocab", rows),
+                        RAD_STR("dtype", dt_str), RAD_INT("vocab_offset", voff),
+                        RAD_STR("site", pinned_ram ? "ram" : "vram"), RAD_INT("chain", 1),
+                    };
+                    RadArgs da0{}, da1{};
+                    da0.t = dt0; da0.n_t = EMBED_EBLOCK_N_OPD; da0.p = dp0; da0.n_p = 7; da0.world_size = 2;
+                    da1.t = dt1; da1.n_t = EMBED_EBLOCK_N_OPD; da1.p = dp1; da1.n_p = 7; da1.world_size = 2;
+
+                    const int r0 = embed_eblock_device_launch(&da0, nullptr);
+                    const int r1 = embed_eblock_device_launch(&da1, nullptr);
+                    HIPCHECK(hipDeviceSynchronize());
+                    HIPCHECK(hipMemcpy(xd0.data(), d_x0, xd0.size(), hipMemcpyDeviceToHost));
+                    HIPCHECK(hipMemcpy(xd1.data(), d_x1, (size_t)(M_ch * cols) * elem_b, hipMemcpyDeviceToHost));
+
+                    const bool eq_host = (xd0 == xh);
+                    const bool eq_ch = (std::memcmp(xd1.data(), xh.data(), (size_t)(M_ch * cols) * elem_b) == 0);
+                    if (r0 != RAD_OK || r1 != RAD_OK || !eq_host || !eq_ch) {
+                        std::printf("FAIL eblock cols=%lld ram=%d f32=%d i64=%d r0=%d r1=%d eq_host=%d eq_ch=%d\n",
+                                    (long long)cols, (int)pinned_ram, (int)use_f32, (int)use_i64,
+                                    r0, r1, (int)eq_host, (int)eq_ch);
+                        ++failures;
+                    }
+
+                    embed_eblock_freed(nullptr, 0);
+                    g_host = pinned_ram;
+                    tab_free(d_codes); tab_free(d_hdr); tab_free(d_exc);
+                    g_host = prev_host;
+                    (void)hipFree(d_tok); (void)hipFree(d_x0); (void)hipFree(d_x1);
+                }
+            }
+        }
+        std::printf("  ok embed_eblock cols=%4lld rows=%lld cap=%lld (vram + pinned ram, chain=0/1 bit-exact)\n",
+                    (long long)cols, (long long)rows, (long long)cap);
+    }
 }
 
 double time_ms(int (*launch)(const RadArgs*, RadStream), const RadArgs* a, int reps) {
@@ -282,7 +438,8 @@ int main(int argc, char** argv) {
         for (int cb : { KTQI_CB_MAD })
             for (int m : { 2, 8, 36, 40, 64, 104, 112, 128 })
                 for (int r16 = 0; r16 < 2; ++r16) check_one(512, 256, m, cb, r16, seed++);
-        std::printf(failures ? "%d FAILURES\n" : "embed_ktqi device == host (chain=0/1): all bit-exact\n", failures);
+        check_eblock_gpu();
+        std::printf(failures ? "%d FAILURES\n" : "embed_ktqi + embed_eblock device == host (chain=0/1): all bit-exact\n", failures);
     }
     if (!check_only) bench(ids, tokfile);
     return failures ? 1 : 0;

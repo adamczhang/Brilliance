@@ -13,6 +13,7 @@
 
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <utility>
 
@@ -22,6 +23,21 @@ namespace rad::arch {
 enum class RowCodes { I8, FP8E4M3 };
 
 class RowStager;
+
+#if defined(_WIN32)
+/* Each rank runs on its own worker. Reuse one idle pin across its taps and passes,
+ * even when only rank zero writes some of the samples. Drop it on sample release
+ * or, for an interrupted calibration, when the engine joins the worker. Plugin
+ * statics can outlive the executable's allocation ledger on Windows. */
+struct RowStageFree {
+    void operator()(uint8_t* p) const { rad_dev_free(p, RAD_MEM_HOST_PINNED); }
+};
+using RowStageBuffer = std::unique_ptr<uint8_t, RowStageFree>;
+inline RowStageBuffer& idle_row_stage() {
+    static thread_local RowStageBuffer idle;
+    return idle;
+}
+#endif
 
 /* One tap's reservoir. Cheap to hold when off. */
 struct CalibRows {
@@ -58,7 +74,12 @@ struct CalibRows {
     }
 
     /* The sample is on the host and written: let go of it (a Gram's host sum is released the same way). */
-    void release() { res = RowReservoir{}; }
+    void release() {
+        res = RowReservoir{};
+#if defined(_WIN32)
+        idle_row_stage().reset();
+#endif
+    }
 
     bool start(int64_t k, uint32_t dtype) {
         if (res.ready()) return true;
@@ -83,7 +104,12 @@ public:
     RowStager(RadCtx* c) : RowStager(rad_stream(c), rad_slot(c), rad_rank(c)) {}
     RowStager(const RowStager&) = delete;
     RowStager& operator=(const RowStager&) = delete;
-    ~RowStager() { flush(); }
+    ~RowStager() {
+        flush();
+#if defined(_WIN32)
+        if (owned_) idle_row_stage() = std::move(owned_);
+#endif
+    }
 
     /* Rows of a bf16 buffer: row r of the batch is row `src[r]` of the buffer when `src` is given,
      * else `first + r`; rows are `pitch` elements apart, k wide. */
@@ -207,12 +233,14 @@ public:
     bool flush() {
         if (pend_.empty()) return true;
         bool ok = rad_stream_sync(stream_) >= 0;
-        if (!ok)
+        if (!ok) {
             for (Pending& p : pend_) p.tap->fail(rank_, "waiting for the rows failed");
+            pend_.clear();
+            used_ = 0;
+            return false;
+        }
         for (Pending& p : pend_) {
-            if (!ok) {
-                p.tap->fail(rank_, "the host cannot hold the reservoir");
-            } else if (!p.scatter(*p.picks, *p.from, p.b, p.e, stage_ + p.off)) {
+            if (!p.scatter(*p.picks, *p.from, p.b, p.e, stage_ + p.off)) {
                 p.tap->fail(rank_, "the host cannot hold the reservoir");
                 ok = false;
             }
@@ -281,6 +309,11 @@ private:
                 return;
             }
             if (!issue(*fr, b, e, stage_ + used_)) {
+#if defined(_WIN32)
+                /* A failed batch may have submitted some copies before it could
+                 * enter pend_. Drain them before the buffer can be reused. */
+                if (pend_.empty()) (void)rad_stream_sync(stream_);
+#endif
                 t.fail(rank_, "copying rows back failed");
                 return;
             }
@@ -289,18 +322,45 @@ private:
         }
     }
 
-    /* A pinned buffer of at least `bytes` for this rank, held for the process lifetime. */
-    static uint8_t* staging(int slot, int rank, int64_t bytes) {
-        static std::mutex mu;
-        static std::map<std::pair<int, int>, std::pair<void*, int64_t>> per_rank;
-        std::lock_guard<std::mutex> lk(mu);
-        std::pair<void*, int64_t>& s = per_rank[{ slot, rank }];
-        if (s.second >= bytes) return static_cast<uint8_t*>(s.first);
-        if (s.first) rad_dev_free(s.first, RAD_MEM_HOST_PINNED);
-        s.first = rad_dev_alloc(bytes, RAD_MEM_HOST_PINNED);
-        s.second = s.first ? bytes : 0;
-        return static_cast<uint8_t*>(s.first);
+#if defined(_WIN32)
+    RowStageBuffer owned_;
+    uint8_t* staging(int, int, int64_t bytes) {
+        owned_ = std::move(idle_row_stage());
+        if (!owned_)
+            owned_.reset(static_cast<uint8_t*>(rad_dev_alloc(bytes, RAD_MEM_HOST_PINNED)));
+        return owned_.get();
     }
+#else
+    static uint8_t* staging(int slot, int rank, int64_t bytes) {
+        struct StagingSlot {
+            void* ptr = nullptr;
+            int64_t bytes = 0;
+            StagingSlot() = default;
+            StagingSlot(const StagingSlot&) = delete;
+            StagingSlot& operator=(const StagingSlot&) = delete;
+            ~StagingSlot() { if (ptr) rad_dev_free(ptr, RAD_MEM_HOST_PINNED); }
+        };
+        static std::mutex mu;
+        std::lock_guard<std::mutex> lk(mu);
+        static const bool dev_ready = [] {
+            if (void* p = rad_dev_alloc(64, RAD_MEM_HOST_PINNED))
+                rad_dev_free(p, RAD_MEM_HOST_PINNED);
+            return true;
+        }();
+        (void)dev_ready;
+        static std::map<std::pair<int, int>, StagingSlot> per_rank;
+        StagingSlot& s = per_rank[{ slot, rank }];
+        if (s.bytes >= bytes) return static_cast<uint8_t*>(s.ptr);
+        if (s.ptr) {
+            rad_dev_free(s.ptr, RAD_MEM_HOST_PINNED);
+            s.ptr = nullptr;
+            s.bytes = 0;
+        }
+        s.ptr = rad_dev_alloc(bytes, RAD_MEM_HOST_PINNED);
+        s.bytes = s.ptr ? bytes : 0;
+        return static_cast<uint8_t*>(s.ptr);
+    }
+#endif
 
     RadStream stream_;
     int slot_, rank_;

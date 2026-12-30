@@ -49,7 +49,8 @@ struct KtqiMoeBank {
         int64_t     base = 0, len = 0;
         int         m[2] = { 0, 0 };
         char        rate[2][16] = { "", "" };
-        const char* cb = nullptr;
+        const char* cb[2] = { nullptr, nullptr };
+        int         h_rot = 1;
         rad_op      op_gu = 0, op_dn = 0;
     };
 
@@ -148,10 +149,10 @@ struct KtqiMoeBank {
                 }
             }
         }
-        if (!cb[0] || !cb[1] || std::strcmp(cb[0], cb[1]) != 0) {
+        if (!cb[0] || !cb[1]) {
             std::fprintf(stderr,
-                         "radiance: %s: layer %d's experts: gate_up is %s and down %s; the two "
-                         "ops take one codebook\n",
+                         "radiance: %s: layer %d's experts: gate_up is %s and down %s; unknown "
+                         "codebook\n",
                          diag_tag, l, cb[0] ? cb[0] : "(none)", cb[1] ? cb[1] : "(none)");
             return RAD_E_DTYPE;
         }
@@ -163,7 +164,9 @@ struct KtqiMoeBank {
             co.m[1] = m[1];
             std::strcpy(co.rate[0], rate[0]);
             std::strcpy(co.rate[1], rate[1]);
-            co.cb = cb[0];
+            co.cb[0] = cb[0];
+            co.cb[1] = cb[1];
+            co.h_rot = std::strcmp(cb[0], cb[1]) == 0 ? 1 : 0;
             cohorts.push_back(co);
         }
         return RAD_OK;
@@ -186,22 +189,25 @@ struct KtqiMoeBank {
             const int rc = read_expert_enc(b, nm, l, e, D, F_full, ungated, gid_fn, diag_tag,
                                            em, ecb, name);
             if (rc != RAD_OK) return rc;
-            if (!ecb[0] || !ecb[1] || std::strcmp(ecb[0], ecb[1]) != 0) {
+            if (!ecb[0] || !ecb[1]) {
                 std::fprintf(stderr,
-                             "radiance: %s: layer %d's experts: gate_up is %s and down %s; the two "
-                             "ops take one codebook\n",
+                             "radiance: %s: layer %d's experts: gate_up is %s and down %s; unknown "
+                             "codebook\n",
                              diag_tag, l, ecb[0] ? ecb[0] : "(none)", ecb[1] ? ecb[1] : "(none)");
                 return RAD_E_DTYPE;
             }
             if (!cohorts.empty() &&
                 cohorts.back().m[0] == em[0] &&
                 cohorts.back().m[1] == em[1] &&
-                std::strcmp(cohorts.back().cb, ecb[0]) == 0) {
+                std::strcmp(cohorts.back().cb[0], ecb[0]) == 0 &&
+                std::strcmp(cohorts.back().cb[1], ecb[1]) == 0) {
                 ++cohorts.back().len;
                 continue;
             }
             for (const Cohort& prev : cohorts) {
-                if (prev.m[0] == em[0] && prev.m[1] == em[1] && std::strcmp(prev.cb, ecb[0]) == 0) {
+                if (prev.m[0] == em[0] && prev.m[1] == em[1] &&
+                    std::strcmp(prev.cb[0], ecb[0]) == 0 &&
+                    std::strcmp(prev.cb[1], ecb[1]) == 0) {
                     std::fprintf(stderr,
                                  "radiance: %s: layer %d's KTQ rate cohort k%s/k%s is not contiguous "
                                  "in place order\n",
@@ -216,7 +222,9 @@ struct KtqiMoeBank {
             co.m[1] = em[1];
             ktqi_rate_str(em[0], co.rate[0]);
             ktqi_rate_str(em[1], co.rate[1]);
-            co.cb = ecb[0];
+            co.cb[0] = ecb[0];
+            co.cb[1] = ecb[1];
+            co.h_rot = std::strcmp(ecb[0], ecb[1]) == 0 ? 1 : 0;
             cohorts.push_back(co);
         }
         if ((int64_t)cohorts.size() > kMaxCohorts) {
@@ -229,16 +237,17 @@ struct KtqiMoeBank {
         m[1] = cohorts[0].m[1];
         std::strcpy(rate[0], cohorts[0].rate[0]);
         std::strcpy(rate[1], cohorts[0].rate[1]);
-        cb[0] = cb[1] = cohorts[0].cb;
+        cb[0] = cohorts[0].cb[0];
+        cb[1] = cohorts[0].cb[1];
         return RAD_OK;
     }
 
     int ensure_cohorts(int l, int64_t n_local) {
         if (cohorts.empty()) {
-            if (!m[0] || !m[1] || !cb[0] || !cb[1] || std::strcmp(cb[0], cb[1]) != 0) {
+            if (!m[0] || !m[1] || !cb[0] || !cb[1]) {
                 std::fprintf(stderr,
                              "radiance: layer %d's KTQ experts: encodings unknown (no model "
-                             "behind the builder) or gate_up and down in different codebooks\n",
+                             "behind the builder)\n",
                              l);
                 return RAD_E_DTYPE;
             }
@@ -249,15 +258,19 @@ struct KtqiMoeBank {
             co.m[1] = m[1];
             if (rate[0][0]) std::strcpy(co.rate[0], rate[0]); else ktqi_rate_str(m[0], co.rate[0]);
             if (rate[1][0]) std::strcpy(co.rate[1], rate[1]); else ktqi_rate_str(m[1], co.rate[1]);
-            co.cb = cb[0];
+            co.cb[0] = cb[0];
+            co.cb[1] = cb[1];
+            co.h_rot = std::strcmp(cb[0], cb[1]) == 0 ? 1 : 0;
             cohorts.push_back(co);
             return RAD_OK;
         }
         if (cohorts.size() == 1 && cohorts[0].base == 0 && cohorts[0].len != n_local)
             cohorts[0].len = n_local;
         int64_t sum = 0;
-        for (const Cohort& co : cohorts) {
-            if (!co.m[0] || !co.m[1] || !co.cb || co.base != sum || co.len <= 0) return RAD_E_DTYPE;
+        for (Cohort& co : cohorts) {
+            if (!co.m[0] || !co.m[1] || !co.cb[0] || !co.cb[1] || co.base != sum || co.len <= 0)
+                return RAD_E_DTYPE;
+            co.h_rot = std::strcmp(co.cb[0], co.cb[1]) == 0 ? 1 : 0;
             sum += co.len;
         }
         return sum == n_local ? RAD_OK : RAD_E_INVAL;
@@ -343,8 +356,11 @@ struct KtqiMoeBank {
         std::vector<rad_weight> tab;
         const auto tables = [&](const Cohort& co, bool first_proj) {
             tab.clear();
-            const int n_t = first_proj ? (ungated ? 4 : 5) : 3;
             const int own_t = first_proj ? (ungated ? 3 : 4) : 3;
+            /* Always include dn[1] in rad_decl_op() so weights[] aligns with every schema WTAB slot
+             * even when co.h_rot == 0 (core rad_builder divides weights evenly across all WTAB slots);
+             * issue() still passes RAD_NONE when h_rot == 0. */
+            const int n_t = first_proj ? (own_t + 1) : own_t;
             const int64_t half = co.len / 2;
             for (int q = 0; q < 2; ++q) {
                 for (int t = 0; t < n_t; ++t) {
@@ -362,8 +378,8 @@ struct KtqiMoeBank {
                 std::vector<RadParam> gp = {
                     RAD_RANGE("M", 1, rows), RAD_INT("N", F), RAD_INT("K", D),
                     RAD_INT("n_expert", co.len), RAD_INT("top_k", top_k),
-                    RAD_STR("dtype", co.rate[0]), RAD_STR("codebook", co.cb),
-                    RAD_INT("N_odd", F), RAD_INT("K_odd", D), RAD_INT("h_rot", 1),
+                    RAD_STR("dtype", co.rate[0]), RAD_STR("codebook", co.cb[0]),
+                    RAD_INT("N_odd", F), RAD_INT("K_odd", D), RAD_INT("h_rot", co.h_rot),
                     RAD_STR("act", "relu2")
                 };
                 if (swiglu_limit > 0.0) gp.push_back(RAD_F64("limit", swiglu_limit));
@@ -375,8 +391,8 @@ struct KtqiMoeBank {
                 std::vector<RadParam> gp = {
                     RAD_RANGE("M", 1, rows), RAD_INT("N", 2 * F), RAD_INT("K", D),
                     RAD_INT("n_expert", co.len), RAD_INT("top_k", top_k),
-                    RAD_STR("dtype", co.rate[0]), RAD_STR("codebook", co.cb),
-                    RAD_INT("N_odd", 2 * F), RAD_INT("K_odd", D), RAD_INT("h_rot", 1),
+                    RAD_STR("dtype", co.rate[0]), RAD_STR("codebook", co.cb[0]),
+                    RAD_INT("N_odd", 2 * F), RAD_INT("K_odd", D), RAD_INT("h_rot", co.h_rot),
                     RAD_INT("a_rot", 0)
                 };
                 if (swiglu_limit > 0.0) gp.push_back(RAD_F64("limit", swiglu_limit));
@@ -394,8 +410,8 @@ struct KtqiMoeBank {
             std::vector<RadParam> dp = {
                 RAD_RANGE("M", 1, rows), RAD_INT("N", D), RAD_INT("K", F),
                 RAD_INT("n_expert", co.len), RAD_INT("top_k", top_k),
-                RAD_STR("dtype", co.rate[1]), RAD_STR("codebook", co.cb),
-                RAD_INT("N_odd", D), RAD_INT("K_odd", F), RAD_INT("h_rot", 1)
+                RAD_STR("dtype", co.rate[1]), RAD_STR("codebook", co.cb[1]),
+                RAD_INT("N_odd", D), RAD_INT("K_odd", F), RAD_INT("h_rot", co.h_rot)
             };
             co.op_dn = rad::arch::rw(
                 b, rad_decl_op(b, KTQI_OP_MOE_DN, dp.data(), (int)dp.size(),
@@ -518,6 +534,7 @@ struct KtqiMoeBank {
         std::vector<rad_weight> tab;
         const auto tables = [&](const Cohort& co, bool first_proj) {
             tab.clear();
+            /* Keep dn[1] in rad_decl_op() for schema WTAB alignment even when co.h_rot == 0. */
             const int n_t = first_proj ? 5 : 3;
             int64_t off_q = 0;
             for (int q = 0; q < 4; ++q) {
@@ -537,11 +554,11 @@ struct KtqiMoeBank {
             std::vector<RadParam> gp = {
                 RAD_RANGE("M", 1, rows), RAD_INT("N", 2 * wq[0]), RAD_INT("K", D),
                 RAD_INT("n_expert", co.len), RAD_INT("top_k", top_k),
-                RAD_STR("dtype", co.rate[0]), RAD_STR("codebook", co.cb),
+                RAD_STR("dtype", co.rate[0]), RAD_STR("codebook", co.cb[0]),
                 RAD_INT("N_1", 2 * wq[1]), RAD_INT("K_1", D),
                 RAD_INT("N_2", 2 * wq[2]), RAD_INT("K_2", D),
                 RAD_INT("N_3", 2 * wq[3]), RAD_INT("K_3", D),
-                RAD_INT("h_rot", 1), RAD_INT("a_rot", 0)
+                RAD_INT("h_rot", co.h_rot), RAD_INT("a_rot", 0)
             };
             if (swiglu_limit > 0.0) gp.push_back(RAD_F64("limit", swiglu_limit));
             if (glu && *glu) gp.push_back(RAD_STR("glu", glu));
@@ -557,11 +574,11 @@ struct KtqiMoeBank {
             std::vector<RadParam> dp = {
                 RAD_RANGE("M", 1, rows), RAD_INT("N", D), RAD_INT("K", wq[0]),
                 RAD_INT("n_expert", co.len), RAD_INT("top_k", top_k),
-                RAD_STR("dtype", co.rate[1]), RAD_STR("codebook", co.cb),
+                RAD_STR("dtype", co.rate[1]), RAD_STR("codebook", co.cb[1]),
                 RAD_INT("N_1", D), RAD_INT("K_1", wq[1]),
                 RAD_INT("N_2", D), RAD_INT("K_2", wq[2]),
                 RAD_INT("N_3", D), RAD_INT("K_3", wq[3]),
-                RAD_INT("h_rot", 1)
+                RAD_INT("h_rot", co.h_rot)
             };
             co.op_dn = rad::arch::rw(
                 b, rad_decl_op(b, KTQI_OP_MOE_DN4, dp.data(), (int)dp.size(),
@@ -582,7 +599,7 @@ struct KtqiMoeBank {
     }
 
     /* Optional fused down + deterministic int32 fixed-point gather + shared/HyperConn write op
-     * (`moe_ktq_down_gather`). Single-cohort parity-ordered `dn[0..2]` tables only. */
+     * (`moe_ktq_down_gather`). Single-cohort parity-ordered `dn[0..2]` tables only (`mad` or `cub`). */
     rad_op declare_down_gather(RadBuilder* b, int64_t n_local, int64_t top_k, int64_t rows,
                                int64_t D, int64_t F, int64_t hc, bool sig,
                                rad_buf buf_h, rad_buf buf_sorted, rad_buf buf_eoff,
@@ -590,7 +607,11 @@ struct KtqiMoeBank {
                                rad_buf buf_inj, rad_buf buf_hc_h) const {
         const char* env = std::getenv("RADIANCE_KTQ_DOWN_GATHER");
         if (env && env[0] == '0' && !env[1]) return 0;
-        if (cohorts.size() > 1) return 0;
+        if (cohorts.size() != 1) return 0;
+        auto cb_ok = [](const char* s) {
+            return s && (std::strcmp(s, "mad") == 0 || std::strcmp(s, "cub") == 0);
+        };
+        if (!cb_ok(cb[0]) || !cb_ok(cb[1])) return 0;
         if (ncls != 2 || !rad_op_declared(b, KTQI_OP_MOE_DNG) || n_local < 2 || n_local % 2) return 0;
         if (dn[0].empty() || dn[1].empty() || dn[2].empty()) return 0;
         const int64_t half = n_local / 2;
@@ -604,11 +625,11 @@ struct KtqiMoeBank {
             RAD_RANGE("M", 1, rows), RAD_INT("N", D), RAD_INT("K", F),
             RAD_INT("n_expert", n_local), RAD_INT("top_k", top_k),
             RAD_STR("dtype", rate[1]), RAD_STR("codebook", cb[1]),
-            RAD_INT("N_odd", D), RAD_INT("K_odd", F), RAD_INT("h_rot", 1),
+            RAD_INT("N_odd", D), RAD_INT("K_odd", F), RAD_INT("h_rot", cohorts[0].h_rot),
             RAD_INT("hc", hc), RAD_STR("act", sig ? "sigmoid" : "none"),
         };
-        const rad_op op = rad_decl_op(b, KTQI_OP_MOE_DNG, dp.data(), (int)dp.size(),
-                                      tab.data(), (int)tab.size());
+        const rad_op op = rad_decl_op_optional(b, KTQI_OP_MOE_DNG, dp.data(), (int)dp.size(),
+                                               tab.data(), (int)tab.size());
         if (!op || !rad_op_resolved(b, op)) return 0;
         std::vector<rad_buf> rd = { buf_h, buf_sorted, buf_eoff, buf_ew };
         if (buf_sh && buf_sg) { rd.push_back(buf_sh); rd.push_back(buf_sg); }
@@ -673,6 +694,9 @@ struct KtqiMoeBank {
                       (int)KTQI_GU4_N_OPD >= (int)KTQI_DN_N_OPD,
                       "opd buffer must hold every MoE KTQI op");
         if (cohorts.size() <= 1) {
+            const int h_rot = (!cohorts.empty() ? cohorts[0].h_rot
+                                                : (cb[0] && cb[1] && std::strcmp(cb[0], cb[1]) != 0 ? 0 : 1));
+            const int eff_tabs = (gate_up || is_up) && !h_rot ? (n_tabs - 1) : n_tabs;
             for (RadOperand& o : opd) o = RAD_NONE;
             opd[at.x] = in;
             opd[at.sorted] = rad::arch::brows(buf_sorted, rows * top_k);
@@ -681,7 +705,7 @@ struct KtqiMoeBank {
             int64_t off_q = 0;
             for (int q = 0; q < nc; ++q) {
                 const int64_t nq = ktqi_moe_class_entries(n_local, nc, q);
-                for (int t = 0; t < n_tabs; ++t) {
+                for (int t = 0; t < eff_tabs; ++t) {
                     const std::vector<rad_weight>& run =
                         (gate_up || is_up) ? (t < n_tabs - 1 ? gu[t] : dn[1]) : dn[t];
                     opd[at.plane[q][slots[t]]] = RAD_WTAB(run[(size_t)off_q], nq);
@@ -692,6 +716,7 @@ struct KtqiMoeBank {
             return;
         }
         for (const Cohort& co : cohorts) {
+            const int eff_tabs = (gate_up || is_up) && !co.h_rot ? (n_tabs - 1) : n_tabs;
             for (RadOperand& o : opd) o = RAD_NONE;
             opd[at.x] = in;
             opd[at.sorted] = rad::arch::brows(buf_sorted, rows * top_k);
@@ -700,7 +725,7 @@ struct KtqiMoeBank {
             int64_t off_q = 0;
             for (int q = 0; q < nc; ++q) {
                 const int64_t nq = ktqi_moe_class_entries(co.len, nc, q);
-                for (int t = 0; t < n_tabs; ++t) {
+                for (int t = 0; t < eff_tabs; ++t) {
                     const std::vector<rad_weight>& run =
                         (gate_up || is_up) ? (t < n_tabs - 1 ? gu[t] : dn[1]) : dn[t];
                     opd[at.plane[q][slots[t]]] = RAD_WTAB(run[(size_t)(co.base + off_q)], nq);

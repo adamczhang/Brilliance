@@ -48,7 +48,7 @@ private:
 }
 
 void Companion::start(const Package& package, const std::wstring& port) {
-    for (const auto& file : {package.python(), package.script(), package.goose()}) {
+    for (const auto& file : {package.python(), package.script(), package.upi()}) {
         if (!file_exists(file)) {
             throw Error{L"A private dashboard file is missing:\n" + file.wstring() +
                         L"\n\nExtract the entire Brilliance ZIP to a writable folder."};
@@ -73,7 +73,7 @@ void Companion::start(const Package& package, const std::wstring& port) {
     auto line = command_line(package.python(), {L"-E", L"-s", L"-B", L"-u",
         package.script().native(), L"--desktop", L"--port", port,
         L"--user-dir", package.user().native(), L"--state-dir", package.state().native(),
-        L"--goose", package.goose().native()});
+        L"--upi", package.upi().native()});
     PROCESS_INFORMATION child{};
     if (!CreateProcessW(package.python().c_str(), line.data(), nullptr, nullptr, TRUE,
                         CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,

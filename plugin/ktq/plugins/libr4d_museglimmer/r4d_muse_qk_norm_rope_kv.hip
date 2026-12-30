@@ -13,7 +13,7 @@
  *      cache-line loads/stores, zero LDS and zero barriers for RMSNorm, NeoX RoPE (when cos_sin is
  *      supplied), and bf16/i8/f8e4m3 KV store.
  *      At T=16: 16 blocks / 128 waves (down from 544 blocks / 2,176 waves), keeping the launch
- *      inside R4D_CHAIN_TINY=16 (fast s_sleep(1) polling) and v2.11.0 chain_room().
+ *      inside R4D_CHAIN_TINY=16 (fast s_sleep(1) polling) and v2.13.0 chain_room().
  */
 #include <hip/hip_runtime.h>
 #include <cmath>
@@ -22,7 +22,7 @@
 
 #include "rad_yarn.h"
 #include "r4d_args.h"
-#include "r4d_chain.h"
+#include "../../common/r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_plugin.h"
@@ -45,6 +45,34 @@ enum {
     KV_I8   = 2,
     KV_FP8  = 3,
 };
+
+/* Software f32 -> E4M3-fn matching stock libgeneric gen_f32_to_e4m3 bit-for-bit. */
+__device__ __forceinline__ uint32_t muse_f32_to_e4m3(float f) {
+    const uint32_t u = __builtin_bit_cast(uint32_t, f);
+    const uint32_t s = (u >> 24) & 0x80u;
+    const uint32_t a = u & 0x7fffffffu;
+    if (a > 0x7f800000u) return s | 0x7fu;
+    if (a >= 0x43e00000u) return s | 0x7eu;
+    const int e = (int)(a >> 23) - 127;
+    uint32_t m = a & 0x7fffffu;
+    if (e < -10) return s;
+    if (e < -6) {
+        const int sh = -6 - e + 20;
+        m |= 0x800000u;
+        const uint32_t lo = m & ((1u << sh) - 1u);
+        uint32_t q = m >> sh;
+        const uint32_t half = 1u << (sh - 1);
+        if (lo > half || (lo == half && (q & 1u))) ++q;
+        return s | q;
+    }
+    uint32_t q = m >> 20;
+    const uint32_t lo = m & 0xfffffu;
+    if (lo > 0x80000u || (lo == 0x80000u && (q & 1u))) ++q;
+    int ee = e + 7;
+    if (q == 0x8u) { q = 0; ++ee; }
+    if (ee > 15 || (ee == 15 && q >= 7u)) return s | 0x7eu;
+    return s | ((uint32_t)ee << 3) | q;
+}
 
 /* ---- muse_rope_table ------------------------------------------------------------------------ */
 

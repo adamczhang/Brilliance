@@ -24,7 +24,7 @@
 // from a table the compiler builds (ktqi_plan_tab.h, tests/ktqi_plan_tab_test.cpp): MODE 0 KA 1..4 (two words), 1 KA 0
 // (two words, the 0-bit steps' salt), 2 KA 5..7 (three). JOIN (MODE 0 at KA 1..3, the byte-sum GEMV's): the lane's two runs
 // read three words, not four (R::JOIN below).
-// Values: common/ktqi_decode.h's codebooks, bit for bit (tests/ktqi_gpu_test.hip).
+// Values: common/ktqimport/common/ktqi_decode.h's codebooks, bit for bit (tests/ktqi_gpu_test.hip).
 #pragma once
 #include "ktqr4d_common.hip.h"
 #include "ktqi_plan.h"
@@ -32,8 +32,8 @@
 #include "ktqi_a8.h"
 #include "ktqi_decode.h"   // KTQI_MAD_A / _B
 
-// mad, the one codebook (common/ktqi_decode.h).
-enum { KTQI_DEV_CB_MAD = 0 };
+// Codebooks (common/ktqimport/common/ktqi_decode.h): mad (KTQI_DEV_CB_MAD) and cub (KTQI_DEV_CB_CUB).
+enum { KTQI_DEV_CB_MAD = 0, KTQI_DEV_CB_CUB = 1 };
 
 // mad (ktqi_decode.h): one 16-bit state's masked hash, ((s A + B) mod 2^32) & 0x3F3F3F3F, A = 0xD0474B < 2^24. Plain C:
 // every caller's s is a ubfe / mask of 16 bits, so LLVM proves s A fits the u24 multiply and selects v_mad_u32_u24 itself,
@@ -45,7 +45,7 @@ static __device__ __forceinline__ unsigned ktqi_mad_hash(unsigned s) {
 // RateFrac's lane plans, built by the compiler (ktqi_plan_tab.h; one copy a translation unit).
 static __constant__ ktqi_pt::Tab ktqi_plan_tab = ktqi_pt::build();
 
-// mad's grid step: its values are q 4 K_INV for the int8 index q (common/ktqi_decode.h).
+// mad's grid step: its values are q 4 K_INV for the int8 index q (common/ktqimport/common/ktqi_decode.h).
 #define KTQI_I8_STEP 0x26EEu   /* fp16 4 K_INV */
 
 // mad's fp16 pair from two hashes (h0 low): fp16(q 4 K_INV), q = S - 126 exact in fp16 (fp16(1024 + S) - 1150), one
@@ -76,7 +76,7 @@ static __device__ __forceinline__ unsigned ktqi_fin16x(unsigned h0, unsigned h1)
 // mad's int8 indices of two hashes as (n0 | n1 << 16), n = q + 128 = S + 2 in [2, 254] (ktqi_pack8 makes bytes).
 template <int CB>
 static __device__ __forceinline__ unsigned ktqi_fin8(unsigned h0, unsigned h1) {
-  static_assert(CB == KTQI_DEV_CB_MAD, "the int8 indices are mad's");
+  static_assert(CB == KTQI_DEV_CB_MAD, "the int8 indices are mad's or cub's");
   return sad_hi(h1, sad_lo(h0, 0x00020002u));
 }
 
@@ -85,12 +85,50 @@ static __device__ __forceinline__ unsigned ktqi_pack8(unsigned lo, unsigned hi) 
   return __builtin_amdgcn_perm(hi, lo, 0x06040200u) ^ 0x80808080u;
 }
 
-// Four states -> their hashes (mad's one state at a time, masked).
+// cub (ktqi_decode.h): the hash is the 24-bit product alone; w = a^3 + a, a = fp16(dot4_u8(h,
+// CUB_DOT) - 8031) S1, four packed fp16 ops a pair past two dot4 and two conversions. w times KTQI_CUB_S is the value;
+// the forms with DQ scale their sums once instead.
+static __device__ __forceinline__ unsigned ktqi_cub_hash(unsigned s) { return (s & 0xFFFFu) * KTQI_CUB_A; }
+static __device__ __forceinline__ v2h ktqi_cub_w2(unsigned h0, unsigned h1) {
+  const v2h v = {(_Float16)(short)__builtin_amdgcn_udot4(h0, KTQI_CUB_DOT, (unsigned)-KTQI_CUB_OFF, false),
+                 (_Float16)(short)__builtin_amdgcn_udot4(h1, KTQI_CUB_DOT, (unsigned)-KTQI_CUB_OFF, false)};
+  const _Float16 s1 = __builtin_bit_cast(_Float16, (unsigned short)KTQI_CUB_S1);
+  const v2h a = v * (v2h){s1, s1}, a2 = a * a;
+  return __builtin_elementwise_fma(a2, a, a);
+}
+// cub fixed-grid int8 indices: in fp16 [1024, 2047], 1 ULP == 1.0 exactly, so fma(w, inv_w, 1152.0) clamped to
+// [1025, 1279] yields exact RNE integers 1152 + q in [1025, 1279] (low byte = q + 128 for ktqi_pack8).
+template <>
+__device__ __forceinline__ unsigned ktqi_fin8<KTQI_DEV_CB_CUB>(unsigned h0, unsigned h1) {
+  const v2h w = ktqi_cub_w2(h0, h1);
+  const _Float16 inv_w = __builtin_bit_cast(_Float16, (unsigned short)KTQI_CUB_A8_INV_W_BITS);
+  const v2h y = __builtin_elementwise_fma(w, (v2h){inv_w, inv_w}, (v2h){(_Float16)1152.0f, (_Float16)1152.0f});
+  const v2h c = __builtin_elementwise_minnum(
+      __builtin_elementwise_maxnum(y, (v2h){(_Float16)1025.0f, (_Float16)1025.0f}),
+      (v2h){(_Float16)1279.0f, (_Float16)1279.0f});
+  return __builtin_bit_cast(unsigned, c);
+}
+template <>
+__device__ __forceinline__ unsigned ktqi_fin16x<KTQI_DEV_CB_CUB, true>(unsigned h0, unsigned h1) {
+  return __builtin_bit_cast(unsigned, ktqi_cub_w2(h0, h1));
+}
+template <>
+__device__ __forceinline__ unsigned ktqi_fin16x<KTQI_DEV_CB_CUB, false>(unsigned h0, unsigned h1) {
+  const _Float16 s = __builtin_bit_cast(_Float16, (unsigned short)KTQI_CUB_S);
+  return __builtin_bit_cast(unsigned, ktqi_cub_w2(h0, h1) * (v2h){s, s});
+}
+// The factor a DQ form multiplies its f32 sums by.
+template <int CB>
+static __device__ __forceinline__ float ktqi_dq_step() {
+  return (float)__builtin_bit_cast(_Float16, (unsigned short)(CB == KTQI_DEV_CB_CUB ? KTQI_CUB_S : KTQI_I8_STEP));
+}
+
+// Four states -> their hashes (mad or cub, one state at a time).
 template <int CB>
 static __device__ __forceinline__ void ktqi_hash4(const unsigned (&st)[4], unsigned (&h)[4]) {
-  static_assert(CB == KTQI_DEV_CB_MAD, "the state hash is mad's");
+  static_assert(CB == KTQI_DEV_CB_MAD || CB == KTQI_DEV_CB_CUB, "the state hash is mad's or cub's");
 #pragma unroll
-  for (int i = 0; i < 4; i++) h[i] = ktqi_mad_hash(st[i]);
+  for (int i = 0; i < 4; i++) h[i] = CB == KTQI_DEV_CB_CUB ? ktqi_cub_hash(st[i]) : ktqi_mad_hash(st[i]);
 }
 
 // The run's state extraction up to the hashes (the same words and shifts as the lane plan), for the codebook: the run's
@@ -163,10 +201,10 @@ struct RateInt {
     }
     ktqi_hash_run<BITS, NW, CB>(w[r], shift[r], h);
   }
-  // Q: mad's unscaled indices (ktqi_fin16q; the decode form's DQ), else the codebook's fp16 values.
+  // Q: unscaled values (mad: grid index q; cub: w = a^3 + a) for DQ, else the codebook's fp16 values.
   template <bool Q = false>
   __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW]) const {
-    static_assert(!Q || CB == KTQI_DEV_CB_MAD, "DQ is mad's");
+    static_assert(!Q || CB == KTQI_DEV_CB_MAD || CB == KTQI_DEV_CB_CUB, "DQ is mad's or cub's");
     // element order of the fragment: run 0 -> u[0], u[2]; run 1 -> u[1], u[3]
     v4u xu;
 #pragma unroll
@@ -280,7 +318,7 @@ struct RateFrac {
   // where every offset is <= 15; an alignbit of {hi, lo} and a mask at KA 5..7), no packed pairs; the sub-1 rates (their
   // salts are packed pairs) through pairs().
   __device__ __forceinline__ void hashes(const unsigned (&w)[NW], int r, unsigned (&h)[4]) const {
-    if constexpr (CB == KTQI_DEV_CB_MAD && MODE != 1) {
+    if constexpr ((CB == KTQI_DEV_CB_MAD || CB == KTQI_DEV_CB_CUB) && MODE != 1) {
       const unsigned lo = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], shift[r]);
       unsigned st[4];
       if constexpr (MODE == 2) {
@@ -333,7 +371,7 @@ struct RateFrac {
   // element order of the fragment: run 0 -> u[0], u[2]; run 1 -> u[1], u[3]
   template <bool Q = false>
   __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW]) const {
-    static_assert(!Q || CB == KTQI_DEV_CB_MAD, "DQ is mad's");
+    static_assert(!Q || CB == KTQI_DEV_CB_MAD || CB == KTQI_DEV_CB_CUB, "DQ is mad's or cub's");
     v4u xu;
 #pragma unroll
     for (int r = 0; r < 2; r++) {

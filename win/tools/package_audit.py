@@ -24,7 +24,7 @@ only; lowers its own priority to below normal on Windows. Errors exit 1, warning
      Brilliance artifacts, including plugins and link maps. Approved upstream build accounts
      are recorded as notes for matching vendor binaries. Other vendor user-profile paths warn;
   5. MANIFEST.json, when present: every file listed with its SHA-256, and none unlisted; the
-     package name agrees with the version and commit; the GPU package's toolchain lists exactly
+     package name agrees with the edition, version and commit; the GPU package's toolchain lists exactly
      docs_check.PACKAGE_GPU_TARGETS (gfx1201 and gfx1200), and no "variant" (the separate gfx1200
      preview ZIP is retired);
   6. GPU code: every offload bundle in Brilliance's own modules holds a code object for each of the
@@ -58,6 +58,7 @@ LICENCE_LINK_RE = re.compile(r"/terms/licenses/([A-Za-z0-9_.-]+)")
 RENAME_RE = re.compile(r"third_party\s+RENAME\s+([A-Za-z0-9_.+-]+)\)?")
 HIP_DLLS = {"amdhip64_7.dll", "amd_comgr.dll", "rocm_kpack.dll"}
 WINDOWS = Path(HERE).parent
+REPO = WINDOWS.parent
 CATALOG = WINDOWS / "cmake/package.tsv"
 with CATALOG.open(encoding="utf-8") as source:
     PLUGIN_FILES = {f"share/{row['install_home']}/{row['kind']}/{name}": row
@@ -65,10 +66,27 @@ with CATALOG.open(encoding="utf-8") as source:
                     for name in row["files"].split()}
 HIP_KERNELS = {path for path, row in PLUGIN_FILES.items()
                if row["kind"] == "kernels" and row["when"].startswith("gfx")}
+# The licence gate also reads previous ZIPs. Their kernels still require HIP
+# notices, even though those locations fail the current plugin inventory.
+HIP_KERNELS |= {path.replace("share/radiance-ktq/", "share/radiance/") for path in HIP_KERNELS}
+HIP_KERNELS |= {"share/radiance-gguf/kernels/q4g_kernels.dll", "share/radiance-q4g/kernels/q4g_kernels.dll"}
+PROVIDER_DLLS = {Path(path).name.lower() for path, row in PLUGIN_FILES.items()
+                 if row["project"] == "ktq" and path.endswith(".dll")}
 KERNELS_LINE = re.compile(r"^  kernels\s*:\s*([^#\r\n]+)", re.M)
 COMGR_LICENCE = "amd_comgr.LICENSE.txt"
 FFMPEG_LICENCE = "ffmpeg.LICENSE.txt"
 BUILD_LICENCES = {COMGR_LICENCE, FFMPEG_LICENCE}
+FULL_ONLY_LICENCES = {"WebView2.LICENSE.txt", "WebView2.NOTICE.txt", "betterbench.LICENSE", "numpy.LICENSE.txt"}
+VERIFIED_MODELS = "libexec/brilliance/verified-models.json"
+# New ZIPs only. The updater must still recognize these files in older installations.
+ZIP_DEV_FILE = re.compile(r"(^|/)rad-(kbench|yaml|schemas)(\.(exe|pdb|map))?$|\.rkb$", re.I)
+FULL_TOOLS = ("bin/rad-info.exe", "bin/rad-convert.exe", "bin/rad-sidecar.exe", "bin/rad-drafter.exe",
+              "bin/rad-tokcheck.exe", "bin/rad-export", "bin/rad-export.cmd")
+UPI_VERSION = "0.5.15"
+UPI_EXE = "tools/upi/upi.exe"
+UPI_LICENSE = "tools/upi/LICENSE.txt"
+UPI_DASHBOARD = ("dashboard/upi_chat.py", "dashboard/profile_fit.py", "dashboard/verified_models.py",
+                 "dashboard/attachments.py", "dashboard/chat.js", "dashboard/chat.css")
 # OpenH264's and x264's code, by strings only their code carries (lower case; each module is
 # lowered before matching): OpenH264's encoder and decoder classes and version line, FFmpeg's
 # wrappers' long names, x264's SEI banner, and FFmpeg's configure line enabling either. Plain
@@ -169,27 +187,39 @@ def dll_table(index_text):
     return pats
 
 
-def check_runtime_index(index_text, dlls, available, rep, *, hip):
+def check_runtime_index(index_text, dlls, available, rep, *, hip, server=False):
     """Match the licence index to a staged package or ZIP."""
     pats = dll_table(index_text)
+    if server:
+        # Both editions carry the same index. Only Full bundles these dependencies.
+        pats = [p for p in pats if p.lower() != "webview2loader.dll"]
+        for name in sorted(FULL_ONLY_LICENCES & available):
+            rep.err("licences", "Full-only licence in Server: " + name)
     if not pats:
         rep.err("licences", "THIRD-PARTY.md has no DLL rows")
     for d in dlls:
         if not any(fnmatch.fnmatch(d.lower(), p.lower()) for p in pats):
             rep.err("licences", "bin/%s has no row in THIRD-PARTY.md's DLL table" % d)
-    for p in pats:
-        if not hip and p.lower() in HIP_DLLS:
-            continue
-        if not any(fnmatch.fnmatch(d.lower(), p.lower()) for d in dlls):
-            rep.warn("licences", "THIRD-PARTY.md lists %s, which bin/ does not carry" % p)
+    if not desktop_only():
+        for p in pats:
+            if not hip and p.lower() in HIP_DLLS:
+                continue
+            if not any(fnmatch.fnmatch(d.lower(), p.lower()) for d in dlls):
+                rep.warn("licences", "THIRD-PARTY.md lists %s, which bin/ does not carry" % p)
     named = set(TEXT_RE.findall(index_text))
     required = named.copy()
+    if server:
+        required -= FULL_ONLY_LICENCES
     if hip:
         required.add(COMGR_LICENCE)
     else:
         # CPU installs still carry the source-tree notices. Only this SDK-supplied
         # text and the HIP DLLs themselves are absent from their install.
         required.discard(COMGR_LICENCE)
+    if desktop_only():
+        # The engine-free Desktop folder ships no FFmpeg; the full package's check is unchanged.
+        required.discard(FFMPEG_LICENCE)
+        required -= {"betterbench.LICENSE", "numpy.LICENSE.txt"}
     if any(d.lower().startswith("avcodec-") for d in dlls):
         required.add(FFMPEG_LICENCE)
     for n in sorted(required - available):
@@ -214,7 +244,7 @@ def check_licences(pkg, root, rep):
                  and os.path.getsize(os.path.join(pkg, THIRD, name))}
     hip = bool(HIP_DLLS.intersection(d.lower() for d in dlls)
                or any(os.path.isfile(os.path.join(pkg, path)) for path in HIP_KERNELS))
-    named = check_runtime_index(index_text, dlls, available, rep, hip=hip)
+    named = check_runtime_index(index_text, dlls, available, rep, hip=hip, server=server_package(pkg))
     upstream = set()
     for rel in ("CMakeLists.txt", "win/cmake/RadWindows.cmake"):
         with open(os.path.join(root, rel), encoding="utf-8") as f:
@@ -278,6 +308,14 @@ def check_encoders(pkg, rep):
 
 def check_docs(pkg, root, rep):
     shipped = {pk: src for src, pk in docs_check.RELEASE_DOCS if pk}
+    if desktop_only():
+        shipped["README.txt"] = "win/app/README-desktop.txt"
+        excluded = _load_source_helper(WINDOWS / "engine/components.py").PRODUCT_DIAGNOSTICS
+        shipped = {pk: src for pk, src in shipped.items() if not re.search(excluded, pk, re.I)}
+    elif server_package(pkg):
+        shipped["README.txt"] = "win/app/README-server.txt"
+        excluded = _load_source_helper(WINDOWS / "engine/components.py").SERVER_EXCLUDE
+        shipped = {pk: src for pk, src in shipped.items() if not re.search(excluded, pk, re.I)}
     for pk, src in sorted(shipped.items()):
         p = os.path.join(pkg, pk)
         if not os.path.isfile(p):
@@ -346,11 +384,11 @@ def check_internal(pkg, rep):
             continue
         with open(full, "rb") as f:
             data = f.read()
-        # The same path held a vendor CLI on older releases. Only the pinned
-        # binary gets the vendor rules. Scan the new notice as our own build.
-        legacy_cli = (rel == "tools/goose/goose.exe" and
+        # Only the pinned bytes at the exact path get vendor treatment. In
+        # particular, older packages can have our launcher at the old CLI path.
+        pinned_cli = (rel in (UPI_EXE, "tools/goose/goose.exe") and
                       hashlib.sha256(data).hexdigest() == vendor_paths.get(rel, {}).get("sha256"))
-        if ext in NATIVE_EXT and not legacy_cli and not vendor_native(rel.lower()):
+        if ext in NATIVE_EXT and not pinned_cli and not vendor_native(rel.lower()):
             paths = native_builder_paths(data)
             if paths:
                 rep.err("native paths", "%s contains %d absolute builder path(s), including %.200r"
@@ -385,6 +423,100 @@ def check_internal(pkg, rep):
     rep.ok("internal", "paths and text files scanned")
 
 
+def _load_source_helper(path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "brilliance_source_" + Path(path).stem, str(path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load " + str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def check_components(pkg, m, rep):
+    """Validate the components contract and exact regeneration for new manifests."""
+    if m.get("edition") == "server" and (
+            not isinstance(m.get("components"), dict) or m["components"].get("schema") != 2):
+        rep.err("components", "Server requires components schema 2")
+        return
+    if "components" not in m:
+        if "upi" in m:
+            rep.err("components", "upi requires a schema 2 component contract")
+        if any(p.lower().startswith("components/") for p in m.get("files", {})):
+            rep.err("components", "orphan product manifests")
+        return
+    try:
+        helper = _load_source_helper(WINDOWS / "engine/components.py")
+    except Exception as exc:
+        rep.err("components", "cannot load source engine/components.py: %s" % exc)
+        return
+    try:
+        helper.validate_manifest(m)
+        if "products" in m["components"]:
+            helper.check_product_stage(Path(pkg), m)
+    except (ValueError, OSError) as exc:
+        rep.err("components", str(exc))
+    try:
+        expected = helper.build_components(m, REPO)
+    except ValueError as exc:
+        rep.err("components", "regeneration failed: %s" % exc)
+        return
+    if m.get("components") != expected:
+        rep.err("components", "components block differs from the exact regenerated contract")
+    try:
+        families = _load_source_helper(WINDOWS / "tools/plugin_families.py")
+        families.validate_families(pkg, m)
+    except Exception as exc:
+        rep.err("plugin families", str(exc))
+
+
+def check_provider_catalog(pkg, manifest, rep):
+    """Check staged profile assignments against the components actually shipped."""
+    components = manifest.get("components")
+    if not isinstance(components, dict) or "providers" not in components:
+        return
+    try:
+        catalog = _load_source_helper(WINDOWS / "tools/model_catalog.py")
+        source = catalog.load_source(catalog.DEFAULT_SOURCE)
+        stage = Path(pkg)
+        catalog.check_stage(source, stage)
+        # CPU packages ship the shared catalog for discovery, without GPU extensions.
+        if manifest.get("package", "").endswith("-cpu"):
+            return
+        profiles = json.loads((stage / "profiles/catalog.json").read_text(encoding="utf-8"))["profiles"]
+        providers, items = components["providers"], components["items"]
+        for name, row in profiles.items():
+            needed = {providers[row["provider"]], *row["required_extensions"], *row["optional_extensions"]}
+            missing = needed.difference(items)
+            if missing:
+                rep.err("providers", f"{name}: missing components {sorted(missing)}")
+    except Exception as exc:
+        rep.err("providers", f"invalid provider catalog: {exc}")
+
+
+def check_upi(files, rep, manifest=None):
+    """Check the inventory against trusted pins, including stages without a manifest."""
+    pin = accepted_vendor_paths()[UPI_EXE]
+    if manifest is not None:
+        if (manifest.get("upi") != {"version": UPI_VERSION, "sha256": pin["sha256"]}
+                or any(k.lower() == "upi" and k != "upi" for k in manifest)):
+            rep.err("microPi", "invalid or missing upi provenance")
+        if any(k.lower() in ("goose", "goose_scheduler") for k in manifest):
+            rep.err("microPi", "unexpected Goose provenance")
+    for rel, digest in ((UPI_EXE, pin["sha256"]), (UPI_LICENSE, pin["license_sha256"])):
+        if files.get(rel) != digest:
+            rep.err("microPi", rel + " is missing or differs from its pin")
+    for rel in UPI_DASHBOARD:
+        if rel not in files:
+            rep.err("microPi", "missing " + rel)
+    for rel in files:
+        path = rel.replace(BS, "/").lower()
+        if path.startswith(("tools/goose/", "dashboard/goose")) or (
+                path.startswith("tools/upi/") and rel not in (UPI_EXE, UPI_LICENSE)):
+            rep.err("microPi", "unexpected Desktop file " + rel)
+
+
 def check_manifest(pkg, rep):
     mp = os.path.join(pkg, "MANIFEST.json")
     if not os.path.isfile(mp):
@@ -394,15 +526,27 @@ def check_manifest(pkg, rep):
     if raw.startswith(b"\xef\xbb\xbf"):
         rep.warn("manifest", "MANIFEST.json starts with a byte-order mark")
     m = json.loads(raw.decode("utf-8-sig"))
+    if "handoff" in m:
+        rep.err("manifest", "a legacy handoff is not a Full or Server package")
+        return
+    edition = m.get("edition", "full")  # Earlier Full packages predate the field.
+    if edition not in ("full", "server") or any(k.lower() == "edition" and k != "edition" for k in m):
+        rep.err("manifest", "invalid edition %r (expected 'full' or 'server')" % (edition,))
+        return
+    server = edition == "server"
+    check_components(pkg, m, rep)
+    check_provider_catalog(pkg, m, rep)
     short_commit = str(m.get("source_commit", ""))[:7]
     prefix = "Brilliance-%s-%s%s-win64" % (
         m.get("brilliance"), short_commit, "-dirty" if m.get("source_dirty") else "")
+    gpu_name = prefix + ("-server" if server else "-full")
+    cpu_name = prefix + ("-server-cpu" if server else "-cpu")
     if "variant" in m:
         rep.err("manifest", "MANIFEST names a package variant (%r); 0.4.5 on ships one package for "
                 "every chip and no variant" % m.get("variant"))
-    if m.get("package") not in (prefix, prefix + "-cpu"):
-        rep.err("manifest", "package name does not match the version, commit and Windows target")
-    elif m.get("package") == prefix and isinstance(m.get("toolchain"), dict):
+    if m.get("package") not in (gpu_name, cpu_name):
+        rep.err("manifest", "package name does not match the edition, version, commit and Windows target")
+    elif m.get("package") == gpu_name and isinstance(m.get("toolchain"), dict):
         want = list(docs_check.PACKAGE_GPU_TARGETS)
         got = m["toolchain"].get("gpu_targets")
         if not isinstance(got, list) or sorted(got) != sorted(want):
@@ -411,16 +555,45 @@ def check_manifest(pkg, rep):
     if os.path.isabs(m.get("build_tree", "")):
         rep.err("manifest", "build_tree exposes an absolute build-machine path")
     files = m.get("files", {})
-    check_goose_scheduler(m, files, rep, pkg)
+    if "components" not in m and any(path.startswith("share/radiance-ktq/") for path in files):
+        rep.err("components", "isolated provider homes require a components contract")
+    # Old Full installs have no upi field. Missing or malformed provenance
+    # on the new layout must never select the legacy scheduler checks.
+    legacy_full = (not server and not any(k.lower() == "upi" for k in m) and VERIFIED_MODELS not in files
+                   and ("edition" not in m or "goose_scheduler" in m)
+                   and not any(p.replace(BS, "/").lower().startswith(("tools/upi/", "dashboard/upi_chat."))
+                               for p in files))
+    if not legacy_full and not files.get(VERIFIED_MODELS):
+        rep.err("manifest", "missing " + VERIFIED_MODELS)
+    if server:
+        for key in m:
+            if key.lower() in ("upi", "goose_scheduler", "betterbench", "desktop", "goose"):
+                rep.err("manifest", "Server must not include " + key)
+        full_only = re.compile(_load_source_helper(WINDOWS / "engine/components.py").SERVER_EXCLUDE, re.I)
+        for rel in sorted(files):
+            if full_only.search(rel):
+                rep.err("manifest", "Full-only file in Server: " + rel)
+    elif legacy_full:
+        check_goose_scheduler(m, files, rep, pkg)
+    else:
+        check_upi(files, rep, m)
+        for rel in FULL_TOOLS:
+            if not files.get(rel):
+                rep.err("manifest", "missing Full tool " + rel)
     runtime = {k for k in files if k.startswith("runtime/brt/")}
-    if m.get("package") == prefix or runtime or "brilliance_runtime" in m:
+    if m.get("package") == gpu_name or runtime or "brilliance_runtime" in m:
         host, rank = "runtime/brt/radiance.exe", "bin/radiance.exe"
         expected = {"schema": 2, "supervisor": host, "rank": rank, "device": "brt-hip",
                     "mode": "integrated", "source_commit": m.get("source_commit")}
         if m.get("brilliance_runtime") != expected or not files.get(host) or not files.get(rank) or (
                 files[host] == files[rank]):
             rep.err("runtime", "missing or mismatched Brilliance Runtime host, rank or identity")
-        for entry in ("dashboard/model_plugins.py", "libexec/brilliance/native-local.yaml"):
+        launch = ["libexec/brilliance/native-local.yaml"]
+        if "edition" in m:
+            launch.append("engine/model_plugins.py")
+        if not server:
+            launch.append("dashboard/model_plugins.py")
+        for entry in launch:
             if not files.get(entry):
                 rep.err("runtime", "missing launch component " + entry)
         required = {host}
@@ -441,6 +614,8 @@ def check_manifest(pkg, rep):
         if rel == "MANIFEST.json":
             continue
         seen.add(rel)
+        if not legacy_full and ZIP_DEV_FILE.search(rel):
+            rep.err("manifest", "developer file in ZIP: " + rel)
         if len(rel.encode("utf-16-le")) // 2 > 112:
             rep.err("manifest", "%s exceeds the portable folder's MAX_PATH budget" % rel)
         if rel not in files:
@@ -491,17 +666,114 @@ def bundles(data):
         pos = data.find(BUNDLE_MAGIC, pos + 1)
 
 
-def cpu_package(pkg):
+def package_manifest(pkg):
     manifest = Path(pkg) / "MANIFEST.json"
     if not manifest.is_file():
-        return False
-    return str(json.loads(manifest.read_text(encoding="utf-8-sig")).get("package", "")).endswith("-cpu")
+        return {}
+    return json.loads(manifest.read_text(encoding="utf-8-sig"))
 
 
-def expected_plugins(cpu):
+def cpu_package(pkg):
+    return str(package_manifest(pkg).get("package", "")).endswith("-cpu")
+
+
+def server_package(pkg):
+    return package_manifest(pkg).get("edition") == "server"
+
+
+DESKTOP_ONLY = False
+
+
+def desktop_only():
+    """Explicit --desktop-only audit of the stage-only Desktop folder (no engine, no full ZIP)."""
+    return DESKTOP_ONLY
+
+
+def check_management(base, rep, *, standalone=False):
+    """Audit fresh stages against the source contract, independently of their receipts."""
+    contract = _load_source_helper(WINDOWS / "engine/components.py")
+    modules = contract.SHARED_MODULES if standalone else contract.SERVER_MODULES
+    expected = {"engine/" + name for name in modules}
+    actual = {p.relative_to(base).as_posix() for p in (base / "engine").rglob("*") if p.is_file()}
+    for rel in sorted(expected - actual):
+        rep.err("management", rel + " is missing")
+    for rel in sorted(actual - expected):
+        rep.err("management", "unexpected management file " + rel)
+
+
+def check_server(pkg, rep):
+    """The headless package still needs the shared launch, update and support files."""
+    before = len(rep.errors)
+    base = Path(pkg)
+    check_management(base, rep)
+    for rel in ("Updater.exe", "Brilliance Server.cmd", "serve.ps1", "bin/radiance.exe",
+                "tools/support-report.ps1", "libexec/brilliance/support-v1.json",
+                "runtime/python/python.exe", "libexec/brilliance/native-local.yaml",
+                "bin/brl-stacks.exe", VERIFIED_MODELS):
+        if not (base / rel).is_file():
+            rep.err("Server", rel + " is missing")
+    if not (base / "user").is_dir():
+        rep.err("Server", "user/ is missing")
+    if len(rep.errors) == before:
+        rep.ok("Server", "Server launchers, updater, runtime and support tools present")
+
+
+def check_desktop(pkg, rep):
+    """The bundled Desktop and the whole-app Updater.exe, shared by the full package and the
+    stage-only Desktop folder; no component updater ships."""
+    before = len(rep.errors)
+    base = Path(pkg)
+    bundled = (base / "MANIFEST.json").is_file()
+    standalone = desktop_only()
+    if bundled and standalone:
+        rep.err("Desktop", "--desktop-only cannot audit a full package with MANIFEST.json")
+    elif not bundled and not standalone:
+        rep.err("Desktop", "Full package is missing MANIFEST.json")
+    required = (
+        "Brilliance Desktop.exe", "bin/BrillianceDashboard.exe", "bin/WebView2Loader.dll",
+        "dashboard/desktop_engine.py", "dashboard/desktop_engine.js", "dashboard/index.html",
+        "tools/dashboard.ps1", "runtime/python/python.exe",
+        "bin/msvcp140.dll", "bin/vcruntime140.dll", "bin/vcruntime140_1.dll",
+        "share/doc/radiance/third_party/WebView2.LICENSE.txt",
+        "share/doc/radiance/third_party/WebView2.NOTICE.txt",
+    )
+    if not standalone:
+        required += (VERIFIED_MODELS, UPI_EXE, UPI_LICENSE, *UPI_DASHBOARD)
+    for rel in required:
+        if not (base / rel).is_file():
+            rep.err("Desktop", rel + " is missing")
+    if not (base / "user").is_dir():
+        rep.err("Desktop", "user/ is missing")
+    for old in ("dashboard/updates.py", "dashboard/updates.js"):
+        if (base / old).exists():
+            rep.err("Desktop", old + " must not ship; whole-app updating is Updater.exe's job")
+    if standalone:
+        check_management(base, rep, standalone=True)
+        # Full uses the inventory whose bytes check_manifest verifies below.
+        # The engine-free stage has no receipt. Hash its vendor files directly.
+        files = {rel: sha256(full) if rel in (UPI_EXE, UPI_LICENSE) else None for rel, full in walk(pkg)}
+        check_upi(files, rep)
+        for engine_only in ("runtime/brt", "bin/brl-stacks.exe", "Brilliance Server.cmd", VERIFIED_MODELS, "serve.ps1", "bin/radiance.exe", "libexec/brilliance/update.ps1",
+                            "runtime/python/Lib/site-packages/betterbench", "runtime/python/Lib/site-packages/numpy",
+                            "bin/rad-info.exe", "bin/rad-convert.exe"):
+            if (base / engine_only).exists():
+                rep.err("Desktop", engine_only + " belongs to the full package, not a Desktop-only stage")
+    if bundled:
+        if not (base / "Updater.exe").is_file():
+            rep.err("Desktop", "Updater.exe is missing from the package root")
+    elif standalone and (base / "Updater.exe").exists():
+        rep.err("Desktop", "Updater.exe belongs to the full package only")
+    if len(rep.errors) == before:
+        rep.ok("Desktop", "Desktop host, local engine selector and "
+               + ("whole-app Updater.exe verified" if bundled else "engine-free stage verified"))
+
+
+def expected_plugins(cpu, *, server=False):
     targets = () if cpu else docs_check.PACKAGE_GPU_TARGETS
-    return {path for path, row in PLUGIN_FILES.items() if row["when"] in ("always", "x86_64")
-            or any(chip.startswith(tuple(row["when"].split("|"))) for chip in targets)}
+    return {path for path, row in PLUGIN_FILES.items()
+            if not (server and row["kind"] == "quantizers")
+            and (row["when"] in ("always", "x86_64")
+                 or any(chip.startswith(tuple(row["when"].split("|"))) for chip in targets))}
 
 
 def check_gpu_code(pkg, rep):
@@ -509,7 +781,7 @@ def check_gpu_code(pkg, rep):
     (docs_check.PACKAGE_GPU_TARGETS: a code object for gfx1201 and one for gfx1200), so the engine
     finds its card's own code in each (core/device/aql_code.cpp picks by exact chip). A generic
     target (gfx12-generic, ...) may sit beside them; the vendor runtime (amdhip64_7.dll) is not read."""
-    if cpu_package(pkg):
+    if cpu_package(pkg) or desktop_only():
         return
     want = sorted(docs_check.PACKAGE_GPU_TARGETS)
     named = " and ".join(docs_check.PACKAGE_GPU_TARGETS)
@@ -552,15 +824,28 @@ def plugin_stem(name):
 def check_plugins(pkg, rep):
     """Check exact product paths, then cross-check shipped profiles against the present kernels."""
     before = len(rep.errors)
-    for source in (CATALOG, WINDOWS / "libexec/activation.ps1"):
-        shipped = Path(pkg) / "libexec/brilliance" / source.name
+    for source in (CATALOG, WINDOWS / "engine/activation.py"):
+        shipped = Path(pkg) / ("libexec/brilliance" if source == CATALOG else "engine") / source.name
         if not shipped.is_file() or shipped.read_bytes() != source.read_bytes():
             rep.err("plugins", "%s is missing or differs from %s" % (shipped, source))
+    retired = re.compile(_load_source_helper(WINDOWS / "engine/components.py").RETIRED_PATH, re.I)
+    # Retired files can survive outside plugin discovery or in a Desktop-only stage.
+    actual = set()
+    for rel, _ in walk(pkg):
+        lower = rel.lower()
+        name = lower.rsplit("/", 1)[-1]
+        if retired.search(rel):
+            rep.err("plugins", "unexpected plugin file: %s" % rel)
+        elif name in PROVIDER_DLLS or (
+                lower.startswith("share/radiance") and
+                (lower.endswith(".dll") or ("/python/" in lower and lower.endswith(".py")))):
+            actual.add(rel)
+    if desktop_only():
+        if len(rep.errors) == before:
+            rep.ok("plugins", "Stage-only Desktop: activation and package inventory present; no engine plugins required")
+        return
     cpu = cpu_package(pkg)
-    expected = expected_plugins(cpu)
-    actual = {path.relative_to(pkg).as_posix() for pattern in ("kernels/*.dll", "architectures/*.dll",
-                                                              "quantizers/*.dll", "python/*.py")
-              for path in Path(pkg).glob("share/radiance*/" + pattern) if path.is_file()}
+    expected = expected_plugins(cpu, server=server_package(pkg))
     for rel in sorted(expected - actual):
         rep.err("plugins", "%s is missing (%s)" % (rel, PLUGIN_FILES[rel]["project"]))
     for rel in sorted(actual - expected):
@@ -694,7 +979,11 @@ def main():
     ap.add_argument("package", help="the staged package folder")
     ap.add_argument("--root", default=os.path.dirname(os.path.dirname(HERE)),
                     help="the repository root (default: this script's)")
+    ap.add_argument("--desktop-only", action="store_true",
+                    help="audit an engine-free stage-only Desktop folder (no full ZIP)")
     a = ap.parse_args()
+    global DESKTOP_ONLY
+    DESKTOP_ONLY = a.desktop_only
     lower_priority()
     pkg, root = os.path.abspath(a.package), os.path.abspath(a.root)
     rep = Report()
@@ -703,6 +992,10 @@ def main():
     check_encoders(pkg, rep)
     check_docs(pkg, root, rep)
     check_internal(pkg, rep)
+    if not desktop_only():
+        check_server(pkg, rep)
+    if desktop_only() or not server_package(pkg):
+        check_desktop(pkg, rep)
     check_manifest(pkg, rep)
     check_gpu_code(pkg, rep)
     check_plugins(pkg, rep)

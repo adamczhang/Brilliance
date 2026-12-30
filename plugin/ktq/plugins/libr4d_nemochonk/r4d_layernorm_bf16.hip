@@ -6,7 +6,7 @@
  *
  * Replaces unchained libgeneric layernorm_bf16 launches on decode, verify, and MTP steps.
  * The n == 128 fast path uses one wave32 per row (4 elements/lane) with zero LDS and zero barriers.
- * Matches the stock ABI 52 `layernorm` schema (biased variance, optional bias `b`, f32 accumulation).
+ * Matches the stock ABI 53 `layernorm` schema (biased variance, optional bias `b`, f32 accumulation).
  */
 
 #include <hip/hip_runtime.h>

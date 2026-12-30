@@ -113,10 +113,16 @@ struct Scan {
     bool i64(int64_t* out, const char* base) {
         ws();
         const char* s = p;
-        if (p < end && (*p == '-' || *p == '+')) ++p;
+        if (p < end && *p == '-') ++p;
         if (p >= end || *p < '0' || *p > '9') return fail("expected an integer", base);
         while (p < end && *p >= '0' && *p <= '9') ++p;
-        *out = std::strtoll(std::string(s, p - s).c_str(), nullptr, 10);
+        const std::string tok(s, (size_t)(p - s));
+        char* ep = nullptr;
+        errno = 0;
+        const long long v = std::strtoll(tok.c_str(), &ep, 10);
+        if (errno == ERANGE || ep != tok.c_str() + tok.size())
+            return fail("integer out of range", base);
+        *out = (int64_t)v;
         return true;
     }
 
@@ -299,6 +305,10 @@ int SafeTensorsFile::open_file(const std::string& path, const uint64_t* snapshot
         if (m == MAP_FAILED) { RAD_ERR("%s: mmap: %s", path.c_str(), std::strerror(errno));
                                close(); return RAD_E_IO; }
         map_ = (uint8_t*)m;
+        /* Shards are read front-to-back during checkpoint conversion; sequential advice widens
+         * kernel readahead and drops behind pages instead of stalling on default 4 KiB faults. */
+        (void)::madvise(map_, (size_t)map_bytes_, MADV_SEQUENTIAL);
+        (void)::posix_fadvise(fd_, 0, (off_t)map_bytes_, POSIX_FADV_SEQUENTIAL);
     }
 
     uint64_t hlen = 0;
@@ -340,6 +350,7 @@ int SafeTensorsFile::open_file(const std::string& path, const uint64_t* snapshot
         StTensor t;
         t.name = name;
         int64_t off_begin = -1, off_end = -1;
+        bool has_dtype = false, has_shape = false, has_offsets = false;
 
         while (!sc.peek('}')) {
             std::string key;
@@ -352,6 +363,7 @@ int SafeTensorsFile::open_file(const std::string& path, const uint64_t* snapshot
                 if (!sc.str(&t.dtype_str, base)) { RAD_ERR("%s: %s", path.c_str(), sc.err.c_str());
                                                    close(); return RAD_E_FORMAT; }
                 t.dtype = st_dtype(t.dtype_str);
+                has_dtype = true;
             } else if (key == "shape") {
                 if (!sc.eat('[')) { RAD_ERR("%s: '%s'.shape is not an array", path.c_str(),
                                             name.c_str()); close(); return RAD_E_FORMAT; }
@@ -364,6 +376,7 @@ int SafeTensorsFile::open_file(const std::string& path, const uint64_t* snapshot
                 }
                 if (!sc.eat(']')) { RAD_ERR("%s: '%s'.shape is unterminated", path.c_str(),
                                             name.c_str()); close(); return RAD_E_FORMAT; }
+                has_shape = true;
             } else if (key == "data_offsets") {
                 if (!sc.eat('[') || !sc.i64(&off_begin, base) || !sc.eat(',') ||
                     !sc.i64(&off_end, base) || !sc.eat(']')) {
@@ -372,6 +385,7 @@ int SafeTensorsFile::open_file(const std::string& path, const uint64_t* snapshot
                     close();
                     return RAD_E_FORMAT;
                 }
+                has_offsets = true;
             } else if (!sc.skip(base)) {
                 RAD_ERR("%s: %s", path.c_str(), sc.err.c_str());
                 close();
@@ -381,6 +395,13 @@ int SafeTensorsFile::open_file(const std::string& path, const uint64_t* snapshot
         }
         if (!sc.eat('}')) { RAD_ERR("%s: entry for '%s' is unterminated", path.c_str(),
                                     name.c_str()); close(); return RAD_E_FORMAT; }
+
+        if (!has_dtype || t.dtype_str.empty() || !has_shape || !has_offsets) {
+            RAD_ERR("%s: entry for '%s' is missing required dtype, shape, or data_offsets",
+                    path.c_str(), name.c_str());
+            close();
+            return RAD_E_FORMAT;
+        }
 
         if (off_begin < 0 || off_end < off_begin || (uint64_t)off_end > data_bytes) {
             RAD_ERR("%s: '%s' spans [%lld, %lld) of a %llu-byte data section -- truncated",

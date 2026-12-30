@@ -3,20 +3,20 @@
 .SYNOPSIS
   Brilliance: check a package the way a user meets it -- unzipped to a path with spaces and
   non-ASCII characters, run from a shell with a minimal environment, serving a model on the CPU
-  (every GPU hidden) and listening on the local network. No card is used.
+  (every GPU hidden) and listening on loopback. No card is used.
 
 .DESCRIPTION
-    powershell -File win\tools\package-check.ps1 -Zip dist\Brilliance-...-win64.zip -Model D:\models\...\minicpm5-2b-iq8r.rad
+    powershell -File win\tools\package-check.ps1 -Zip dist\Brilliance-...-win64-full.zip -Model D:\models\...\minicpm5-2b-iq8r.rad
 
   Steps, each printed as PASS or FAIL:
     1. unzip into <Work>\pkg tëst 日本 (.NET's zip reader); the package carries its tools, docs,
-       FFmpeg and recipes, and every file matches MANIFEST.json's hash, with none unlisted
+       FFmpeg and (Full only) recipes, and every file matches MANIFEST.json's hash, with none unlisted
     2. the model reached through a hard link with a non-ASCII name in that folder (no copy; the
        link is removed at the end, the model is untouched)
     3. bin\radiance.exe --help from a minimal environment (SystemRoot, a PATH of System32 only,
        TEMP): every DLL comes from the package or Windows
     4. --check on a CPU profile written into the folder
-    5. serve.ps1 <profile> -Cpu -Listen 127.0.0.1 -Port <Port> -ApiKey off -Background: no GPU
+    5. bundled Python engine\manage.py serve <profile> -Cpu -Listen 127.0.0.1 -Port <Port> -ApiKey off -Background: no GPU
        (-Cpu: the host backend, HIP not asked, the CPU kernels, no drafting): /health, a chat
        request and the dashboard page over loopback. An explicit -Listen on loopback: listening on
        a LAN address would make Windows Firewall ask about every new package folder
@@ -26,10 +26,9 @@
   the CPU kernels (libavx,libref) itself, so -Kernels is not needed; if given, it is written into
   the test profile (server.kernels). -NoServe stops after step 4.
 
-  The LAN step proves the bind and the address; a request from another machine is what proves the
-  firewall rule, and is left to the user (printed at the end).
+  This check covers local serving only. It leaves LAN access and firewall rules unchanged.
 
-  Windows PowerShell 5.1; the script file is UTF-8 with a BOM so its non-ASCII names survive.
+  Windows PowerShell 5.1. Construct the non-ASCII paths by code point for BOM-less source files.
 #>
 param(
   [Parameter(Mandatory)][string]$Zip,
@@ -58,17 +57,23 @@ function Invoke-Minimal([string]$exe, [string[]]$argv, [hashtable]$extra = @{}) 
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $exe
   $psi.Arguments = ($argv | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
+  if ($exe -eq "$env:SystemRoot\System32\cmd.exe") {
+    # cmd /s treats the outer quotes specially. Use only this fixed invocation,
+    # with quoted environment variables for the two non-ASCII paths.
+    $psi.Arguments = '/d /v:off /s /c ""%BRILLIANCE_CHECK_ROOT%\Brilliance Server.cmd" "%BRILLIANCE_CHECK_PROFILE%" -Cpu -Check"'
+  }
   $psi.UseShellExecute = $false
   $psi.RedirectStandardOutput = $true
   $psi.RedirectStandardError = $true
   $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+  $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
   $psi.EnvironmentVariables.Clear()
   # What every Windows session has even when nothing else is set: without SystemDrive and ProgramData,
   # Windows' own shell components write their caches under a literal '%SystemDrive%' folder.
   foreach ($k in 'SystemRoot', 'windir', 'SystemDrive', 'ProgramData', 'ALLUSERSPROFILE') {
     $psi.EnvironmentVariables[$k] = [Environment]::GetEnvironmentVariable($k)
   }
-  $psi.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+  $psi.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
   $psi.EnvironmentVariables['PATHEXT'] = '.COM;.EXE;.BAT;.CMD'
   $psi.EnvironmentVariables['TEMP'] = $env:TEMP
   $psi.EnvironmentVariables['TMP'] = $env:TEMP
@@ -77,13 +82,14 @@ function Invoke-Minimal([string]$exe, [string[]]$argv, [hashtable]$extra = @{}) 
   $psi.EnvironmentVariables['BRILLIANCE_NO_UPDATE_CHECK'] = '1'
   foreach ($k in $extra.Keys) { $psi.EnvironmentVariables[$k] = $extra[$k] }
   $p = [Diagnostics.Process]::Start($psi)
-  $out = $p.StandardOutput.ReadToEnd() + $p.StandardError.ReadToEnd()
+  $stdout = $p.StandardOutput.ReadToEndAsync()
+  $stderr = $p.StandardError.ReadToEndAsync()
   $p.WaitForExit()
-  return @{ code = $p.ExitCode; out = $out }
+  return @{ code = $p.ExitCode; out = $stdout.Result + $stderr.Result; stdout = $stdout.Result }
 }
 
 # 1. unzip
-$dir = Join-Path $Work 'pkg tëst 日本'
+$dir = Join-Path $Work ('pkg t{0}st {1}{2}' -f [char]0xeb, [char]0x65e5, [char]0x672c)
 # A junction left by an earlier run (step 2) is removed as a link first, so the recursive removal
 # below never reaches into the model's folder through it.
 function Remove-Junction([string]$p) {
@@ -109,28 +115,67 @@ Result (Test-Path (Join-Path $root 'bin\radiance.exe')) "unzip into '$dir'"
 $exe = Join-Path $root 'bin\radiance.exe'
 
 # 1b. what it must carry, and every file against the manifest
-$want = 'bin\brl-stacks.exe', 'bin\radiance.map', 'bin\rad-convert.exe', 'bin\rad-export.cmd',
-        'bin\tekken-to-hf.cmd', 'libexec\brilliance\tekken_to_hf.py',
-        'libexec\brilliance\hfget.ps1', 'libexec\brilliance\resolve-stacks.py', 'serve.ps1',
-        'tools\serve-bg.ps1', 'tools\stop-server.ps1', 'tools\reload-server.ps1', 'tools\STACKS.md',
+$manifest = Join-Path $root 'MANIFEST.json'
+if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw 'Missing MANIFEST.json' }
+$pm = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
+if ($pm.PSObject.Properties['handoff']) { throw 'A legacy handoff is not a Full or Server package' }
+$edition = 'full'
+if ($pm.PSObject.Properties['edition']) {
+  if ($pm.PSObject.Properties['edition'].Name -cne 'edition' -or
+      $pm.edition -isnot [string] -or $pm.edition -cnotin 'full', 'server') { throw 'Invalid MANIFEST edition' }
+  $edition = $pm.edition
+}
+$serverEdition = $edition -ceq 'server'
+$gpuPackage = "$($pm.package)" -notlike '*-cpu'
+$short = ([string]$pm.source_commit).Substring(0, 7)
+$name = "Brilliance-$($pm.brilliance)-$short$(if ($pm.source_dirty) { '-dirty' })-win64"
+if ($serverEdition) { $name += '-server' }
+elseif ($gpuPackage) { $name += '-full' }
+if (-not $gpuPackage) { $name += '-cpu' }
+if ($pm.package -isnot [string] -or $pm.package -cne $name -or [IO.Path]::GetFileName($Zip) -cne "$name.zip") {
+  throw "MANIFEST and ZIP must match the $edition package name $name"
+}
+if ($pm.PSObject.Properties['variant']) { throw 'MANIFEST must not name a package variant' }
+if ($pm.files -isnot [pscustomobject]) { throw 'MANIFEST must include a file inventory' }
+$hasProducts = $pm.components -and $pm.components.PSObject.Properties['products']
+if ($serverEdition) {
+  if ($pm.components.schema -ne 2) { throw 'Server requires components schema 2' }
+  foreach ($key in 'upi', 'goose_scheduler', 'betterbench', 'desktop', 'goose') {
+    if ($pm.PSObject.Properties[$key]) { throw "Server MANIFEST must not include $key" }
+  }
+  # Read the generated policy literal from the trusted checkout, without running any updater.
+  $policy = [IO.File]::ReadAllText((Join-Path $repo 'win\libexec\update.ps1'))
+  $literal = [regex]::Match($policy, '(?m)^\$UpdFullOnlyPath = ''(.+)''\r?$')
+  if (-not $literal.Success) { throw 'Missing Full-only path policy' }
+  $fullOnlyPath = $literal.Groups[1].Value.Replace("''", "'")
+  # Earlier Server packages carried the stack tools and had no product receipts.
+  if ($hasProducts) {
+    $literal = [regex]::Match($policy, '(?m)^\$UpdProductDiagnostics = ''(.+)''\r?$')
+    if (-not $literal.Success) { throw 'Missing Diagnostics path policy' }
+    $fullOnlyPath += '|' + $literal.Groups[1].Value.Replace("''", "'")
+  }
+}
+Result $true "MANIFEST edition and package name ($name)"
+$indexPath = Join-Path $root 'share\architecture-index.json'
+$archIndex = [IO.File]::ReadAllText($indexPath) | ConvertFrom-Json
+$readers = @($pm.files.PSObject.Properties | Where-Object { $_.Name -match '/architectures/[^/]+\.dll$' })
+$missing = @($readers | Where-Object { -not $archIndex.v1.PSObject.Properties[$_.Value] })
+Result ($readers.Count -gt 0 -and -not $missing.Count) "architecture index covers $($readers.Count) packaged readers"
+$want = 'libexec\brilliance\hfget.ps1', 'serve.ps1',
+        'tools\serve-bg.ps1', 'tools\stop-server.ps1', 'tools\reload-server.ps1',
         'tools\serve-pipe.ps1', 'tools\pipe_proxy.py', 'profiles\flashnext-pp2tp2.yaml',
-        'libexec\brilliance\package.tsv', 'libexec\brilliance\activation.ps1',
+        'libexec\brilliance\package.tsv', 'engine\activation.py',
+        'engine\cards.py', 'engine\model_files.py', 'engine\manage.py', 'engine\serve.py', 'engine\forward.ps1',
         'share\radiance\architectures\qwen4exp_fp8.dll', 'share\radiance-looper\architectures\qwen4exp_fp8.dll',
         'share\radiance-looper\kernels\loopk.dll', 'docs\LOOP.md', 'docs\HC-CASCADE.md',
         'share\radiance\architectures\relicy2k.dll', 'profiles\relic-y2k-20b-iq8r-v4-1card.yaml',
-        'share\radiance\recipes\relic-y2k-20b-iq8r-v4.recipe',
         'share\radiance\architectures\mistrallarge5.dll', 'docs\NEMOCHONK.md',
         'share\radiance\architectures\nemosand.dll', 'share\doc\radiance\third_party\NemoSand.LICENSE',
         'share\doc\radiance\model-licenses\nemosand.txt',
         'profiles\nemosand-nano-2card.yaml', 'profiles\nemosand-nano-2card-no-draft.yaml',
         'profiles\nemosand-nano-2card-long.yaml',
         'profiles\nemosand-nano-4card.yaml', 'profiles\nemosand-nano-4card-no-draft.yaml',
-        'share\radiance\architectures\hyv4flash_ktq.dll', 'share\radiance\architectures\nemochonk_ktq.dll', 'share\radiance\architectures\nemotronnano.dll',
-        'share\radiance\architectures\qwen4exp_gguf.dll', 'share\radiance\quantizers\ggufimport.dll',
-        'profiles\flashnext-coder-gguf-1card.yaml', 'docs\GGUF-CODER.md',
-        'tools\gguf-coder\q4g_stub.dll', 'tools\gguf-coder\pack_windows.py',
-        'tools\gguf-coder\drafter.py', 'tools\gguf-coder\gguflib.py', 'tools\gguf-coder\skeleton.py',
-        'tools\gguf-coder\tokenizer.py', 'tools\gguf-coder\vision.py', 'tools\gguf-coder\check_pack.py',
+        'share\radiance\architectures\nemotronnano.dll',
         'profiles\nemochonk-nano-ktq-2card.yaml', 'profiles\nemochonk-flash-4card.yaml',
         'profiles\nemochonk-nano-ktq-next-m382-2card.yaml', 'profiles\nemochonk-nano-ktq-next-m382-4card.yaml',
         'profiles\nemochonk-nano-ktq-2card-mtp.yaml', 'profiles\nemochonk-flash-4card-mtp.yaml',
@@ -148,66 +193,87 @@ $want = 'bin\brl-stacks.exe', 'bin\radiance.map', 'bin\rad-convert.exe', 'bin\ra
         'profiles\muse-glimmer-1.5-30b-ktq-2card-m555.yaml',
         'profiles\muse-glimmer-1.5-30b-ktq-2card-m595.yaml',
         'profiles\muse-glimmer-1.5-30b-ktq-1card-m595.yaml',
+        'profiles\muse-glimmer-1.5-30b-ktq-1card-m595-v23.yaml',
+        'profiles\muse-glimmer-1.5-30b-ktq-2card-m595-v23.yaml',
         'profiles\deepseek41-2card-pearcenator.yaml',
         'profiles\deepseek41-4card-bakon3.yaml',
-        'profiles\deepseek41-4card-pearcenator.yaml', 'docs\DEEPSEEK-COMPUTER-USE.md',
+        'profiles\deepseek41-4card-pearcenator.yaml',
         'profiles\DeepSeek-1214-NOTICE.txt', 'profiles\deepseek41-2card-wave4.yaml', 'profiles\ds41-1214-live-expert-profile-43l.json',
         'tools\support-report.ps1', 'libexec\brilliance\support-v1.json',
-        'docs\DASHBOARD.md', 'docs\AGENT-INSTRUCTIONS.md', 'docs\SERVER.md',
-        'tools\dashboard.ps1', 'dashboard\dashboard.py', 'dashboard\catalog.py', 'dashboard\model_scan.py',
-        'dashboard\goose_chat.py', 'dashboard\goose_settings.py', 'dashboard\goose_keyring.py', 'dashboard\attachments.py',
-        'dashboard\goose_extensions.py', 'dashboard\goose_computer_use.py', 'dashboard\goose_providers_settings.py',
-        'dashboard\goose_settings_forms.js', 'dashboard\goose_settings_forms.css',
-        'dashboard\history.py', 'dashboard\user_data.py', 'dashboard\updates.py', 'dashboard\index.html',
-        'dashboard\benchmarks.py', 'dashboard\benchmark_runner.py', 'dashboard\benchmark_cli.py', 'dashboard\benchmarks.js',
-        'dashboard\goose_acp.py', 'dashboard\goose_events.py', 'dashboard\goose_sessions_store.py',
-        'dashboard\goose_cron.py', 'dashboard\goose_schedule_store.py', 'dashboard\goose_scheduled_run.py',
-        'dashboard\goose_runtime_contract.py', 'dashboard\goose_scheduler_runtime.py', 'dashboard\goose_scheduler_relay.py',
-        'dashboard\goose_native_mcp.py', 'dashboard\goose_memory.py', 'dashboard\goose_tutorial.py',
-        'dashboard\goose_context.py',
-        'dashboard\goose_context.js', 'dashboard\goose_context.css',
-        'dashboard\goose_models.py', 'dashboard\goose_models.js', 'dashboard\goose_models.css',
-        'dashboard\goose_tools.py', 'dashboard\goose_tools.js', 'dashboard\goose_tools.css',
-        'dashboard\goose_recipes.py', 'dashboard\goose_recipes.js', 'dashboard\goose_recipes.css',
-        'dashboard\goose_recipe_runs.py', 'dashboard\goose_recipe_runs.js', 'dashboard\goose_recipe_runs.css',
-        'dashboard\goose_schedules.py', 'dashboard\goose_schedules.js', 'dashboard\goose_schedules.css',
-        'dashboard\goose_history.py', 'dashboard\goose_session_transfer.py', 'dashboard\goose_history.js', 'dashboard\goose_history.css',
-        'dashboard\goose_composer.py', 'dashboard\goose_file_refs.py', 'dashboard\goose_composer.js', 'dashboard\goose_composer.css',
-        'dashboard\goose_conversation.py', 'dashboard\goose_conversation.js',
-        'dashboard\goose_conversation.css', 'dashboard\goose_media_store.py',
-        'dashboard\dashboard.css', 'dashboard\dashboard.js', 'dashboard\goose.js', 'dashboard\updates.js', 'dashboard\markdown.js',
-        'Brilliance Desktop.exe', 'Brilliance Server.cmd', 'bin\BrillianceDashboard.exe', 'bin\WebView2Loader.dll',
+        'docs\AGENT-INSTRUCTIONS.md', 'docs\SERVER.md', 'Updater.exe', 'Brilliance Server.cmd',
         'runtime\python\python.exe', 'runtime\python\python313.dll', 'runtime\python\python3.dll',
         'runtime\python\vcruntime140.dll', 'runtime\python\vcruntime140_1.dll', 'runtime\python\LICENSE.txt',
         'runtime\python\Lib\encodings\__init__.py', 'runtime\python\DLLs\_socket.pyd',
         'runtime\python\DLLs\_sqlite3.pyd', 'runtime\python\DLLs\_ssl.pyd',
+        'libexec\brilliance\recommended.json', 'libexec\brilliance\verified-models.json', 'user',
+        'docs\PREVIEW.md', 'docs\SERVICE.md', 'docs\SUPPORT.md', 'docs\TROUBLESHOOTING.md', 'docs\PERFORMANCE.md',
+        'docs\REFERENCE.md', 'docs\TERMS-OF-USE.md', 'README.txt', 'MANIFEST.json'
+if ($pm.PSObject.Properties['edition']) {
+  $want += 'engine\model_plugins.py', 'libexec\brilliance\native-local.yaml'
+  if (-not $serverEdition) { $want += 'dashboard\model_plugins.py' }
+}
+$want += 'bin\brl-stacks.exe'
+$fullOnly = 'bin\radiance.map', 'bin\rad-info.exe',
+        'libexec\brilliance\resolve-stacks.py', 'tools\STACKS.md',
+        'bin\rad-convert.exe', 'bin\rad-sidecar.exe', 'bin\rad-drafter.exe', 'bin\rad-tokcheck.exe',
+        'bin\rad-export', 'bin\rad-export.cmd', 'bin\tekken-to-hf.cmd', 'libexec\brilliance\tekken_to_hf.py',
+        'share\radiance\recipes\relic-y2k-20b-iq8r-v4.recipe', 'docs\DASHBOARD.md',
+        'tools\dashboard.ps1', 'dashboard\dashboard.py', 'dashboard\catalog.py', 'dashboard\model_scan.py',
+        'dashboard\profile_fit.py', 'dashboard\verified_models.py', 'dashboard\upi_chat.py', 'dashboard\attachments.py',
+        'dashboard\user_data.py', 'dashboard\desktop_engine.py', 'dashboard\index.html',
+        'dashboard\benchmarks.py', 'dashboard\benchmark_runner.py', 'dashboard\benchmark_cli.py', 'dashboard\benchmarks.js',
+        'dashboard\dashboard.css', 'dashboard\dashboard.js', 'dashboard\chat.js', 'dashboard\chat.css',
+        'dashboard\desktop_engine.js', 'dashboard\markdown.js',
+        'Brilliance Desktop.exe', 'bin\BrillianceDashboard.exe', 'bin\WebView2Loader.dll',
         'runtime\python\Lib\site-packages\betterbench\cli.py', 'runtime\python\Lib\site-packages\betterbench\corpus\v1\code.jsonl',
         'runtime\python\Lib\site-packages\numpy\__init__.py', 'runtime\python\Lib\site-packages\numpy-2.5.5.dist-info\licenses\LICENSE.txt',
         'share\doc\radiance\third_party\betterbench.LICENSE', 'share\doc\radiance\third_party\numpy.LICENSE.txt',
-        'tools\goose\goose-acp.exe', 'tools\goose\goose.exe', 'tools\goose\LICENSE.txt',
-        'tools\goose\msvcp140.dll', 'tools\goose\vcruntime140.dll', 'tools\goose\vcruntime140_1.dll',
-        'share\doc\radiance\third_party\WebView2.LICENSE.txt', 'share\doc\radiance\third_party\WebView2.NOTICE.txt',
-        'libexec\brilliance\recommended.json', 'user',
-        'docs\PREVIEW.md', 'docs\SERVICE.md', 'docs\SUPPORT.md', 'docs\SUPPORT-UPLOADS.md', 'docs\MEMORY.md',
-        'docs\REFERENCE.md', 'docs\TERMS-OF-USE.md', 'README.txt', 'MANIFEST.json'
+        'tools\upi\upi.exe', 'tools\upi\LICENSE.txt',
+        'bin\msvcp140.dll', 'bin\vcruntime140.dll', 'bin\vcruntime140_1.dll',
+        'share\doc\radiance\third_party\WebView2.LICENSE.txt', 'share\doc\radiance\third_party\WebView2.NOTICE.txt'
 $rootFiles = @(Get-ChildItem -LiteralPath $root -File -Force | ForEach-Object Name)
-$expectedRoot = @('Brilliance Desktop.exe', 'Brilliance Server.cmd', 'serve.ps1', 'README.txt', 'MANIFEST.json')
-# The GPU package (0.4.5 on) is one package for gfx1201 and gfx1200: MANIFEST lists both chips, names
-# no variant (the separate gfx1200 preview ZIP is retired), and it carries the RDNA4 validation kit
-# (RX 9060 and RX 9070 series), its 0.4.5 names, and the device test the kit runs.
-if (Test-Path -LiteralPath (Join-Path $root 'MANIFEST.json')) {
-  $pm = [IO.File]::ReadAllText((Join-Path $root 'MANIFEST.json')) | ConvertFrom-Json
-  if ($pm.PSObject.Properties['variant']) { Result $false "MANIFEST names a package variant ($($pm.variant)); one package covers every chip" }
-  if ("$($pm.package)" -notlike '*-cpu') {
-    $want += 'share\radiance\kernels\sand_mem.dll', 'share\radiance\kernels\nano_r4d.dll', 'share\radiance\kernels\ktqi.dll'
-    $want += 'share\radiance\kernels\pearce_r4d.dll', 'share\radiance\kernels\libr4d_heph.dll', 'share\radiance\kernels\libr4d_nemochonk.dll', 'share\radiance\kernels\libr4d_museglimmer.dll', 'share\radiance\kernels\libr4d_bailing.dll', 'share\radiance\kernels\libr4d_hy4flash.dll'
-    $want += 'share\radiance-q4g\kernels\q4g_kernels.dll'
-    $chips = @($pm.toolchain.gpu_targets)
-    Result ((@($chips | Sort-Object) -join ';') -eq 'gfx1200;gfx1201') "GPU targets in MANIFEST: $($chips -join ', ')"
-    $kit = @('docs\VALIDATE-RDNA4.md', 'tools\validate-rdna4.ps1', 'docs\VALIDATE-GFX1200.md', 'tools\validate-gfx1200.ps1', 'bin\device_test.exe')
-    $noKit = @($kit | Where-Object { -not (Test-Path -LiteralPath (Join-Path $root $_) -PathType Leaf) })
-    Result ($noKit.Count -eq 0) "RDNA4 validation kit and device test present$(if ($noKit.Count) { '; missing: ' + ($noKit -join ', ') })"
+$expectedRoot = @('Updater.exe', 'Brilliance Server.cmd', 'serve.ps1', 'README.txt', 'MANIFEST.json')
+if (-not $serverEdition) {
+  $expectedRoot += 'Brilliance Desktop.exe'
+  $want += $fullOnly
+}
+$receipts = @()
+if ($hasProducts) {
+  $receipts = 'components/server/MANIFEST.json', 'components/updater/MANIFEST.json'
+  if (-not $serverEdition) { $receipts += 'components/diagnostics/MANIFEST.json', 'components/desktop/MANIFEST.json' }
+}
+$retiredDashboard = @(@('dashboard\updates.py', 'dashboard\updates.js') | Where-Object { Test-Path -LiteralPath (Join-Path $root $_) })
+Result ($retiredDashboard.Count -eq 0) "no component updater in dashboard$(if ($retiredDashboard.Count) { ': ' + ($retiredDashboard -join ', ') })"
+# Both GPU editions target gfx1201 and gfx1200. Full also carries the validation tools.
+# Prior to schema 2, KTQ used the stock home.
+# Choose one layout from the manifest, never by which DLL happens to exist.
+$legacy = -not $pm.PSObject.Properties['components'] -or $pm.components.schema -eq 1
+if (-not $legacy) { Result ($pm.components.schema -eq 2) 'isolated providers use components schema 2' }
+$providerFiles = @()
+$providerNames = @()
+$catalog = Import-Csv -LiteralPath (Join-Path $repo 'win\cmake\package.tsv') -Delimiter "`t" -Encoding UTF8
+foreach ($row in $catalog) {
+  if ($row.project -ne 'ktq') { continue }
+  $names = $row.files -split '\s+'
+  $providerNames += $names
+  if ($row.when -eq 'gfx12' -and -not $gpuPackage) { continue }
+  $installHome = if ($legacy) { 'radiance' } else { $row.install_home }
+  foreach ($name in $names) {
+    $rel = "share\$installHome\$($row.kind)\$name"
+    $providerFiles += $rel.Replace('\', '/')
+    # The last pre-provider ZIP predates the Hy4 and HEPH additions.
+    if ($legacy -and -not $pm.components.providers -and
+        $name -in 'hyv4flash_ktq.dll', 'libr4d_heph.dll', 'libr4d_hy4flash.dll') { continue }
+    $want += $rel
   }
+}
+if ($gpuPackage) {
+  $want += 'share\radiance\kernels\sand_mem.dll', 'share\radiance\kernels\nano_r4d.dll', 'share\radiance\kernels\pearce_r4d.dll'
+  $chips = @($pm.toolchain.gpu_targets)
+  Result ((@($chips | Sort-Object) -join ';') -eq 'gfx1200;gfx1201') "GPU targets in MANIFEST: $($chips -join ', ')"
+  $kit = 'docs\VALIDATE-RDNA4.md', 'docs\VALIDATE-GFX1200.md', 'tools\validate-rdna4.ps1', 'tools\validate-gfx1200.ps1', 'bin\device_test.exe'
+  $wrong = @($kit | Where-Object { (Test-Path -LiteralPath (Join-Path $root $_) -PathType Leaf) -eq $serverEdition })
+  Result ($wrong.Count -eq 0) "RDNA4 validation kit matches $edition$(if ($wrong.Count) { ': ' + ($wrong -join ', ') })"
 }
 Result (-not (Compare-Object $expectedRoot $rootFiles)) "package root files ($($rootFiles -join ', '))"
 $nanoNative = @('tools\tekken_to_hf.py',
@@ -227,61 +293,102 @@ if (Test-Path -LiteralPath $recommendations -PathType Leaf) {
 $quickStart = Join-Path $root 'README.txt'
 if (Test-Path -LiteralPath $quickStart) {
   $readme = [IO.File]::ReadAllText($quickStart)
-  $targets = [regex]::Matches($readme, 'docs[\\/][A-Za-z-]+\.md')
+  $targets = [regex]::Matches($readme, 'docs[\\/][A-Za-z0-9-]+\.md')
   $missing = @($targets | Where-Object { -not (Test-Path -LiteralPath (Join-Path $root $_.Value) -PathType Leaf) })
   Result ($targets.Count -ge 4 -and $missing.Count -eq 0) 'offline README guide paths resolve'
-  Result ($readme.Contains('Brilliance Desktop.exe') -and $readme.Contains('Brilliance Server.cmd')) 'offline README names both launchers'
+  if ($serverEdition) {
+    $sourceReadme = Join-Path $repo 'win\app\README-server.txt'
+    Result ($readme.Contains('Brilliance Server.cmd') -and
+            (Get-FileHash -LiteralPath $quickStart).Hash -eq (Get-FileHash -LiteralPath $sourceReadme).Hash) 'offline Server README matches its source'
+  } else {
+    Result ($readme.Contains('Brilliance Desktop.exe') -and $readme.Contains('Brilliance Server.cmd')) 'offline README names both launchers'
+  }
 }
-$lack = @($want | Where-Object { -not (Test-Path -LiteralPath (Join-Path $root $_)) })
+$lack = @($want | Where-Object {
+  $kind = if ($_ -eq 'user') { 'Container' } else { 'Leaf' }
+  -not (Test-Path -LiteralPath (Join-Path $root $_) -PathType $kind)
+})
 $ffdll = @(Get-ChildItem (Join-Path $root 'bin') -Filter 'avcodec-*.dll' -ErrorAction SilentlyContinue)
 $recipes = @(Get-ChildItem (Join-Path $root 'share\radiance\recipes') -Filter *.recipe -ErrorAction SilentlyContinue)
 if (-not $ffdll) { $lack += 'bin\avcodec-*.dll (FFmpeg)' }
-if (-not $recipes) { $lack += 'share\radiance\recipes\*.recipe' }
+if (-not $serverEdition -and -not $recipes) { $lack += 'share\radiance\recipes\*.recipe' }
 Result ($lack.Count -eq 0) ("it carries its tools, docs, FFmpeg ($(($ffdll | ForEach-Object Name) -join ', ')) and $($recipes.Count) recipes" +
                             $(if ($lack.Count) { "; missing: $($lack -join ', ')" } else { '' }))
+$files = $pm.files
+if (-not $serverEdition) {
+  $pins = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'accepted-vendor-paths.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+  $pin = $pins.'upi 0.5.15'.'tools/upi/upi.exe'
+  $source = $pm.upi
+  $upiOk = $pm.components.schema -eq 2 -and $pm.PSObject.Properties['upi'].Name -ceq 'upi' -and
+    $source -is [pscustomobject] -and
+    (@($source.PSObject.Properties.Name | Sort-Object) -join ',') -ceq 'sha256,version' -and
+    $source.version -is [string] -and $source.version -ceq '0.5.15' -and
+    $source.sha256 -is [string] -and $source.sha256 -ceq $pin.sha256 -and
+    $pin.sha256 -cmatch '^[0-9a-f]{64}$' -and $pin.license_sha256 -cmatch '^[0-9a-f]{64}$' -and
+    $files.PSObject.Properties['tools/upi/upi.exe'].Name -ceq 'tools/upi/upi.exe' -and
+    $files.PSObject.Properties['tools/upi/LICENSE.txt'].Name -ceq 'tools/upi/LICENSE.txt' -and
+    $files.'tools/upi/upi.exe' -ceq $pin.sha256 -and $files.'tools/upi/LICENSE.txt' -ceq $pin.license_sha256 -and
+    -not $pm.PSObject.Properties['goose_scheduler'] -and -not $pm.PSObject.Properties['goose']
+  Result $upiOk 'Bundled microPi 0.5.15 provenance, executable and licence'
+  if (-not $upiOk) { throw 'Invalid microPi package' }
+}
+
+function Test-PackageFiles {
+  $listed = @{}
+  $bad = New-Object System.Collections.Generic.List[string]
+  foreach ($p in $files.PSObject.Properties) {
+    if ($p.Name -match '(^|/)\.{0,2}(/|$)|[:\\]' -or $p.Value -isnot [string] -or $p.Value -notmatch '^[a-f0-9]{64}$') {
+      $bad.Add("invalid entry $($p.Name)")
+      continue
+    }
+    $listed[$p.Name] = $true
+    $f = Join-Path $root ($p.Name -replace '/', '\')
+    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { $bad.Add("missing $($p.Name)"); continue }
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLowerInvariant() -ne $p.Value) { $bad.Add("changed $($p.Name)") }
+  }
+  foreach ($receipt in $receipts) {
+    if (-not $listed.ContainsKey($receipt)) { $bad.Add("missing component receipt $receipt") }
+  }
+  $misplaced = @()
+  foreach ($f in (Get-ChildItem -LiteralPath $root -Recurse -File -Force)) {
+    $rel = $f.FullName.Substring($root.Length + 1).Replace('\', '/')
+    if ($rel -match '(^|/)rad-(kbench|yaml|schemas)(\.(exe|pdb|map))?$|\.rkb$') {
+      $bad.Add("developer file in ZIP: $rel")
+    }
+    if ($serverEdition -and $rel -match $fullOnlyPath) {
+      $bad.Add("Full-only file in Server: $rel")
+    }
+    if ($rel -match '^(tools/goose/|dashboard/goose)' -or
+        ($rel -match '^tools/upi/' -and $rel -cnotin 'tools/upi/upi.exe', 'tools/upi/LICENSE.txt')) {
+      $bad.Add("unexpected Desktop file $rel")
+    }
+    if ($rel -like 'components/*' -and $rel -cnotin $receipts) {
+      $bad.Add("unexpected component file $rel")
+    }
+    if ($rel -ne 'MANIFEST.json' -and -not $listed.ContainsKey($rel)) { $bad.Add("unlisted $rel") }
+    $retired = $f.Name -in 'qwen4exp_gguf.dll', 'ggufimport.dll', 'q4g_kernels.dll', 'q4g_ref.dll', 'q4g_stub.dll' -or
+               $rel -match '^(share/radiance-(gguf|q4g)/|tools/gguf-coder/|share/doc/radiance/third_party/gguf-on-radiance\.)' -or
+               $rel -in 'docs/GGUF-CODER.md', 'profiles/flashnext-coder-gguf-1card.yaml'
+    if ($retired -or ($f.Extension -eq '.dll' -and ($f.Name -in $providerNames -or $rel -match '^share/radiance-ktq/') -and
+        $rel -cnotin $providerFiles)) { $misplaced += $rel }
+  }
+  Result ($misplaced.Count -eq 0) "KTQ DLLs in their expected home and no retired payloads$(if ($misplaced.Count) { ': ' + ($misplaced -join ', ') })"
+  Result ($listed.Count -gt 0 -and $bad.Count -eq 0) ("MANIFEST.json: $($listed.Count) files, each hash matches" +
+                                                      $(if ($bad.Count) { "; " + (($bad | Select-Object -First 5) -join ', ') } else { '' }))
+  if (-not $listed.Count -or $bad.Count -or $misplaced.Count) { throw 'Package integrity check failed' }
+}
+Test-PackageFiles
+
 if ($lack.Count -eq 0) {
   $python = Join-Path $root 'runtime\python\python.exe'
   $probe = Invoke-Minimal $python @('-E', '-s', '-B', '-c', 'import ctypes,http.server,sqlite3,ssl; print("private runtime ready")')
   Result ($probe.code -eq 0 -and $probe.out -match 'private runtime ready') "private Python imports its standard library and DLLs ($($probe.out.Trim()))"
-  $bench = Invoke-Minimal $python @('-I', '-B', '-c', 'import betterbench,numpy; numpy.linalg.svd(numpy.eye(2)); print(betterbench.__version__, numpy.__version__)')
-  Result ($bench.code -eq 0 -and $bench.out -match '^\s*26\.12\.2\.2\s+2\.5\.5\s*$') "bundled BetterBench and NumPy import under private Python ($($bench.out.Trim()))"
-  $tekken = Invoke-Minimal $python @('-I', '-B', (Join-Path $root 'libexec\brilliance\tekken_to_hf.py'), '--help')
-  Result ($tekken.code -eq 0 -and $tekken.out -match 'tekken\.json') 'tekken_to_hf.py runs under private Python (--help)'
-}
-$manifest = Join-Path $root 'MANIFEST.json'
-if (Test-Path -LiteralPath $manifest) {
-  $inventory = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
-  $files = $inventory.files
-  $pins = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'accepted-vendor-paths.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-  $gooseAcpPin = $pins.'Goose ACP 1.62.0'.'tools/goose/goose-acp.exe'
-  $source = $inventory.goose_scheduler
-  $launcherSize = (Get-Item -LiteralPath (Join-Path $root 'tools/goose/goose.exe')).Length
-  $gooseOk = $source.delivery -ceq 'bundled-acp' -and $source.runtime -ceq 'native-acp' -and
-    -not $source.PSObject.Properties['executable_sha256'] -and -not $source.PSObject.Properties['source'] -and
-    -not $source.PSObject.Properties['archive'] -and -not $source.PSObject.Properties['archive_sha256'] -and
-    $files.'tools/goose/goose.exe' -ceq $source.launcher_sha256 -and $source.launcher_sha256 -match '^[0-9a-f]{64}$' -and
-    $launcherSize -gt 0 -and $launcherSize -lt 1MB -and
-    -not $files.PSObject.Properties['dashboard/goose_cli.py'] -and
-    $files.'tools/goose/goose-acp.exe' -ceq $gooseAcpPin.sha256 -and
-    $files.'tools/goose/LICENSE.txt' -ceq '44459b86c2e96fdbfd8a6b5c33d30d4b04b5293fcb2ec96fe4dcc4e0f90b8962'
-  foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
-    $gooseOk = $gooseOk -and $files."tools/goose/$dll" -and $files."tools/goose/$dll" -ceq $files."bin/$dll"
+  if (-not $serverEdition) {
+    $bench = Invoke-Minimal $python @('-I', '-B', '-c', 'import betterbench,numpy; numpy.linalg.svd(numpy.eye(2)); print(betterbench.__version__, numpy.__version__)')
+    Result ($bench.code -eq 0 -and $bench.out -match '^\s*26\.12\.2\.2\s+2\.5\.5\s*$') "bundled BetterBench and NumPy import under private Python ($($bench.out.Trim()))"
+    $tekken = Invoke-Minimal $python @('-I', '-B', (Join-Path $root 'libexec\brilliance\tekken_to_hf.py'), '--help')
+    Result ($tekken.code -eq 0 -and $tekken.out -match 'tekken\.json') 'tekken_to_hf.py runs under private Python (--help)'
   }
-  Result $gooseOk 'Bundled ACP Goose runtime, compatibility launcher, license and app-local CRT'
-  $listed = @{}
-  $bad = New-Object System.Collections.Generic.List[string]
-  foreach ($p in $files.PSObject.Properties) {
-    $listed[$p.Name] = $true
-    $f = Join-Path $root ($p.Name -replace '/', '\')
-    if (-not (Test-Path -LiteralPath $f)) { $bad.Add("missing $($p.Name)"); continue }
-    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLowerInvariant() -ne $p.Value) { $bad.Add("changed $($p.Name)") }
-  }
-  foreach ($f in (Get-ChildItem -LiteralPath $root -Recurse -File)) {
-    $rel = $f.FullName.Substring($root.Length + 1).Replace('\', '/')
-    if ($rel -ne 'MANIFEST.json' -and -not $listed.ContainsKey($rel)) { $bad.Add("unlisted $rel") }
-  }
-  Result ($listed.Count -gt 0 -and $bad.Count -eq 0) ("MANIFEST.json: $($listed.Count) files, each hash matches" +
-                                                      $(if ($bad.Count) { "; " + (($bad | Select-Object -First 5) -join ', ') } else { '' }))
 }
 
 # 2. the model under a non-ASCII name (a hard link: same volume, no copy). When the model is on
@@ -289,7 +396,8 @@ if (Test-Path -LiteralPath $manifest) {
 # it; a directory junction with a non-ASCII name to the model's folder does, with no copy and no
 # administrator rights, and the model is then reached through that non-ASCII path. Cleanup removes
 # the junction as a link only, never the model through it.
-$link = Join-Path $dir 'modèle 模型.rad'
+$modelName = 'mod{0}le {1}{2}' -f [char]0xe8, [char]0x6a21, [char]0x578b
+$link = Join-Path $dir "$modelName.rad"
 $junction = $null
 $sameVolume = ([IO.Path]::GetPathRoot((Resolve-Path $dir).Path) -eq [IO.Path]::GetPathRoot($Model))
 if ($sameVolume) {
@@ -301,7 +409,7 @@ if ($sameVolume) {
     $link = $Model
   }
 } else {
-  $junction = Join-Path $dir 'modèles 模型'
+  $junction = Join-Path $dir $modelName
   try {
     New-Item -ItemType Junction -Path $junction -Target (Split-Path -Parent $Model) -ErrorAction Stop | Out-Null
     $link = Join-Path $junction (Split-Path -Leaf $Model)
@@ -322,11 +430,11 @@ $r = Invoke-Minimal $exe @('--help')
 Result ($r.code -eq 0 -and $r.out.Length -gt 200) "radiance --help in a minimal environment ($($r.out.Length) chars)"
 
 # 4. a CPU profile beside the model, and --check
-$yaml = Join-Path $dir 'cpu ü.yaml'
+$yaml = Join-Path $dir ('cpu {0}.yaml' -f [char]0xfc)
 $m = $link -replace '\\', '/'
 $kline = if ($Kernels) { "`n  kernels: $Kernels" } else { '' }
 @"
-# package-check: MiniCPM5-2B on the CPU, every GPU hidden; the server block is serve.ps1's.
+# package-check: MiniCPM5-2B on the CPU, every GPU hidden; the manager supplies the server block.
 server:
   host: 127.0.0.1
   port: $Port$kline
@@ -340,10 +448,7 @@ models:
 "@ | Set-Content -Encoding UTF8 $yaml
 $r = Invoke-Minimal $exe @('--config', $yaml, '--check') @{ HIP_VISIBLE_DEVICES = '-1' }
 Result ($r.code -eq 0) "radiance --config '$yaml' --check (exit $($r.code))"
-$ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-$check = '& (Join-Path $env:BRILLIANCE_CHECK_ROOT "Brilliance Server.cmd") $env:BRILLIANCE_CHECK_PROFILE -Cpu -Check; exit $LASTEXITCODE'
-$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($check))
-$r = Invoke-Minimal $ps @('-NoProfile', '-EncodedCommand', $encoded) @{
+$r = Invoke-Minimal "$env:SystemRoot\System32\cmd.exe" @() @{
   HIP_VISIBLE_DEVICES = '-1'; BRILLIANCE_CHECK_ROOT = $root; BRILLIANCE_CHECK_PROFILE = $yaml
 }
 Result ($r.code -eq 0) "Brilliance Server.cmd forwards the non-ASCII profile and -Cpu -Check (exit $($r.code))"
@@ -355,15 +460,16 @@ if ($NoServe) {
   exit $(if ($fails) { 1 } else { 0 })
 }
 
-# 5. serve on the CPU, on every interface, no key
-$log = Join-Path $dir 'serve ü.log'
-$serve = Join-Path $root 'serve.ps1'
-$r = Invoke-Minimal $ps @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $serve, $yaml, '-Cpu', '-Listen', '127.0.0.1',
+# 5. serve on the CPU, on loopback, no key
+$log = Join-Path $dir ('serve {0}.log' -f [char]0xfc)
+$python = Join-Path $root 'runtime\python\python.exe'
+$manager = Join-Path $root 'engine\manage.py'
+$r = Invoke-Minimal $python @('-I', '-B', $manager, 'serve', $yaml, '-Cpu', '-Listen', '127.0.0.1',
                           '-Port', "$Port", '-ApiKey', 'off', '-Background', '-Log', $log) @{ HIP_VISIBLE_DEVICES = '-1' }
 $serverPid = 0
 $pidLine = ($r.out -split "`r?`n" | Where-Object { $_ -match '^\s*\d+\s*$' } | Select-Object -Last 1)
 if ($pidLine) { $serverPid = [int]$pidLine.Trim() }
-Result ($serverPid -gt 0) "serve.ps1 -Cpu -Listen 127.0.0.1 -Port $Port -ApiKey off -Background (pid $serverPid)"
+Result ($serverPid -gt 0 -and $r.code -eq 0 -and $r.stdout.Trim() -ceq "$serverPid") "manage.py serve -Cpu -Listen 127.0.0.1 -Port $Port -ApiKey off -Background (pid $serverPid)"
 if (-not $serverPid) { Write-Host $r.out }
 $deadline = (Get-Date).AddSeconds(180)
 $up = $false
@@ -406,6 +512,5 @@ if ($serverPid) {
 Remove-ModelLink
 
 Write-Host ""
-Write-Host "From another machine on the network: curl http://${lan}:$Port/health (proves the firewall rule)."
 Write-Host $(if ($fails) { "$fails check(s) FAILED" } else { 'every check passed' })
 exit $(if ($fails) { 1 } else { 0 })

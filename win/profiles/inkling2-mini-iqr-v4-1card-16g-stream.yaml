@@ -1,0 +1,28 @@
+# Brilliance profile: opt-in expert streaming for inkling2-mini-iqr-v4-1card-16g.yaml
+# Reduce the pinned pool from 6,144 to 2,048 MiB, including staging.
+# Budget up to 6 GiB of ordinary RAM for routed experts beyond VRAM and the pool.
+# Copying experts on demand can slow decoding.
+# The original .rad file supplies any missing experts. File reads can be much slower.
+# Keep the 14 GiB card budget and both slots. Checkpoint storage uses additional pins.
+# brilliance-fetch: StillDeadcode/inkling-2-mini-iq4r-v4 e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e inkling-2-mini-iq4r-v4.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-memory-mib: 14336
+models:
+  inkling2-mini:
+    model: D:/models/hf/StillDeadcode/inkling-2-mini-iq4r-v4/inkling-2-mini-iq4r-v4.rad
+    tp: 1
+    max-num-seqs: 2
+    placement: expert_tiered
+    host-pool-mib: 2048
+    weights-disk-tier: true
+    expert-ram-mib: 6144
+    max-model-len: 32768
+    kv-cache-dtype: i8
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    draft-hybrid: off
+    checkpoint-draft-window: true
+    chat-template-kwargs: {"reasoning_effort": "none"}

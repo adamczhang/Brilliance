@@ -366,7 +366,7 @@ void test_placement() {
         }
         embed_eblock_fini(inst);
     }
-    const RadParam bad[] = { RAD_STR("option.engram-placement", "vram") };
+    const RadParam bad[] = { RAD_STR("option.engram-placement", "bogus") };
     void* inst = nullptr;
     EB_CHECK(embed_eblock_init(bad, 1, 0, 1, &inst) == RAD_E_INVAL && !inst);
     ::munmap(map, len);
@@ -407,6 +407,64 @@ void test_hooks() {
     EB_CHECK(~c == 0xE3069283u);
 }
 
+void test_avx2_vs_scalar() {
+    using namespace ktq_eblock;
+    for (u32 W : { 48u, 64u, 96u, 128u, 256u, 512u }) {
+        const u32 nblk = 3, rows = nblk * KTQ_EBLOCK_ROWS;
+        std::vector<u16> src((size_t)rows * W);
+        uint32_t st = 0x1234567u + W;
+        for (u16& v : src) {
+            st = st * 1664525u + 1013904223u;
+            const u32 r = st >> 8;
+            const u8 e = (u8)((r % 13 == 0) ? (r >> 5) : 120 + (r % 8));
+            v = u16(((r & 0x80) << 8) | (r & 0x7f) | ((u32)e << 7));
+        }
+        u64 hist[256] = {};
+        for (u16 v : src) ++hist[v >> 7];
+        u8 tab[12];
+        choose_tab(hist, tab);
+        Header h;
+        h.width = W;
+        std::memcpy(h.tab, tab, 12);
+        h.rows = rows;
+        h.rows_done = rows;
+        h.exceptions = 0;
+        h.exc_cap = 1024;
+        u8 hdr[KTQ_EBLOCK_HEADER_BYTES];
+        header_write(h, hdr);
+        Header rh;
+        EB_CHECK(header_read(hdr, &rh) == RAD_OK);
+        const Geom g = geom_of(W, KTQ_EBLOCK_ROWS, tab);
+        const engram::Ranks rk(g);
+        std::vector<u8> codes((size_t)rows * ktq_eblock_row_bytes(W), 0);
+        std::vector<u8> exc((size_t)h.exc_cap * (W + 4), 0);
+        for (u32 b = 0; b < nblk; ++b) {
+            u8* blk = codes.data() + (size_t)b * KTQ_EBLOCK_ROWS * ktq_eblock_row_bytes(W);
+            (void)engram::pack_block(g, rk, src.data() + (size_t)b * KTQ_EBLOCK_ROWS * W,
+                                     KTQ_EBLOCK_ROWS, blk);
+            seal_block(blk, (u64)KTQ_EBLOCK_ROWS * ktq_eblock_row_bytes(W));
+        }
+        Table t(rh, codes.data(), exc.data(), rows);
+        for (u32 r = 0; r < rows; ++r) {
+            EB_CHECK(t.block_ok(r / KTQ_EBLOCK_ROWS));
+            const u32 i = r % KTQ_EBLOCK_ROWS;
+            const u8* blk = t.block(r / KTQ_EBLOCK_ROWS);
+            const bool is_exc = !blk[engram::dir_offset(t.geom(r / KTQ_EBLOCK_ROWS)) + i];
+            u16 got[KTQ_EBLOCK_MAX_WIDTH] = {}, want[KTQ_EBLOCK_MAX_WIDTH] = {};
+            const bool ok_avx = t.row(r, got);
+            const bool ok_scalar =
+                engram::decode_row(t.geom(r / KTQ_EBLOCK_ROWS), blk, i, nullptr, 0, want);
+            if (is_exc) {
+                EB_CHECK(!ok_avx && !ok_scalar);
+                continue;
+            }
+            EB_CHECK(ok_avx && ok_scalar);
+            EB_CHECK(std::memcmp(got, want, W * 2) == 0);
+            EB_CHECK(std::memcmp(got, src.data() + (size_t)r * W, W * 2) == 0);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -420,6 +478,7 @@ int main() {
     test_quantiser();
     test_placement();
     test_hooks();
+    test_avx2_vs_scalar();
     std::printf("embed_eblock_test: all checks passed\n");
     return 0;
 }

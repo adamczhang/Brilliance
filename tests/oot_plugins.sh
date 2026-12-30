@@ -95,20 +95,26 @@ if [ -n "$WIN" ]; then
   sdk_dir=$(cat "$W/sdk/sdk-dir.txt")
   mkdir -p "$W/vanilla"
   if cmake -S "$S/tests/oot_sdk" -B "$W/sdk" -G "$GEN" -DSDK_PREFIX="$W/vanilla" > "$W/logs/stale-sdk.log" 2>&1 ||
-     ! grep -q 'Expected Brilliance SDK ABI 2 (Radiance 53)' "$W/logs/stale-sdk.log"; then
+     ! grep -q 'Expected Brilliance SDK ABI 2 (Radiance 54)' "$W/logs/stale-sdk.log"; then
     fail "cached radiance_DIR outside the requested prefix was accepted"
   fi
+  # Keep the current version file so find_package reaches the SDK identity checks even
+  # when a mixed install pairs it with a stale radiance-config.cmake.
   cp "$sdk_dir/radiance-config-version.cmake" "$W/vanilla/"
-  echo 'set(RADIANCE_ABI_VERSION 53)' > "$W/vanilla/radiance-config.cmake"
-  if cmake -S "$S/tests/oot_sdk" -B "$W/bad-sdk" -G "$GEN" -DSDK_PREFIX="$W/vanilla" > "$W/logs/bad-sdk.log" 2>&1 ||
-     ! grep -q 'Expected Brilliance SDK ABI 2 (Radiance 53)' "$W/logs/bad-sdk.log"; then
-    fail "vanilla Radiance 53 prefix did not trigger Brilliance SDK refusal"
-  fi
+  for mismatch in vanilla baseline epoch; do
+    case "$mismatch" in
+      vanilla) echo 'set(RADIANCE_ABI_VERSION 54)' ;;
+      baseline) printf '%s\n' 'set(BRILLIANCE_WINDOWS_SDK ON)' 'set(BRILLIANCE_PLUGIN_ABI_VERSION 2)' 'set(RADIANCE_ABI_VERSION 53)' ;;
+      epoch) printf '%s\n' 'set(BRILLIANCE_WINDOWS_SDK ON)' 'set(BRILLIANCE_PLUGIN_ABI_VERSION 1)' 'set(RADIANCE_ABI_VERSION 54)' ;;
+    esac > "$W/vanilla/radiance-config.cmake"
+    if cmake -S "$S/tests/oot_sdk" -B "$W/bad-sdk" -G "$GEN" -DSDK_PREFIX="$W/vanilla" > "$W/logs/bad-sdk-$mismatch.log" 2>&1 ||
+       ! grep -q 'Expected Brilliance SDK ABI 2 (Radiance 54)' "$W/logs/bad-sdk-$mismatch.log"; then
+      fail "SDK mismatch ($mismatch) did not trigger Brilliance SDK refusal"
+    fi
+  done
 fi
 
-# The libraries have many sources and build one at a time at the build's full width. An
-# architecture or a bundled plugin is one or two large translation units, which no -j speeds up, and
-# there are dozens of them: those are built several at a time (`small`, below).
+# Give multi-source libraries more compile jobs than the small architectures in the pool below.
 dirs="libref libquant"
 [ -d "$S/libavx" ] && [ -f "$B/radiance_home/kernels/libavx.$SO" ] && dirs="$dirs libavx"
 # The device libraries: built out of tree only with the tree's HIP compiler, and left out of every
@@ -151,10 +157,6 @@ for d in "$S"/arch/*/ "$S"/plugin/*/; do
       continue ;;
     # The KTQ bundle (radiance-ktq, plugin/ktq: named for the project, not a plugin) makes ktqi,
     # qwen4_ktq and bailing_ktq. A host build makes qwen4_ktq, where ktqi itself is absent.
-    # Install the two stock GGUF plugins together. The device DLL goes
-    # into a sibling home and is compared separately below.
-    "$S"/plugin/gguf-on-radiance/)
-      in_tree_home qwen4exp_gguf || continue ;;
     "$S"/plugin/ktq/)
       in_tree_home ktqi || in_tree_home qwen4_ktq || continue ;;
     "$S"/plugin/*)
@@ -211,10 +213,10 @@ install_one() {   # install_one DIR
   run "$W/logs/$n.install.log" cmake --install "$W/b/$n" --prefix "$W/i"
 }
 # Brilliance: every out-of-tree build runs in one rolling pool, heaviest first, and the installs
-# follow in upstream's order. Upstream builds the libraries one at a time, the small ones in batches
-# that each wait for their slowest member, then the device libraries one at a time. A few single
-# translation units take minutes on their own (q4g_kernels.hip about 8-10, r4d_ds41_ggml.hip about
-# 8, r4d_hc_bf16.hip about 2 in each of the ERNIE-5.5 and Qwen4 homes), so the HIP tree's run sat at
+# follow in upstream's order. Upstream's separate pools cannot overlap a heavy device compile
+# with the small plugins or our separate homes. A few translation units take minutes on their
+# own (r4d_ds41_ggml.hip about 8,
+# r4d_hc_bf16.hip about 2 in each of the ERNIE-5.5 and Qwen4 homes), so the HIP tree's run sat at
 # 7-16% CPU for over 40 minutes on the Windows build host (2026-12-20). No build reads another's output: each needs only
 # the installed package. The pool starts each build as soon as its compile jobs fit OOT_JOBS
 # (default one and a half times the build's width): the libraries, device libraries and separate
@@ -322,15 +324,6 @@ for so in "$H"/kernels/*.$SO; do
     fail "$n declares a different vocabulary out of tree (diff $W/schemas.*.$n.txt)"
 done
 say "2. same schemas"
-
-if [ -n "$HIPC" ] && [ -f "$B/radiance_home_q4g/kernels/q4g_kernels.$SO" ]; then
-  q4g="kernels/q4g_kernels.$SO"
-  [ "$(sets "$H-q4g")" = "$q4g" ] || fail "unexpected standalone Qwen GGUF home"
-  "$B/bin/rad-schemas" "$B/radiance_home_q4g/$q4g" > "$W/schemas.tree.q4g.txt"
-  "$B/bin/rad-schemas" "$H-q4g/$q4g" > "$W/schemas.oot.q4g.txt"
-  cmp -s "$W/schemas.tree.q4g.txt" "$W/schemas.oot.q4g.txt" ||
-    fail "q4g_kernels declares a different vocabulary out of tree"
-fi
 
 # Brilliance: libr4d_ernie55 (plugin/ernie55, RadianceErnie55's ERNIE-5.5 library) ships in a plugin home of its
 # own (radiance_home_ernie55 in the tree, share/radiance-ernie55 in a package), never in the stock one compared
@@ -456,7 +449,7 @@ if [ -n "$HIPC" ]; then
   fatbin() {   # fatbin OBJ -- its fat binary into $W/co/fb; false for a source with no kernels
     "$L/llvm-objcopy" --dump-section .hip_fatbin="$W/co/fb" "$1" /dev/null 2>/dev/null
   }
-  # Brilliance: upstream's descriptors(), unchanged but for its name. descriptors() below gives the
+  # Brilliance: the original per-descriptor loop from Radiance 2.13. descriptors() below gives the
   # same text and blanks the same bytes with a fixed number of processes an object; this one is
   # kept to check that on the first object of each library that has descriptors (crosscheck).
   descriptors_each() {   # descriptors_each CO RODATA -- each descriptor by name; blanks it in RODATA
@@ -481,11 +474,11 @@ if [ -n "$HIPC" ]; then
     [ $# -eq 4 ] || return 0
     base=$((0x$3)); foff=$((0x$4))
     # Brilliance: one od for all of an object's descriptors, cut apart by one awk, and one dd per
-    # run of adjacent descriptors, where upstream spawns three od, three tr and a dd for each one.
+    # run of adjacent descriptors, where the original loop spawns three od, three tr and a dd for each one.
     # Git for Windows' sh takes tens of milliseconds to start a process, and the device libraries
-    # hold over 13,000 descriptors: upstream's loop took about 0.2 s a descriptor there, an hour
+    # hold over 13,000 descriptors: the original loop took about 0.2 s a descriptor there, an hour
     # and a half a HIP tree (2026-12-20). The fields, their order, the text and the blanked bytes
-    # are upstream's.
+    # match the original loop.
     "$L/llvm-readelf" -sW "$1" | awk '$4 == "OBJECT" && $8 ~ /\.kd$/ { print $2, $3, $8 }' |
       sort -u -k3 > "$W/co/kd"
     klo=; khi=0
@@ -521,7 +514,7 @@ if [ -n "$HIPC" ]; then
           dd if=/dev/zero of="$2" bs=1 seek="$f1" count="$f2" conv=notrunc 2>/dev/null
           continue
         fi
-        # The entry's offset is a signed 64-bit word (upstream's od -t d8), here in big-endian hex.
+        # The entry's offset is a signed 64-bit word (the original od -t d8), here in big-endian hex.
         keh=$((0x${f4%????????})); kel=$((0x${f4#????????}))
         if [ "$keh" -ge 2147483648 ]; then
           ke=$((-((4294967295 - keh) * 4294967296 + (4294967295 - kel) + 1)))
@@ -544,7 +537,7 @@ if [ -n "$HIPC" ]; then
     descriptors "$W/co/co" "$W/co/.rodata" | cksum
     cksum < "$W/co/.rodata"
   }
-  crosscheck() {   # crosscheck OBJ TARGET -- Brilliance: descriptors() against upstream's loop on that
+  crosscheck() {   # crosscheck OBJ TARGET -- Brilliance: descriptors() against the original loop on that
                    # code object, text and blanked bytes; prints how many descriptors it holds
     fatbin "$1"
     "$L/clang-offload-bundler" --type=o --input="$W/co/fb" --unbundle --targets="$2" \
@@ -587,7 +580,7 @@ if [ -n "$HIPC" ]; then
       for t in $("$L/clang-offload-bundler" --type=o --input="$W/co/fb" --list | grep -v '^host-'); do
         if [ -z "$xc" ]; then
           x=$(crosscheck "$o" "$t") ||
-            fail "$lib's $rel: descriptors() and upstream's loop disagree (cmp $W/co/x1.txt $W/co/x2.txt)"
+            fail "$lib's $rel: descriptors() and the original loop disagree (cmp $W/co/x1.txt $W/co/x2.txt)"
           [ "$x" -gt 0 ] && xc="$x descriptors in $rel"
         fi
         [ "$(code "$o" "$t")" = "$(code "$od/$orel" "$t")" ] ||
@@ -598,8 +591,8 @@ if [ -n "$HIPC" ]; then
 $(find "$td" -name "*.hip.$OBJ" | sort)
 FINDS
     say "5. $lib's device code is the tree's: $n code objects, the same instructions and descriptors"
-    # Brilliance: which object checked descriptors() against upstream's loop.
-    [ -z "$xc" ] || say "   descriptors() matches upstream's loop on $xc"
+    # Brilliance: which object checked descriptors() against the original loop.
+    [ -z "$xc" ] || say "   descriptors() matches the original loop on $xc"
   done
 fi
 say "PASS"

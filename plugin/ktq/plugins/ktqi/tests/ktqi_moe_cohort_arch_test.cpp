@@ -420,6 +420,171 @@ void test_dflash2_on_wire_op_rr_ext_width() {
     std::printf("  -> OK\n");
 }
 
+void test_cub_and_mixed_mad_cub_moe_cohorts() {
+    std::printf("[TEST] Pure cub and mixed mad(gate_up)+cub(down) MoE cohorts (Issue #509)...\n");
+    const int64_t D = 512, F_full = 256;
+
+    /* 1. Pure cub single cohort (K4.5 / K5.75): h_rot == 1, op_dn_gather declared with codebook=cub. */
+    {
+        RadBuilder b{};
+        for (int e = 0; e < 4; ++e) {
+            RadEncoding egu{}, edn{};
+            assert(ktqi_encoding_make(72, KTQI_CB_CUB, 1, 2 * F_full, D, &egu) == RAD_OK);
+            assert(ktqi_encoding_make(92, KTQI_CB_CUB, 0, D, F_full, &edn) == RAD_OK);
+            b.encs.push_back({ "blk.0.ffn_gate_up_exps." + std::to_string(e) + ".weight", egu });
+            b.encs.push_back({ "blk.0.ffn_down_exps." + std::to_string(e) + ".weight", edn });
+        }
+        Names nm;
+        Geom g{};
+        g.n_embd = D; g.n_ff_all = F_full; g.max_tok = 96;
+        g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.w_bf16 = true;
+        g.world = 1; g.rank = 0; g.eps = 1e-6;
+        MoeQKTQ::Src src{};
+        src.cfg.n_expert = 4; src.cfg.n_expert_all = 4; src.cfg.top_k = 2;
+        src.cfg.n_ff_exp = F_full; src.cfg.rows = 96; src.cfg.no_reduce = 1;
+        src.norm = "blk.0.ffn_norm.weight";
+        src.router = "blk.0.ffn_gate_inp.weight";
+        src.experts_gate_up = "blk.0.experts.gate_up_proj";
+        src.experts_down = "blk.0.experts.down_proj";
+        assert(MoeQKTQ::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
+        MoeQKTQ::Wire w = make_moe_wire(&b, g, src.cfg);
+        MoeQKTQ moe{};
+        assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        assert(moe.ktq_bank.cohorts.size() == 1);
+        assert(std::strcmp(moe.ktq_bank.cohorts[0].cb[0], "cub") == 0);
+        assert(std::strcmp(moe.ktq_bank.cohorts[0].cb[1], "cub") == 0);
+        assert(moe.ktq_bank.cohorts[0].h_rot == 1);
+        moe.declare_ktqi_down_gather(&b);
+        assert(moe.op_dn_gather != 0);
+        const rad_fake::RecOp* ro_dng = b.op_of(moe.op_dn_gather);
+        assert(ro_dng && ro_dng->op == "moe_ktq_down_gather" && ro_dng->optional);
+        assert(rad_fake::pstr(ro_dng, "codebook") == "cub");
+        assert(rad_fake::pint(ro_dng, "h_rot") == 1);
+        auto k = rad_fake::kit(b, { 8 }, {});
+        RadCtx ctx{};
+        ctx.b = &b; ctx.batch = &k->b; ctx.rank = 0; ctx.world = 1;
+        moe.step(&ctx, &k->b);
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &ctx })) == 0);
+        auto k_pf = rad_fake::kit(b, {}, { 80 });
+        RadCtx ctx_pf{};
+        ctx_pf.b = &b; ctx_pf.batch = &k_pf->b; ctx_pf.rank = 0; ctx_pf.world = 1;
+        moe.step(&ctx_pf, &k_pf->b);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, ctx_pf), "moe_ktq_down_gather") == 1);
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &ctx_pf })) == 0);
+    }
+
+    /* 1b. Mixed single cohort mad(gate_up)+cub(down): op_dn_gather declares codebook=cub and h_rot == 0. */
+    {
+        RadBuilder b{};
+        for (int e = 0; e < 4; ++e) {
+            RadEncoding egu{}, edn{};
+            assert(ktqi_encoding_make(56, KTQI_CB_MAD, 1, 2 * F_full, D, &egu) == RAD_OK);
+            assert(ktqi_encoding_make(84, KTQI_CB_CUB, 0, D, F_full, &edn) == RAD_OK);
+            b.encs.push_back({ "blk.0.ffn_gate_up_exps." + std::to_string(e) + ".weight", egu });
+            b.encs.push_back({ "blk.0.ffn_down_exps." + std::to_string(e) + ".weight", edn });
+        }
+        Names nm;
+        Geom g{};
+        g.n_embd = D; g.n_ff_all = F_full; g.max_tok = 96;
+        g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.w_bf16 = true;
+        g.world = 1; g.rank = 0; g.eps = 1e-6;
+        MoeQKTQ::Src src{};
+        src.cfg.n_expert = 4; src.cfg.n_expert_all = 4; src.cfg.top_k = 2;
+        src.cfg.n_ff_exp = F_full; src.cfg.rows = 96; src.cfg.no_reduce = 1;
+        src.norm = "blk.0.ffn_norm.weight";
+        src.router = "blk.0.ffn_gate_inp.weight";
+        src.experts_gate_up = "blk.0.experts.gate_up_proj";
+        src.experts_down = "blk.0.experts.down_proj";
+        assert(MoeQKTQ::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
+        MoeQKTQ::Wire w = make_moe_wire(&b, g, src.cfg);
+        MoeQKTQ moe{};
+        assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        assert(moe.ktq_bank.cohorts.size() == 1);
+        assert(moe.ktq_bank.cohorts[0].h_rot == 0);
+        /* #655: rad_decl_op() must keep dn[1] in weights[] for schema WTAB alignment even when h_rot == 0. */
+        const rad_fake::RecOp* ro_gu_mix = b.op_of(moe.ktq_bank.cohorts[0].op_gu);
+        assert(ro_gu_mix != nullptr && ro_gu_mix->w.size() == (size_t)(5 * 4));
+        moe.declare_ktqi_down_gather(&b);
+        assert(moe.op_dn_gather != 0);
+        const rad_fake::RecOp* ro_dng = b.op_of(moe.op_dn_gather);
+        assert(ro_dng && rad_fake::pstr(ro_dng, "codebook") == "cub");
+        assert(rad_fake::pint(ro_dng, "h_rot") == 0);
+        auto k_pf = rad_fake::kit(b, {}, { 80 });
+        RadCtx ctx_pf{};
+        ctx_pf.b = &b; ctx_pf.batch = &k_pf->b; ctx_pf.rank = 0; ctx_pf.world = 1;
+        moe.step(&ctx_pf, &k_pf->b);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, ctx_pf), "moe_ktq_down_gather") == 1);
+        /* issue() must still omit dn_suh (RAD_NONE) when h_rot == 0. */
+        const KtqiMoePos* pgu_mix = ktqi_moe_positions(KTQI_MOE_GATE_UP);
+        int saw_gu_mix = 0;
+        for (const RecIssue& io : ctx_pf.issues) {
+            if (io.op == moe.ktq_bank.cohorts[0].op_gu) {
+                ++saw_gu_mix;
+                for (int q = 0; q < 2; ++q)
+                    assert(io.opd[(size_t)pgu_mix->plane[q][KTQI_MP_DN_SUH]].kind == RAD_OPK_NONE);
+            }
+        }
+        assert(saw_gu_mix == 1);
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &ctx_pf })) == 0);
+    }
+
+    /* 2. Mixed mad gate_up (K3.5) + cub down (K5.25) alongside mad+mad cohort:
+     *    mixed cohort sets h_rot == 0 and omits dn_suh on op_gu so mad I8 prefill never writes a8g128 into f16 h. */
+    {
+        RadBuilder b{};
+        for (int e = 0; e < 4; ++e) {
+            const bool mixed = (e % 2) == 0;
+            RadEncoding egu{}, edn{};
+            assert(ktqi_encoding_make(56, KTQI_CB_MAD, 1, 2 * F_full, D, &egu) == RAD_OK);
+            assert(ktqi_encoding_make(mixed ? 84 : 64, mixed ? KTQI_CB_CUB : KTQI_CB_MAD, 0, D, F_full, &edn) == RAD_OK);
+            b.encs.push_back({ "blk.0.ffn_gate_up_exps." + std::to_string(e) + ".weight", egu });
+            b.encs.push_back({ "blk.0.ffn_down_exps." + std::to_string(e) + ".weight", edn });
+        }
+        Names nm;
+        Geom g{};
+        g.n_embd = D; g.n_ff_all = F_full; g.max_tok = 32;
+        g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.w_bf16 = true;
+        g.world = 1; g.rank = 0; g.eps = 1e-6;
+        MoeQKTQ::Src src{};
+        src.cfg.n_expert = 4; src.cfg.n_expert_all = 4; src.cfg.top_k = 2;
+        src.cfg.n_ff_exp = F_full; src.cfg.rows = 32; src.cfg.no_reduce = 1;
+        src.norm = "blk.0.ffn_norm.weight";
+        src.router = "blk.0.ffn_gate_inp.weight";
+        src.experts_gate_up = "blk.0.experts.gate_up_proj";
+        src.experts_down = "blk.0.experts.down_proj";
+        assert(MoeQKTQ::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
+        MoeQKTQ::Wire w = make_moe_wire(&b, g, src.cfg);
+        MoeQKTQ moe{};
+        assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        assert(moe.ktq_bank.cohorts.size() == 2);
+        assert(std::strcmp(moe.ktq_bank.cohorts[0].cb[0], "mad") == 0);
+        assert(std::strcmp(moe.ktq_bank.cohorts[0].cb[1], "cub") == 0);
+        assert(moe.ktq_bank.cohorts[0].h_rot == 0);
+        assert(std::strcmp(moe.ktq_bank.cohorts[1].cb[0], "mad") == 0);
+        assert(std::strcmp(moe.ktq_bank.cohorts[1].cb[1], "mad") == 0);
+        assert(moe.ktq_bank.cohorts[1].h_rot == 1);
+        /* #655: both h_rot == 0 and h_rot == 1 cohorts keep 5 tables per expert in rad_decl_op(). */
+        assert(b.op_of(moe.ktq_bank.cohorts[0].op_gu)->w.size() == (size_t)(5 * 2));
+        assert(b.op_of(moe.ktq_bank.cohorts[1].op_gu)->w.size() == (size_t)(5 * 2));
+        auto k = rad_fake::kit(b, { 8 }, {});
+        RadCtx ctx{};
+        ctx.b = &b; ctx.batch = &k->b; ctx.rank = 0; ctx.world = 1;
+        moe.step(&ctx, &k->b);
+        const KtqiMoePos* pgu2 = ktqi_moe_positions(KTQI_MOE_GATE_UP);
+        for (const RecIssue& io : ctx.issues) {
+            if (io.op == moe.ktq_bank.cohorts[0].op_gu) {
+                for (int q = 0; q < 2; ++q)
+                    assert(io.opd[(size_t)pgu2->plane[q][KTQI_MP_DN_SUH]].kind == RAD_OPK_NONE);
+            } else if (io.op == moe.ktq_bank.cohorts[1].op_gu) {
+                for (int q = 0; q < 2; ++q)
+                    assert(io.opd[(size_t)pgu2->plane[q][KTQI_MP_DN_SUH]].kind == RAD_OPK_WTAB);
+            }
+        }
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &ctx })) == 0);
+    }
+    std::printf("  -> OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -427,6 +592,7 @@ int main() {
     test_multirate_refusals_and_preordered_ids();
     test_gather_q8_and_dn_gather_threshold();
     test_dflash2_on_wire_op_rr_ext_width();
+    test_cub_and_mixed_mad_cub_moe_cohorts();
     std::printf("ALL KTQI MOE COHORT & DFLASH2 ARCH TESTS PASSED\n");
     return 0;
 }

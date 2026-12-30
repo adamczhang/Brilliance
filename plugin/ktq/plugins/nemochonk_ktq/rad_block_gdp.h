@@ -4,7 +4,7 @@
 // Derived from StillDeadcode/radiance#1394 (mistrallarge5), modified for KTQ and libr4d_nemochonk.
 /* rad_block_gdp.h: NemoChonk Gated DeltaProduct (GDP) linear-attention mixer over LinearQ.
  *
- * Mixer pipeline per `M` sublayer (32 sublayers in NemoChonk-Nano-95B-A7B-Preview):
+ * Mixer pipeline per `M` sublayer (32 sublayers in Nano-95B, 40 in Flash-422B):
  *   x               normed hidden state from the wide-residual reader
  *   [q | k | v | z] = [wq; wk; wv; wo_gate] x     fused LinearQ (`gdp_in`)
  *   [a | b]         = [w_decay; w_beta] x         BF16 GEMM (`gdp_ab`, 24 + 72 rows)
@@ -19,7 +19,7 @@
  *
  * Step execution and speculation:
  *   Steps run decode-first via batch_split(). Decode sequences run `ple_conv` plus `gdp_update`
- *   (or stock v2.11.0 22-operand fused `gdp_update` when group=128 and per-seq len <= 48).
+ *   (or stock 22-operand fused `gdp_update` when group=128 and per-seq len <= 48).
  *   Prefill sequences run `ple_conv` plus `gdp_chunk`. When max_spec > 0, `gdp_update` uses
  *   `state_form = "anchor"` so speculative verify windows replay cleanly from committed state.
  *   Tensor parallelism splits whole heads evenly across ranks.
@@ -27,6 +27,9 @@
 #ifndef RAD_BLOCK_GDP_H
 #define RAD_BLOCK_GDP_H
 
+#include <arch/rad_linear.h>
+#include <rad_gdp_anchor.h>
+#include "rad_nemo_trellis.h"
 #include "rad_ml5_linear.h"
 #include "rad_op_schemas.h"
 
@@ -38,17 +41,8 @@
 namespace rad {
 namespace arch {
 
-/* Records a GDP anchor head holds (abi/rad_gdp_anchor.h): 4 counts past, then records each of
- * `groups` * (8 + householder*head_k) + householder*head_v f32 elements, at most 16. */
-inline int64_t rad_gdp_anchor_tmax(int64_t head_k, int64_t head_v, int64_t householder) {
-    const int64_t groups = (head_v + 31) / 32;
-    const int64_t f = groups * (8 + householder * head_k) + householder * head_v;
-    const int64_t fit = f > 0 ? (head_v * head_k - 4) / f : 0;
-    return fit < 16 ? fit : 16;
-}
-
 struct GdpQ {
-    /* The release's geometry (params.json `gdp`, sec.1). Head counts are this rank's. */
+    /* The release's geometry (params.json `gdp`). Head counts are this rank's. */
     struct Config {
         int64_t n_head      = 0;    /* this rank's heads (24 / world) */
         int64_t n_head_all  = 0;    /* the checkpoint's (24) */
@@ -56,9 +50,9 @@ struct GdpQ {
         int64_t head_v      = 64;   /* v_head_dim */
         int64_t householder = 3;    /* num_householder */
         int64_t conv_width  = 4;    /* conv_kernel_size */
-        int64_t chunk       = 64;   /* gdp_chunk's block, in steps (FLA's BT, sec.7) */
-        double  norm_eps          = 1e-5;      /* o_norm's eps (norm_eps, sec.1) */
-        double  l2_eps            = 1e-6;      /* q/k L2 eps, inside the root (sec.4) */
+        int64_t chunk       = 64;   /* gdp_chunk's block, in steps (FLA's BT) */
+        double  norm_eps          = 1e-5;      /* o_norm's eps (norm_eps) */
+        double  l2_eps            = 1e-6;      /* q/k L2 eps, inside the root */
         double  decay_lower_bound = -INFINITY; /* gdp.decay.lower_bound (-20.0 on Flash, -inf on Nano) */
 
         int64_t q_dim()    const { return n_head * head_k; }
@@ -79,9 +73,11 @@ struct GdpQ {
         rad_buf core = 0;   /* [max_tok, z_dim]      the recurrence's output o */
         ActQ    o{};        /* [max_tok, z_dim]      the gated norm's output, wo's input */
         rad_buf out  = 0;   /* [max_tok, n_embd]     wo's output (this rank's partial sum) */
+        rad::ktq::KtqAqBuf*     aq = nullptr;
+        rad::ktq::KtqNtPrepBuf* nt_prep = nullptr;
     };
 
-    /* Checkpoint names, Mistral-native (`layers.N.attention.*`, sec.2). */
+    /* Checkpoint names, Mistral-native (`layers.N.attention.*`). */
     struct Src {
         const char *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo_gate = nullptr;
         const char *w_decay = nullptr, *w_beta = nullptr;
@@ -113,7 +109,7 @@ struct GdpQ {
     int         layer = 0;
     rad_kvgroup kv_state = 0, kv_conv = 0;
 
-    LinearQ    in{}, out{};
+    NemoLinKTQ in{}, out{};
     QuantAct   q_o{};
     rad_weight w_ab = 0, w_conv = 0, w_a_log = 0, w_dt_bias = 0, w_gain = 0;
     rad_op     op_ab = 0, op_conv = 0, op_update = 0, op_update_fused22 = 0,
@@ -143,10 +139,18 @@ struct GdpQ {
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
-    /* `beside(c, arg)`: other work the caller issues right before the prefill rows' gdp_chunk,
-     * whose serial scan leaves most of the card idle. Not called on a step without prefill rows. */
+    /* `beside(c, arg)`: other work the caller issues next to the recurrence, which leaves most of
+     * the card idle: right before the prefill rows' gdp_chunk, or right behind the fused decode
+     * update. That work reads nothing of this block, so a recorded pass runs it beside the update
+     * on the same lane (the core's overlap analysis); behind gdp_out it could not. Called at most
+     * once, and not on a mixed step without prefill rows. */
     void step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*, void*) = nullptr,
               void* arg = nullptr) const;
+    /* Pure-prefill single-sequence row slice [r0, r0 + rn) over device cu_piece = {0, rn}.
+     * Used by Asymmetric Ping-Pong TBO (2x2048): piece A updates conv and recurrent caches before
+     * piece B runs with warm_init=true. */
+    void step_piece(RadCtx* c, const RadBatch* batch, int64_t r0, int64_t rn,
+                    const int32_t* cu_piece, bool warm_init, bool lane1_ar = false) const;
 };
 
 inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
@@ -186,23 +190,30 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     RAD_ARCH_TRY(map_copy(b, dt_n, s.dt_bias));
     RAD_ARCH_TRY(map_copy(b, gn_n, s.o_norm));
 
-    /* [a | b]: one decay row a head, then `householder` beta rows a head (head-major, sec.2). The
+    /* [a | b]: one decay row a head, then `householder` beta rows a head (head-major). The
      * two-part split gives a rank its heads' rows of each. */
     w_ab = decl_w(b, ab_n, RAD_BF16, { ab_dim, g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW,
                   grp, 0, { H, n * H });
     /* The taps shard with their channels, [q|k|v] in three parts. */
     w_conv = decl_w(b, cv_n, RAD_BF16, { conv_dim, cfg.conv_width }, RAD_ACCESS_PER_TOKEN,
                     RAD_SHARD_ROW, grp, 0, { qd, kd, vd });
-    /* bf16 in the checkpoint, f32 in the model (ML5/gdp.py:786-791, ML5/model.py:251-254). */
+    /* Promoted from bf16 checkpoint tensors to f32 in the model. */
     w_a_log   = decl_w(b, al_n, RAD_F32, { H }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp);
     w_dt_bias = decl_w(b, dt_n, RAD_F32, { H }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp);
-    /* Per element, all heads ([1536], used raw: no +1, sec.5). */
+    /* Per element, all heads (used raw: no +1). */
     w_gain    = decl_w(b, gn_n, RAD_F32, { zd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp);
     if (!w_ab || !w_conv || !w_a_log || !w_dt_bias || !w_gain) return RAD_E_INVAL;
 
-    /* [wq; wk; wv; wo_gate] as one GEMM over the same input (sec.2 "Fusions": vLLM's wqkv_gate).
+    /* [wq; wk; wv; wo_gate] as one GEMM over the same input (vLLM's wqkv_gate).
      * Four row parts, so a rank owns its heads' slice of each. */
-    RAD_ARCH_TRY(in.declare(b, nm, g, nm.f("blk.%d.gdp_in", l), cfg.in_dim(), g.n_embd,
+    const char* in_base = nm.f("blk.%d.gdp_in", l);
+    if (!in.mapped)
+        RAD_ARCH_TRY(in.probe(b, nm, g, in_base, { s.wq, s.wk, s.wv, s.wo_gate }));
+    RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", in_base), cfg.in_dim(), g.n_embd,
+                                     { qd, kd, vd, zd }));
+    in.aq_buf = w.aq;
+    in.nt_prep_buf = w.nt_prep;
+    RAD_ARCH_TRY(in.declare(b, nm, g, in_base, cfg.in_dim(), g.n_embd,
                             RAD_SHARD_ROW, grp, { s.wq, s.wk, s.wv, s.wo_gate }, w.h, w.in, 0,
                             { qd, kd, vd, zd }));
     op_ab = rw(b, RAD_OP(b, "gemm_nt",
@@ -211,7 +222,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                          RAD_WEIGHTS(w_ab)),
                { w.h.x }, { w.ab });
 
-    /* The short convolution: depthwise, causal, no bias, silu (sec.3); its window holds raw inputs.
+    /* The short convolution: depthwise, causal, no bias, silu; its window holds raw inputs.
      * ple_conv at dilation one with no residual is exactly that. */
     op_conv = rw(b, RAD_OP(b, "ple_conv",
                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", conv_dim),
@@ -220,7 +231,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                            RAD_WEIGHTS(w_conv)),
                  { w.in }, { w.qkv });
 
-    const double scale = 1.0 / std::sqrt((double)cfg.head_k);   /* sec.4: 128^-0.5 on q^ */
+    const double scale = 1.0 / std::sqrt((double)cfg.head_k);   /* 128^-0.5 on q^ */
     const bool bounded_decay = std::isfinite(cfg.decay_lower_bound) && cfg.decay_lower_bound < 0.0;
     const bool has_rsplit = rad_op_declared(b, "nemo_gdp_update_rsplit") != 0;
     const bool has_nemo_chunk =
@@ -298,6 +309,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 
     const char* on = nm.f("blk.%d.gdp_out", l);
     if (!out.mapped) RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
+    RAD_ARCH_TRY(check_trellis_align(b, nm.f("%s.weight", on), g.n_embd, zd));
 
     /* Support per-linear int8 scale groups (128 or 256) so TP4 gdp_out (K/rank=384) can run
      * IQ8R group=128 natively while the rest of the trunk stays group=256. */
@@ -313,7 +325,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 
     /* Fused 4-in-1 GDP post-update (silu*core + head_v=64 RMSNorm + gain + FWHT128 + int8 quant)
      * when libr4d_nemochonk is loaded and gdp_out consumes rotated int8 activations; falls back to
-     * stock v2.11.0 gdp_gate_norm_had_quant_i8g (same operand order) when OOT op is absent. */
+     * stock gdp_gate_norm_had_quant_i8g (same operand order) when OOT op is absent. */
     op_post_i8 = 0;
     op_gate = op_norm = op_gain = 0;
     const bool post_shape_ok = (out.probed_i8 && (og8 == 128 || og8 == 256) &&
@@ -454,6 +466,8 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
             if (!op_update_fused22) return RAD_E_INVAL;
         }
     }
+    out.aq_buf = w.aq;
+    out.nt_prep_buf = w.nt_prep;
     RAD_ARCH_TRY(out.declare(b, nm, g, on, g.n_embd, zd, RAD_SHARD_COL, grp, { s.wo }, w.o,
                              w.out));
     if (own_reduce && g.world > 1) {
@@ -505,6 +519,7 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*,
                         brows(w.h.x, rows), RAD_W(w_ab), z, RAD_W(w_gain),
                         f22_bf16_out ? RAD_NONE : brows(w.o.q8, rows),
                         f22_bf16_out ? RAD_NONE : brows(w.o.s8, rows));
+            if (beside && D == S) beside(c, arg);
         } else {
             RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
                         kv_cache(kv_conv, layer), cu, RAD_NONE, cidx, init, accepted,
@@ -560,6 +575,68 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*,
     }
     out.step(c, w.o, w.out, T);
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
+}
+
+inline void GdpQ::step_piece(RadCtx* c, const RadBatch* batch, int64_t r0, int64_t rn,
+                             const int32_t* cu_piece, bool warm_init, bool lane1_ar) const {
+    const RadKVGroupBatch *st = kv_batch(batch, kv_state), *cv = kv_batch(batch, kv_conv);
+    if (!st || !cv || !st->state_index || !cv->state_index || !cu_piece) {
+        rad_step_fail(c, "mistrallarge5 GDP piece requires recurrent and convolution state indices");
+        return;
+    }
+    const int64_t T = batch->n_tok;
+    const int64_t pitch = st->state_index_pitch > 0 ? st->state_index_pitch : 1;
+    const int64_t H = cfg.n_head;
+    const int64_t qd = cfg.q_dim(), kd = cfg.k_dim(), vd = cfg.v_dim(), zd = cfg.z_dim();
+    const int64_t conv_dim = cfg.conv_dim(), in_dim = cfg.in_dim(), ab_dim = cfg.ab_dim();
+
+    in.step(c, w.h, w.in, T, r0, rn);
+    RAD_ISSUE_N(c, op_ab, rn, brow_slice(w.h.x, r0, rn, g.n_embd), RAD_W(w_ab),
+                brow_slice(w.ab, r0, rn, ab_dim));
+
+    const RadOperand cu   = praw(cu_piece, RAD_I32, 2);
+    const RadOperand init = warm_init ? praw(batch->positions + r0, RAD_I32, 1)
+                                      : praw(batch->ctx_lens, RAD_I32, 1);
+    const RadOperand cidx = praw(cv->state_index, RAD_I32, 1);
+    const RadOperand idx  = praw2(st->state_index, RAD_I32, 1, pitch);
+    RAD_ISSUE_N(c, op_conv, rn, bcol_at(w.in, r0, in_dim, 0, conv_dim, rn), RAD_W(w_conv),
+                kv_cache(kv_conv, layer), cu, RAD_NONE, cidx, init, RAD_NONE,
+                brow_slice(w.qkv, r0, rn, conv_dim));
+
+    const RadOperand q  = bcol_at(w.qkv, r0, conv_dim, 0, qd, rn);
+    const RadOperand k  = bcol_at(w.qkv, r0, conv_dim, qd, kd, rn);
+    const RadOperand v  = bcol_at(w.qkv, r0, conv_dim, qd + kd, vd, rn);
+    const RadOperand a  = bcol_at(w.ab,  r0, ab_dim,   0, H, rn);
+    const RadOperand bb = bcol_at(w.ab,  r0, ab_dim,   H, H * cfg.householder, rn);
+    RAD_ISSUE_N(c, op_chunk, rn, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
+                kv_cache(kv_state, layer), idx, cu, init, brow_slice(w.core, r0, rn, zd));
+
+    if (op_post_i8) {
+        RAD_ISSUE_N(c, op_post_i8, rn,
+                    bcol_at(w.in, r0, in_dim, conv_dim, zd, rn),
+                    brow_slice(w.core, r0, rn, zd), RAD_W(w_gain),
+                    brow_slice(w.o.q8, r0, rn, zd),
+                    brow_slice(w.o.s8, r0, rn, zd / w.o.g8), RAD_NONE);
+    } else {
+        RAD_ISSUE_N(c, op_gate, rn, bcol_at(w.in, r0, in_dim, conv_dim, zd, rn),
+                    brow_slice(w.core, r0, rn, zd), brow_slice(w.o.x, r0, rn, zd));
+        RAD_ISSUE_N(c, op_norm, rn * H, brow_slice(w.o.x, r0, rn, zd), RAD_NONE,
+                    brow_slice(w.o.x, r0, rn, zd));
+        RAD_ISSUE_N(c, op_gain, rn, brow_slice(w.o.x, r0, rn, zd), RAD_W(w_gain),
+                    brow_slice(w.o.x, r0, rn, zd));
+        q_o.step_n(c, T, r0, rn);
+    }
+    out.step(c, w.o, w.out, T, r0, rn);
+    if (op_ar) {
+        if (lane1_ar && rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK) {
+            RAD_ISSUE_N(c, op_ar, rn * g.n_embd, brow_slice(w.out, r0, rn, g.n_embd), RAD_NONE);
+            rad_lane(c, 0);
+            rad_lane_join(c, 1, 0);
+        } else {
+            rad_lane(c, 0);
+            RAD_ISSUE_N(c, op_ar, rn * g.n_embd, brow_slice(w.out, r0, rn, g.n_embd), RAD_NONE);
+        }
+    }
 }
 
 }  /* namespace arch */

@@ -3,7 +3,9 @@
 #if defined(_WIN32)
 
 #include "os/os.h"
+#include "os/provider_home.h"
 #include "os/rank_cpu.h"
+#include "os/temporary_map.h"
 
 #include <windows.h>
 #include "os/io_event.h"
@@ -415,6 +417,33 @@ MappedFile& MappedFile::operator=(MappedFile&& o) noexcept {
     return *this;
 }
 
+std::shared_ptr<uint8_t> map_temporary_file(size_t bytes) {
+    if (!bytes || bytes > INT64_MAX) return {};
+    static std::atomic<uint64_t> sequence{0};
+    const auto prefix = temp_dir() + "/radiance-clip-" + std::to_string(GetCurrentProcessId()) + "-";
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        auto file = File::open(prefix + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)),
+                               File::Read | File::Write | File::Create | File::Excl |
+                               File::Private | File::NoFollow | File::DeleteOnClose);
+        if (!file.valid()) {
+            if (errno == EEXIST) continue;
+            return {};
+        }
+        // Reserve the full file before exposing writable pages to the decoder.
+        FILE_ALLOCATION_INFO allocation{};
+        allocation.AllocationSize.QuadPart = static_cast<int64_t>(bytes);
+        if (!SetFileInformationByHandle(file.native(), FileAllocationInfo, &allocation, sizeof allocation) ||
+            file.set_size(static_cast<int64_t>(bytes)) != 0) return {};
+        HANDLE section = CreateFileMappingW(file.native(), nullptr, PAGE_READWRITE, 0, 0, nullptr);
+        if (!section) return {};
+        auto* p = static_cast<uint8_t*>(MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes));
+        CloseHandle(section);
+        if (!p) return {};
+        return {p, [](uint8_t* view) { UnmapViewOfFile(view); }};
+    }
+    return {};
+}
+
 bool MappedFile::map_readonly(const std::string& path) {
     unmap();
     HANDLE h = CreateFileW(widen(path).c_str(), GENERIC_READ,
@@ -696,20 +725,8 @@ std::string system_dir() {
 }
 
 std::string default_home() {
-    const std::string up = exe_dir() + "/..";   // forward slashes: GetFullPathNameW normalises
-    for (const char* rel : {"/share/brilliance", "/radiance_home", "/share/radiance"}) {
-        const std::string h = up + rel;
-        if (is_dir(h)) {
-            // Sized by asking: the executable is long-path aware, so the answer can exceed any
-            // fixed buffer.
-            const std::wstring wh = widen(h);
-            const DWORD need = GetFullPathNameW(wh.c_str(), 0, nullptr, nullptr);
-            if (!need) return h;
-            std::wstring full(need, L'\0');
-            const DWORD n = GetFullPathNameW(wh.c_str(), need, full.data(), nullptr);
-            return n && n < need ? narrow(full.substr(0, n)) : h;
-        }
-    }
+    const auto home = discover_home(exe_dir() + "/..");
+    if (!home.empty()) return home;
 #ifdef RAD_DEFAULT_HOME
     return RAD_DEFAULT_HOME;
 #else
@@ -1661,7 +1678,7 @@ int send_ctrl_break_main(int argc, char** argv) {
         const unsigned long v = std::strtoul(s, &end, 10);
         if (!*s || !end || *end || errno || v == 0 || v > 0xFFFFFFFFul || *s < '0' || *s > '9') {
             std::fprintf(stderr, "usage: radiance --send-ctrl-break PID\n"
-                                 "  Ctrl-Break to the console of process PID (win\\tools\\stop-server.ps1)\n");
+                                 "  Send Ctrl-Break to the console of process PID\n");
             return 1;
         }
         pid = v;

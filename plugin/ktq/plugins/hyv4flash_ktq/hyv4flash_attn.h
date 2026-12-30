@@ -11,7 +11,7 @@
  *   g   = attn_gate(x)                    heads * v wide, acting after the expansion
  *   o   = rmsnorm(o_proj(ao * sigmoid(g)))
  *
- * The attention itself takes one of two paths (PLAN sec. 1.2):
+ * The attention itself takes one of two paths:
  *   absorbed      q_nope through kv_b's key rows into the latent (mla_project_kv absorb), the
  *                 latent attention over the paged cache (mla_attn_paged_sink, or mla_attn_sel_sink
  *                 over the indexer's table), the latent expanded through kv_b's value rows
@@ -19,7 +19,7 @@
  *                 values (mla_kv_split), dense attention with the sink (attn_kv_sink)
  * Decode and verify rows are absorbed, through an instance of the latent attention declared with
  * `stable 1` (a row's bytes independent of the step's other rows and streams: verify == decode at
- * any stream count, WP16 perf.md 3.4.1); the absorbed prefill rows use a second, `stable 0`. A step whose prefill sequences all start at position 0
+ * any stream count); the absorbed prefill rows use a second, `stable 0`. A step whose prefill sequences all start at position 0
  * (nothing of them cached) runs those rows non-absorbed, unless the sparse layers select (context
  * past the dense limit), which is absorbed for every row. RADIANCE_HY4_PREFILL=absorbed sends every
  * row down the absorbed path. A prefill row with a cached prefix is absorbed too: gathering the
@@ -33,13 +33,15 @@
  * the block is resident (kv_store_streamed), and on a pass bound to the ring (a decode or verify
  * pass) the selection is resolved between qsa_select and the attention (kv_resolve: misses copied
  * in from the mirror, `sel` rewritten from block ids to ring slots). Such a pass always attends
- * through the selection, also at or below the dense limit: there every closed group is selected
- * (kernels/indexer.md sec. 1), which is the dense result, and the dense kernel would read block ids as
+ * through the selection, also at or below the dense limit: there every closed group is selected,
+ * which is the dense result, and the dense kernel would read block ids as
  * ring slots. A pass on the stage (prefill, mixed) reads block ids as the resident path does. The
  * sliding group is a window and never streams; the indexer's key cache is read whole every step
  * and stays resident (rad_kv_group_dense_read). */
 #ifndef HYV4FLASH_ATTN_H
 #define HYV4FLASH_ATTN_H
+
+#include <cassert>
 
 #include "hyv4flash_common.h"
 
@@ -157,6 +159,8 @@ struct Attn {
     rad_buf xa = 0, ya = 0;
     rad_kvgroup kv = 0;
     Lin q_a{}, q_nope{}, q_rope{}, kv_a{}, gate{}, out{};
+    rad::ktq::KtqAq aq_in{}, aq_q{}, aq_out{};
+    rad::ktq::KtqNtPrep prep_in{}, prep_q{}, prep_out{};
     rad_weight qa_gain = 0, kv_gain = 0, post_gain = 0, kv_b = 0, sinks = 0;
     rad_op op_qa_norm = 0, op_kv_norm = 0, op_q_rope = 0, op_k_rope = 0, op_store = 0;
     /* The q residual's norm writes q_nope's and q_rope's rotated int8 codes in its pass
@@ -166,8 +170,8 @@ struct Attn {
     ActFP8 qcodes{};
     rad_buf qa_out = 0;   /* q_a's output: w.qa (normed in place) or, behind the fused norm, qa_raw */
     rad_op op_store_stream = 0, op_resolve = 0;   /* a streamed sparse group (--kv-resident) */
-    rad_op op_row_front = 0;   /* the cache row's norm, rotary and store in one launch (WP16.5) */
-    /* The latent attention twice (WP16 perf.md 3.4.1): decode-class rows (decode and verify,
+    rad_op op_row_front = 0;   /* the cache row's norm, rotary and store in one launch */
+    /* The latent attention twice: decode-class rows (decode and verify,
      * [0, DT)) with `stable 1`, whose bytes do not depend on the step's other rows or streams, and
      * prefill rows ([DT, T)) with `stable 0`, the fast form. */
     rad_op op_absorb = 0, op_paged = 0, op_paged_pf = 0, op_sel = 0, op_sel_pf = 0, op_expand = 0;
@@ -178,7 +182,7 @@ struct Attn {
     /* G-3c: the expansion, the gate and the rotated int8 codes attn_output reads, in one launch, for
      * decode-class steps (at most kFuseRows rows, every row absorbed); `out` then issues no quantiser. */
     rad_op op_expand_quant = 0;
-    static constexpr int64_t kFuseRows = 64;
+    static constexpr int64_t kFuseRows = 8192;
     Tap t_in_norm{}, t_q_resid{}, t_kv_latent{}, t_kv_rope{}, t_gate{}, t_o_proj{}, t_out{};
 
     /* G-3b: maps the three linears that read the attention norm's output (q_a, kv_a, the gate) and
@@ -264,6 +268,41 @@ struct Attn {
         }
         w.qa_raw = qfuse ? wire.qa_raw : 0;
         qa_out = qfuse ? w.qa_raw : w.qa;
+        RAD_ARCH_TRY(q_a.declare_weight(b, nm, g, nm.f("blk.%d.attn_q_a", l), s.q_lora, s.n_embd,
+                                        RAD_SHARD_NONE, grp, { nm.ckpt("%s.q_a_proj.weight", ap) }));
+        RAD_ARCH_TRY(kv_a.declare_weight(b, nm, g, nm.f("blk.%d.attn_kv_a", l), L + R, s.n_embd,
+                                         RAD_SHARD_NONE, grp,
+                                         { nm.ckpt("%s.kv_a_proj_with_mqa.weight", ap) }));
+        RAD_ARCH_TRY(gate.declare_weight(b, nm, g, nm.f("blk.%d.attn_gate", l), a.v_width(), s.n_embd,
+                                         RAD_SHARD_ROW, grp, { nm.ckpt("%s.linear_gate.weight", ap) }));
+        if (Codes* cs = codes_of(b)) {
+            const rad::ktq::KtqDenseWeight* kw[3] = {};
+            int nkw = 0;
+            if (q_a.is_ktq())  kw[nkw++] = &q_a.ktq;
+            if (kv_a.is_ktq()) kw[nkw++] = &kv_a.ktq;
+            if (gate.is_ktq()) kw[nkw++] = &gate.ktq;
+            if (nkw >= 2) {
+                auto decl_in_group = [&](std::initializer_list<const rad::ktq::KtqDenseWeight*> ws) -> int {
+                    RAD_ARCH_TRY(aq_in.declare(b, T, s.n_embd, "none", 0.0, 0.0, RAD_BF16, ws,
+                                               &cs->ktq_aq, xa, 0, 0, 0));
+                    RAD_ARCH_TRY(prep_in.declare(b, T, s.n_embd, RAD_BF16, ws, &cs->ktq_prep, xa,
+                                                 &aq_in));
+                    const rad::ktq::KtqAq* aqp = aq_in.any() ? &aq_in : nullptr;
+                    const rad::ktq::KtqNtPrep* prepp = prep_in.op ? &prep_in : nullptr;
+                    for (Lin* ln : { &q_a, &kv_a, &gate }) {
+                        if (!ln->is_ktq()) continue;
+                        const int ap_i = aqp ? rad::ktq::KtqAq::plane_of(ws, &ln->ktq) : -1;
+                        const int pp_i = prepp ? prep_in.plane_of(&ln->ktq) : -1;
+                        ln->ktq_aq = ap_i >= 0 ? aqp : nullptr;
+                        ln->ktq_aq_plane = ap_i >= 0 ? ap_i : 0;
+                        ln->ktq_prep = pp_i >= 0 ? prepp : nullptr;
+                    }
+                    return RAD_OK;
+                };
+                if (nkw == 3) RAD_ARCH_TRY(decl_in_group({ kw[0], kw[1], kw[2] }));
+                else          RAD_ARCH_TRY(decl_in_group({ kw[0], kw[1] }));
+            }
+        }
         q_a.lead = "attn_in";
         q_a.fed_codes = kv_a.fed_codes = gate.fed_codes = in_codes;   /* each takes them by its form */
         RAD_ARCH_TRY(q_a.declare(b, nm, g, nm.f("blk.%d.attn_q_a", l), s.q_lora, s.n_embd,
@@ -280,15 +319,37 @@ struct Attn {
             qcodes.s8 = pr->s8;
             qcodes.g8 = fn.g8;
             qcodes.q8_fed = qcodes.q8_rot = true;
-            op_qa_norm = mk(b, "rmsnorm_had_quant_i8g",
-                            { RAD_RANGE("M", 1, T), RAD_INT("n", s.q_lora), RAD_F64("eps", s.eps),
-                              RAD_INT("group", fn.g8), RAD_STR("dtype", "bf16") },
-                            { qa_gain }, { w.qa_raw }, { qcodes.q8, qcodes.s8, w.qa });
+            op_qa_norm = mk_opt(b, "rmsnorm_had_quant_i8g",
+                                { RAD_RANGE("M", 1, T), RAD_INT("n", s.q_lora), RAD_F64("eps", s.eps),
+                                  RAD_INT("group", fn.g8), RAD_STR("dtype", "bf16") },
+                                { qa_gain }, { w.qa_raw }, { qcodes.q8, qcodes.s8, w.qa });
             /* Unserved after all: the plain norm out of place, and q_nope's own quantiser. */
             if (!op_qa_norm) qfuse = false;
         }
         if (!qfuse) op_qa_norm = decl_rmsnorm(b, T, s.q_lora, s.eps, qa_gain, qa_out, w.qa);
         HY4_NEED(op_qa_norm, "rmsnorm");
+        RAD_ARCH_TRY(q_nope.declare_weight(b, nm, g, nm.f("blk.%d.attn_q_nope", l), H * N, s.q_lora,
+                                           RAD_SHARD_ROW, grp, { qsrc }));
+        RAD_ARCH_TRY(q_rope.declare_weight(b, nm, g, nm.f("blk.%d.attn_q_rope", l), H * R, s.q_lora,
+                                           RAD_SHARD_ROW, grp, { qsrc }));
+        if (q_nope.is_ktq() && q_rope.is_ktq()) {
+            if (Codes* cs = codes_of(b)) {
+                std::initializer_list<const rad::ktq::KtqDenseWeight*> ws = { &q_nope.ktq, &q_rope.ktq };
+                RAD_ARCH_TRY(aq_q.declare(b, T, s.q_lora, "none", 0.0, 0.0, RAD_BF16, ws,
+                                          &cs->ktq_aq_q, w.qa, 0, 0, 0));
+                RAD_ARCH_TRY(prep_q.declare(b, T, s.q_lora, RAD_BF16, ws, &cs->ktq_prep_q, w.qa,
+                                            &aq_q));
+                const rad::ktq::KtqAq* aqp = aq_q.any() ? &aq_q : nullptr;
+                const rad::ktq::KtqNtPrep* prepp = prep_q.op ? &prep_q : nullptr;
+                for (Lin* ln : { &q_nope, &q_rope }) {
+                    const int ap_i = aqp ? rad::ktq::KtqAq::plane_of(ws, &ln->ktq) : -1;
+                    const int pp_i = prepp ? prep_q.plane_of(&ln->ktq) : -1;
+                    ln->ktq_aq = ap_i >= 0 ? aqp : nullptr;
+                    ln->ktq_aq_plane = ap_i >= 0 ? ap_i : 0;
+                    ln->ktq_prep = pp_i >= 0 ? prepp : nullptr;
+                }
+            }
+        }
         if (qfuse) q_nope.fed_codes = q_rope.fed_codes = &qcodes;
         q_nope.lead = "q_res";
         q_rope.feed = &q_nope;
@@ -327,49 +388,49 @@ struct Attn {
          * block size claims it. X-07: a sparse layer's row is the rotated int8 row under
          * --kv-cache-dtype i8 (routed through hy4_kv_store to avoid schema conflict with stock
          * libr4d kv_store). */
-        const bool ki8 = s.kv_i8 && !sliding;
-        op_store = ki8
+        const bool kq8 = s.kv_i8 && !sliding;
+        const char* kv_dt = "i8";
+        op_store = kq8
             ? mk(b, "hy4_kv_store",
                  { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
                    RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
-                   RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", R) },
+                   RAD_STR("kv_dtype", kv_dt), RAD_INT("rope_dim", R) },
                  {}, { w.row }, {})
             : mk(b, "kv_store",
                  { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
                    RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
                    RAD_STR("kv_dtype", "bf16") },
                  {}, { w.row }, {});
-        HY4_NEED(op_store, ki8 ? "hy4_kv_store" : "kv_store");
+        HY4_NEED(op_store, kq8 ? "hy4_kv_store" : "kv_store");
         /* The row's norm, the key part's rotary and the store as one op, where a library has it and
          * nothing reads between them (the taps); declared after kv_store, whose block size the group
          * takes. The streamed store and the staged pass keep the three. */
+        /* The Windows row reads BF16 or I8 from the cache tensor at issue. */
         if (cache_row_on() && !taps_on() && rad_op_declared(b, "mla_row_norm_rope_store")) {
             op_row_front =
                 sec && *sec
-                    ? mk(b, "mla_row_norm_rope_store",
-                         { RAD_RANGE("M", 1, T), RAD_INT("latent", L), RAD_INT("rope_dim", R),
-                           RAD_F64("eps", s.eps), RAD_F64("theta", theta), RAD_F64("scale", 1.0),
-                           RAD_STR("mode", "imrope_gptj"), RAD_STR("sections", sec),
-                           RAD_INT("block_size", bs), RAD_STR("dtype", "bf16") },
-                         { kv_gain }, { w.row }, { w.row })
-                    : mk(b, "mla_row_norm_rope_store",
-                         { RAD_RANGE("M", 1, T), RAD_INT("latent", L), RAD_INT("rope_dim", R),
-                           RAD_F64("eps", s.eps), RAD_F64("theta", theta), RAD_F64("scale", 1.0),
-                           RAD_STR("mode", "gptj"), RAD_INT("block_size", bs),
-                           RAD_STR("dtype", "bf16") },
-                         { kv_gain }, { w.row }, { w.row });
-            op_row_front = optional_op(b, op_row_front);   /* else the three ops */
+                    ? mk_opt(b, "mla_row_norm_rope_store",
+                             { RAD_RANGE("M", 1, T), RAD_INT("latent", L), RAD_INT("rope_dim", R),
+                               RAD_F64("eps", s.eps), RAD_F64("theta", theta), RAD_F64("scale", 1.0),
+                               RAD_STR("mode", "imrope_gptj"), RAD_STR("sections", sec),
+                               RAD_INT("block_size", bs), RAD_STR("dtype", "bf16") },
+                             { kv_gain }, { w.row }, { w.row })
+                    : mk_opt(b, "mla_row_norm_rope_store",
+                             { RAD_RANGE("M", 1, T), RAD_INT("latent", L), RAD_INT("rope_dim", R),
+                               RAD_F64("eps", s.eps), RAD_F64("theta", theta), RAD_F64("scale", 1.0),
+                               RAD_STR("mode", "gptj"), RAD_INT("block_size", bs),
+                               RAD_STR("dtype", "bf16") },
+                             { kv_gain }, { w.row }, { w.row });
         }
         /* The streamed store: kv_store's operands plus the residency map and the layer's mirror
          * row, added at issue. Declared only when the architecture can stream and --kv-resident
          * asks for a ring (rad_op_declared); the sliding window never streams. */
-        const char* stream_store_op = ki8 ? "hy4_kv_store_streamed" : "kv_store_streamed";
-        if (!sliding && rad_op_declared(b, stream_store_op))
-            op_store_stream = ki8
-                ? mk(b, "hy4_kv_store_streamed",
+        if (!sliding && rad_op_declared(b, "kv_store_streamed"))
+            op_store_stream = kq8
+                ? mk(b, "kv_store_streamed",
                      { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
                        RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
-                       RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", R) },
+                       RAD_STR("kv_dtype", kv_dt), RAD_INT("rope_dim", R) },
                      {}, { w.row }, {})
                 : mk(b, "kv_store_streamed",
                      { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
@@ -383,7 +444,7 @@ struct Attn {
             return RAD_E_INVAL;
         }
 
-        /* kv_b stays plain bf16 (DECISIONS U2): the absorbed ops read its per-head blocks. */
+        /* kv_b stays plain bf16: the absorbed ops read its per-head blocks. */
         const char* bn = nm.f("blk.%d.attn_kv_b.weight", l);
         RAD_ARCH_TRY(map_copy(b, bn, nm.ckpt("%s.kv_b_proj.weight", ap)));
         if (!is_plain_bf16(b, bn)) {
@@ -391,8 +452,8 @@ struct Attn {
             char en[256] = "";
             if (weight_enc(b, bn, &e)) rad_enc_format(&e, en, sizeof en);
             fprintf(stderr, "radiance: hyv4flash: '%s' is %s; kv_b must stay plain bf16, because "
-                            "the absorbed attention reads its per-head key and value blocks "
-                            "(DECISIONS U2). Convert it without a recipe rule.\n", bn, en);
+                            "the absorbed attention reads its per-head key and value blocks. "
+                            "Convert it without a recipe rule.\n", bn, en);
             return RAD_E_UNSUPPORTED;
         }
         /* A head's key rows then its value rows, head after head: a rank's heads are a
@@ -419,7 +480,7 @@ struct Attn {
         RAD_ARCH_TRY(t_in_norm.declare(b, nm, T, "attn_in_norm", l, RAD_BF16, s.n_embd, xa));
         RAD_ARCH_TRY(t_q_resid.declare(b, nm, T, "attn_q_resid", l, RAD_BF16, s.q_lora, w.qa));
         RAD_ARCH_TRY(t_kv_latent.declare(b, nm, T, "attn_kv_latent", l, RAD_BF16, L, w.row));
-        /* The cache row's rotated key part (what a DFly2 draft layer reads back, WP13). */
+        /* The cache row's rotated key part (what a DFly2 draft layer reads back). */
         RAD_ARCH_TRY(t_kv_rope.declare(b, nm, T, "attn_kv_rope", l, RAD_BF16, R, w.row));
         /* The gate's logits are the rank's heads only: tapped at one rank. */
         if (s.world == 1)
@@ -448,8 +509,9 @@ struct Attn {
                         RAD_STR("dtype", "bf16") },
                       { kv_b }, { in_ }, { out_ });
         };
-        const bool ki8 = s.kv_i8 && !sliding;
-        op_absorb = ki8
+        const bool kq8 = s.kv_i8 && !sliding;
+        const char* kv_dt = "i8";
+        op_absorb = kq8
             ? mk(b, "mla_project_kv",
                  { RAD_RANGE("M", 1, T), RAD_INT("heads", H), RAD_INT("k_dim", N),
                    RAD_INT("v_dim", a.v), RAD_INT("latent_dim", L), RAD_STR("mode", "absorb"),
@@ -478,20 +540,18 @@ struct Attn {
             }
             ps.push_back(RAD_F64("scale", scale));
             ps.push_back(RAD_STR("dtype", "bf16"));
-            if (ki8) {
-                ps.push_back(RAD_STR("kv_dtype", "i8"));
+            if (kq8) {
+                ps.push_back(RAD_STR("kv_dtype", kv_dt));
                 ps.push_back(RAD_STR("kv_rot", "wht128"));
             }
             ps.push_back(RAD_INT("stable", stable));
-            if (stable) {
-                ps.push_back(RAD_F64("rope_theta", rtheta));
-                ps.push_back(RAD_F64("rope_scale", 1.0));
-                if (rsec && *rsec) {
-                    ps.push_back(RAD_STR("rope_mode", "imrope_gptj"));
-                    ps.push_back(RAD_STR("rope_sections", rsec));
-                } else {
-                    ps.push_back(RAD_STR("rope_mode", "gptj"));
-                }
+            ps.push_back(RAD_F64("rope_theta", rtheta));
+            ps.push_back(RAD_F64("rope_scale", 1.0));
+            if (rsec && *rsec) {
+                ps.push_back(RAD_STR("rope_mode", "imrope_gptj"));
+                ps.push_back(RAD_STR("rope_sections", rsec));
+            } else {
+                ps.push_back(RAD_STR("rope_mode", "gptj"));
             }
             return ps;
         };
@@ -510,12 +570,11 @@ struct Attn {
          * the expansion, where it is issued: declaration order is liveness. */
         const char* eg = std::getenv("RADIANCE_HY4_EXPAND_GATE");
         if (!(eg && !std::strcmp(eg, "0")) && rad_op_declared(b, "mla_expand_gate")) {
-            op_expand_gate = mk(b, "mla_expand_gate",
-                                { RAD_RANGE("M", 1, T), RAD_INT("heads", H), RAD_INT("k_dim", N),
-                                  RAD_INT("v_dim", a.v), RAD_INT("latent_dim", L),
-                                  RAD_STR("dtype", "bf16") },
-                                { kv_b }, { w.lat, w.gate }, { w.ag });
-            op_expand_gate = optional_op(b, op_expand_gate);   /* else the pair */
+            op_expand_gate = mk_opt(b, "mla_expand_gate",
+                                    { RAD_RANGE("M", 1, T), RAD_INT("heads", H), RAD_INT("k_dim", N),
+                                      RAD_INT("v_dim", a.v), RAD_INT("latent_dim", L),
+                                      RAD_STR("dtype", "bf16") },
+                                    { kv_b }, { w.lat, w.gate }, { w.ag });
         }
         HY4_NEED(op_paged && op_paged_pf, "mla_attn_paged_sink");
         if (!sliding) {
@@ -559,7 +618,22 @@ struct Attn {
                      {}, { w.ao, w.gate }, { w.ag });
         HY4_NEED(op_gate, "gate_mul");
         /* o_proj reads the rank's heads (its columns) into a partial sum, reduced before the
-         * sandwich norm. */
+         * sandwich norm. When out is ktqi, fold gate_mul (w.ao * sigmoid(w.gate)) into KtqAq / KtqNtPrep. */
+        RAD_ARCH_TRY(out.declare_weight(b, nm, g, nm.f("blk.%d.attn_output", l), s.n_embd,
+                                        a.v_width(), RAD_SHARD_COL, grp,
+                                        { nm.ckpt("%s.o_proj.weight", ap) }));
+        if (out.is_ktq()) {
+            if (Codes* cs = codes_of(b)) {
+                RAD_ARCH_TRY(aq_out.declare(b, T, a.v_width(), "sigmoid_mul", 0.0, 0.0, RAD_BF16,
+                                            { &out.ktq }, &cs->ktq_aq, w.ao, w.gate, 0, 0));
+                RAD_ARCH_TRY(prep_out.declare(b, T, a.v_width(), RAD_BF16, { &out.ktq },
+                                              &cs->ktq_prep, w.ao, &aq_out, "sigmoid_mul", 0.0,
+                                              0.0, w.gate, 0, 0, /*allow_single=*/true));
+                out.ktq_aq = aq_out.any() ? &aq_out : nullptr;
+                out.ktq_aq_plane = 0;
+                out.ktq_prep = prep_out.op ? &prep_out : nullptr;
+            }
+        }
         RAD_ARCH_TRY(out.declare(b, nm, g, nm.f("blk.%d.attn_output", l), s.n_embd, a.v_width(),
                                  RAD_SHARD_COL, grp, { nm.ckpt("%s.o_proj.weight", ap) },
                                  act(w.ag), w.o));
@@ -570,12 +644,11 @@ struct Attn {
             !out.fed && out.op_q && out.g8 == RAD_FP8_BLOCK && out.q8 && out.s8 &&
             rad_op_declared(b, "mla_expand_gate_had_quant_i8g")) {
             op_expand_quant =
-                mk(b, "mla_expand_gate_had_quant_i8g",
-                   { RAD_RANGE("M", 1, std::min<int64_t>(T, kFuseRows)), RAD_INT("heads", H),
-                     RAD_INT("k_dim", N), RAD_INT("v_dim", a.v), RAD_INT("latent_dim", L),
-                     RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", "bf16") },
-                   { kv_b }, { w.lat, w.gate }, { out.q8, out.s8 });
-            op_expand_quant = optional_op(b, op_expand_quant);
+                mk_opt(b, "mla_expand_gate_had_quant_i8g",
+                       { RAD_RANGE("M", 1, std::min<int64_t>(T, kFuseRows)), RAD_INT("heads", H),
+                         RAD_INT("k_dim", N), RAD_INT("v_dim", a.v), RAD_INT("latent_dim", L),
+                         RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", "bf16") },
+                       { kv_b }, { w.lat, w.gate }, { out.q8, out.s8 });
         }
         int rc = RAD_OK;
         op_ar = decl_all_reduce(b, g, s.n_embd, w.o, &rc);
@@ -591,18 +664,32 @@ struct Attn {
         return RAD_OK;
     }
 
-    /* The decode rows' query rotary folded into the sinks' stable instances (their optional
-     * `rope_pos`), so a step with no prefill rows needs no `rope` launch. A step with prefill rows
-     * does not fold: one `rope` rotates every row there, and the fast instances and the
-     * non-absorbed path read the rotated buffer. Off with RADIANCE_HY4_FOLD_QROPE=0, which issues
-     * the `rope` launch back. */
-    bool fold_qrope(const StepPlan& p) const {
-        return p.T == p.DT && fuse_on("RADIANCE_HY4_FOLD_QROPE");
+    /* Slice `n` rotary positions starting at row `r0`. For M-RoPE (`[3, batch->n_tok]` pitched at
+     * `batch->n_tok`), RAD_OPK_RAW sets span = 3 * batch->n_tok from `o.raw`, so only `r0 == 0`
+     * stays within the allocation; callers requiring `r0 > 0` must skip RoPE folding. */
+    static RadOperand rope_pos_slice(const Shape& s, const RadBatch* batch, int64_t r0, int64_t n) {
+        if (s.mrope && batch->rope_pos) {
+            assert(r0 == 0 && "M-RoPE RAD_OPK_RAW [3, n_tok] cannot be sliced at r0 > 0");
+            return praw2(batch->rope_pos, RAD_I32, 3, batch->n_tok);
+        }
+        return praw(batch->positions + r0, RAD_I32, n);
+    }
+
+    /* Query rotary folds into the sink instances (`op_paged`/`op_paged_pf` and `op_sel`/`op_sel_pf`)
+     * across decode, absorbed prefill, and selecting prefill steps, except when prefill rows run
+     * `dense()` (`attn_kv_sink`, which cannot fold RoPE) or M-RoPE would require a nonzero slice.
+     * Off with RADIANCE_HY4_FOLD_QROPE=0, which issues the `rope` launch back. */
+    bool fold_qrope(const StepPlan& p, const RadBatch* queries) const {
+        if (!fuse_on("RADIANCE_HY4_FOLD_QROPE")) return false;
+        if (p.T > p.DT && p.nonabs && (sliding || !p.select)) return false;
+        if (s.mrope && queries && queries->rope_pos && p.DT > 0 && p.T > p.DT)
+            return false;
+        return true;
     }
 
     /* The front: projections, norms, rotary and the cache store. */
     bool front(RadCtx* c, const RadBatch* batch, const RadBatch* queries, QueryRows rows,
-               const StepPlan& p) const {
+               StepPlan& p) const {
         const auto* kb = kv_batch(batch, kv);
         if (!kb || !kb->slot_mapping || !kb->block_table || !kb->seqused) {
             rad_step_fail(c, "hyv4flash: the latent cache's slot mapping, block table and "
@@ -617,15 +704,22 @@ struct Attn {
         };
         t_in_norm.step(c, brows(xa, T), T);
         const int64_t M = rows.n;
+        const bool full_in = !rows.ids && M == T;
+        const rad::ktq::KtqAq* aqi = full_in ? aq_in.issue(c, T) : nullptr;
+        const rad::ktq::KtqNtPrep* prepi = (full_in && !aqi) ? prep_in.issue(c, T) : nullptr;
         /* kv_a can reuse the codes q_a normally makes. Produce their full plane even
          * when no query survives this chunk. A fused preceding junction already did so
          * when q_a itself is fed. */
         const bool full_codes = M < T && kv_a.fed && q_a.op_q && kv_a.q8 == q_a.q8;
         if (full_codes)
             RAD_ISSUE_N(c, q_a.op_q, T, brows(xa, T), brows(q_a.q8, T), brows(q_a.s8, T));
-        rows.spans([&](int64_t src, int64_t dst, int64_t count) {
-            q_a.step(c, act(xa), qa_out, T, src, count, dst, full_codes);
-        });
+        if (full_in && q_a.is_ktq()) {
+            q_a.step_ktq(c, xa, qa_out, T, 0, T, -1, aqi, prepi);
+        } else {
+            rows.spans([&](int64_t src, int64_t dst, int64_t count) {
+                q_a.step(c, act(xa), qa_out, T, src, count, dst, full_codes);
+            });
+        }
         if (M) {
             if (qfuse)
                 RAD_ISSUE_N(c, op_qa_norm, M, brows(qa_out, M), RAD_NONE, RAD_W(qa_gain),
@@ -633,12 +727,16 @@ struct Attn {
             else
                 RAD_ISSUE_N(c, op_qa_norm, M, brows(qa_out, M), RAD_W(qa_gain), brows(w.qa, M));
             t_q_resid.step(c, brows(w.qa, M), M);
-            q_nope.step(c, act(w.qa), w.q_nope, M);
-            q_rope.step(c, act(w.qa), w.q_rope, M);
+            const rad::ktq::KtqAq* aqq = aq_q.issue(c, M);
+            const rad::ktq::KtqNtPrep* prepq = aqq ? nullptr : prep_q.issue(c, M);
+            if (q_nope.is_ktq()) q_nope.step_ktq(c, w.qa, w.q_nope, M, 0, M, -1, aqq, prepq);
+            else                 q_nope.step(c, act(w.qa), w.q_nope, M);
+            if (q_rope.is_ktq()) q_rope.step_ktq(c, w.qa, w.q_rope, M, 0, M, -1, aqq, prepq);
+            else                 q_rope.step(c, act(w.qa), w.q_rope, M);
         }
-        kv_a.step(c, act(xa), w.row, T);
+        if (kv_a.is_ktq()) kv_a.step_ktq(c, xa, w.row, T, 0, T, -1, aqi, prepi);
+        else               kv_a.step(c, act(xa), w.row, T);
         const RadOperand rpos = rope_pos_of(s, batch, T);
-        const bool qrope_folded = fold_qrope(p);
         const int64_t half = (L + R) / 2;
         /* The row's front in one launch (byte-identical to the norm, the rotary and the store). */
         const bool fused = op_row_front && !kb->stream;
@@ -648,10 +746,6 @@ struct Attn {
         } else {
             RAD_ISSUE_N(c, op_kv_norm, T, bcol(w.row, 0, L, T), RAD_W(kv_gain), bcol(w.row, 0, L, T));
             t_kv_latent.step(c, bcol(w.row, 0, L, T), T);
-        }
-        if (M && !qrope_folded)
-            RAD_ISSUE_N(c, op_q_rope, M, brows(w.q_rope, M), rope_pos_of(s, queries, M));
-        if (!fused) {
             RAD_ISSUE_N(c, op_k_rope, T, bcol(w.row, L, R, T), rpos);
             t_kv_rope.step(c, bcol(w.row, L, R, T), T);
         }
@@ -663,6 +757,12 @@ struct Attn {
              * right before the store (core/kvstream/stage.h), and a staged pass also stores at
              * block-id identity, which is how the stage is read. */
             const bool staged = kv_stage_wait(c, kv, kb, layer);
+            if (!sliding && !p.select && !staged) {
+                const RadKVStream* st = kb->stream;
+                if (st && st->block_bytes > 0 && st->slots > 0 &&
+                    st->slots < st->host_layer_stride / st->block_bytes)
+                    p.select = true;
+            }
             const KVStreamLayer S = kv_stream_layer(c, kv, layer, kb);
             if (!op_store_stream || !S.host || S.blocks <= 0) {
                 rad_step_fail(c, "hyv4flash: the sparse latent cache streams but the build has no "
@@ -672,14 +772,22 @@ struct Attn {
             RAD_ISSUE_N(c, op_store_stream, T, bcol(w.row, 0, half, T),
                         bcol(w.row, half, half, T), praw(kb->slot_mapping, RAD_I32, T),
                         kv_cache(kv, layer), praw(S.res, RAD_I32, S.blocks),
-                        praw2(S.host, RAD_U8, S.blocks, S.bbytes));
+                        praw2(S.host, RAD_U8, S.blocks, S.bbytes),
+                        (staged || !S.slot_block || S.slots <= 0)
+                            ? RAD_NONE : praw(S.slot_block, RAD_I32, S.slots));
             if (staged)
                 RAD_ISSUE_N(c, op_store, T, bcol(w.row, 0, half, T), bcol(w.row, half, half, T),
                             praw(kb->slot_mapping, RAD_I32, T), kv_cache(kv, layer));
         }
-        rows.spans([&](int64_t src, int64_t dst, int64_t count) {
-            gate.step(c, act(xa), w.gate, T, src, count, dst);
-        });
+        if (M && !fold_qrope(p, queries))
+            RAD_ISSUE_N(c, op_q_rope, M, brows(w.q_rope, M), rope_pos_of(s, queries, M));
+        if (full_in && gate.is_ktq()) {
+            gate.step_ktq(c, xa, w.gate, T, 0, T, -1, aqi, prepi);
+        } else {
+            rows.spans([&](int64_t src, int64_t dst, int64_t count) {
+                gate.step(c, act(xa), w.gate, T, src, count, dst);
+            });
+        }
         t_gate.step(c, brows(w.gate, M), M);
         return true;
     }
@@ -694,22 +802,24 @@ struct Attn {
         const auto* kb = kv_batch(batch, kv);
         const int64_t pitch = kb->block_table_pitch, D = p.D, DT = p.DT, L = s.kv_lora,
                       R = a.qk_rope, H = a.heads;
-        /* The rotary the decode rows fold (the stable instance's `rope_pos`): front() then issues
-         * no `rope` launch, and w.q_rope holds the projection's columns. Absent (RAD_NONE) when
-         * front() did not fold. */
-        const RadOperand rpos = fold_qrope(p) ? rope_pos_of(s, batch, DT) : RAD_NONE;
-        if (D > 0 && DT > 0)
+        /* L8: when fold_qrope(p, batch) holds, both decode rows [0, DT) and prefill rows [DT, T)
+         * fold the query rotary into `op_paged` / `op_paged_pf` via `rope_pos`. */
+        const bool fold = fold_qrope(p, batch);
+        if (D > 0 && DT > 0) {
+            const RadOperand rpos0 = fold ? rope_pos_slice(s, batch, 0, DT) : RAD_NONE;
             RAD_ISSUE_N(c, op_paged, DT, brows(w.q_lat, DT), brows(w.q_rope, DT),
                         kv_cache(kv, layer), praw2(kb->block_table, RAD_I32, D, pitch),
                         praw(kb->seqused, RAD_I32, D), praw(batch->cu_seqlens, RAD_I32, D + 1),
-                        RAD_W(sinks), brows(w.lat, DT), rpos);
+                        RAD_W(sinks), brows(w.lat, DT), rpos0);
+        }
         const int64_t M = p.T - DT;
         if (!prefill || p.P <= 0 || M <= 0) return;
+        const RadOperand rpos1 = fold ? rope_pos_slice(s, batch, DT, M) : RAD_NONE;
         RAD_ISSUE_N(c, op_paged_pf, M, brow_slice(w.q_lat, DT, M, H * L),
                     brow_slice(w.q_rope, DT, M, H * R), kv_cache(kv, layer),
                     praw2(kb->block_table + D * pitch, RAD_I32, p.P, pitch),
                     praw(kb->seqused + D, RAD_I32, p.P), query_cu(rows, p), RAD_W(sinks),
-                    brow_slice(w.lat, DT, M, H * L));
+                    brow_slice(w.lat, DT, M, H * L), rpos1);
     }
 
     /* The selection form: decode-class rows [0, DT) stable, prefill rows [DT, T) fast.
@@ -719,17 +829,21 @@ struct Attn {
                   int64_t sel0 = 0) const {
         const int64_t DT = p.DT, M = p.T - DT, L = s.kv_lora, R = a.qk_rope, H = a.heads,
                       K = s.ix_group_topk;
-        /* As paged(): the decode rows' rotary is folded into the stable instance. */
-        const RadOperand rpos = fold_qrope(p) ? rope_pos_of(s, batch, DT) : RAD_NONE;
-        if (DT > 0)
+        /* L8: both decode rows [0, DT) and prefill rows [DT, T) fold into `op_sel` / `op_sel_pf`. */
+        const bool fold = fold_qrope(p, batch);
+        if (DT > 0) {
+            const RadOperand rpos0 = fold ? rope_pos_slice(s, batch, 0, DT) : RAD_NONE;
             RAD_ISSUE_N(c, op_sel, DT, brows(w.q_lat, DT), brows(w.q_rope, DT),
                         kv_cache(kv, layer), brow_slice(sel, sel0, DT, K), brows(len, DT),
-                        RAD_W(sinks), brows(w.lat, DT), rpos);
-        if (M > 0)
+                        RAD_W(sinks), brows(w.lat, DT), rpos0);
+        }
+        if (M > 0) {
+            const RadOperand rpos1 = fold ? rope_pos_slice(s, batch, DT, M) : RAD_NONE;
             RAD_ISSUE_N(c, op_sel_pf, M, brow_slice(w.q_lat, DT, M, H * L),
                         brow_slice(w.q_rope, DT, M, H * R), kv_cache(kv, layer),
                         brow_slice(sel, sel0 + DT, M, K), brow_slice(len, DT, M, 1), RAD_W(sinks),
-                        brow_slice(w.lat, DT, M, H * L));
+                        brow_slice(w.lat, DT, M, H * L), rpos1);
+        }
     }
 
     /* The prefill queries' bounds rebased to 0: the compact pass's own (QueryRows::pf_cu), else
@@ -795,6 +909,9 @@ struct Attn {
         const int64_t abs_rows = selecting ? T : p.nonabs ? p.DT : T;
         /* G-3c: every row of a small step is absorbed, so one launch gives o_proj its codes. */
         const bool fused_q = op_expand_quant && abs_rows == T && T > 0 && T <= kFuseRows;
+        const bool use_aq_out = out.is_ktq() && aq_out.takes(T);
+        const bool use_prep_out = out.is_ktq() && !use_aq_out && prep_out.takes(T);
+        const bool skip_gate = use_aq_out || use_prep_out;
         if (abs_rows > 0) {
             RAD_ISSUE_N(c, op_absorb, abs_rows, brows(w.q_nope, abs_rows), RAD_W(kv_b),
                         brows(w.q_lat, abs_rows));
@@ -814,10 +931,10 @@ struct Attn {
                 selected(c, queries, p, sel, len, sel0);
             else
                 paged(c, queries, p, !p.nonabs, rows);
-            if (fused_q)
+            if (fused_q && !skip_gate)
                 RAD_ISSUE_N(c, op_expand_quant, T, brows(w.lat, T), RAD_W(kv_b), brows(w.gate, T),
                             brows(out.q8, T), brows(out.s8, T));
-            else if (op_expand_gate)
+            else if (op_expand_gate && !skip_gate)
                 RAD_ISSUE_N(c, op_expand_gate, abs_rows, brows(w.lat, abs_rows), RAD_W(kv_b),
                             brows(w.gate, abs_rows), brows(w.ag, abs_rows));
             else
@@ -826,13 +943,21 @@ struct Attn {
         }
         if (p.nonabs && !selecting && p.T > p.DT) dense(c, batch, rows, p);
         /* the rows the fused expansion has not gated already */
-        const int64_t g0 = op_expand_gate ? abs_rows : 0;
-        if (g0 < T) {
-            const int64_t vw = a.v_width();
-            RAD_ISSUE_N(c, op_gate, T - g0, brow_slice(w.ao, g0, T - g0, vw),
-                        brow_slice(w.gate, g0, T - g0, vw), brow_slice(w.ag, g0, T - g0, vw));
+        if (!skip_gate) {
+            const int64_t g0 = op_expand_gate ? abs_rows : 0;
+            if (g0 < T) {
+                const int64_t vw = a.v_width();
+                RAD_ISSUE_N(c, op_gate, T - g0, brow_slice(w.ao, g0, T - g0, vw),
+                            brow_slice(w.gate, g0, T - g0, vw), brow_slice(w.ag, g0, T - g0, vw));
+            }
         }
-        out.step(c, act(w.ag), w.o, T, 0, 0, -1, fused_q);
+        if (out.is_ktq()) {
+            const rad::ktq::KtqAq* aqo = use_aq_out ? aq_out.issue(c, T) : nullptr;
+            const rad::ktq::KtqNtPrep* prepo = use_prep_out ? prep_out.issue(c, T) : nullptr;
+            out.step_ktq(c, w.ag, w.o, T, 0, T, -1, aqo, prepo);
+        } else {
+            out.step(c, act(w.ag), w.o, T, 0, 0, -1, fused_q);
+        }
         if (fused_tail) return;
         prefetch_beside(c, op_pf, pf_w, prefetch_height(batch));
         issue_all_reduce(c, op_ar, w.o, T, s.n_embd);
@@ -862,6 +987,8 @@ struct Attn {
         if (cut.n0 <= 0 || cut.n1 <= 0 || cut.n0 + cut.n1 != p.T) return false;
         if (op_expand_quant && p.T <= kFuseRows) return false;
         const bool selecting = !sliding && p.select;
+        if ((selecting || !p.nonabs) && fold_qrope(p, batch) && s.mrope && batch->rope_pos)
+            return false;
         if (selecting) return op_sel_pf != 0;
         if (p.nonabs) return op_dense && op_lat_copy && op_kvb && op_split && op_qn_copy && op_qr_copy;
         return op_paged_pf && cut.used_slot(kv) >= 0;
@@ -887,22 +1014,27 @@ struct Attn {
         auto rows_of = [&](rad_buf b, int64_t pitch) { return brow_slice(b, r0, n, pitch); };
         const RadOperand qcu = brow_slice(cut.buf, cut.base + (piece ? 2 : 0), 2, 1);
         const bool selecting = !sliding && p.select;
+        const bool use_aq_out = out.is_ktq() &&
+            (aq_out.f16_at(n) || (aq_out.op && n >= aq_out.min_rows));
+        const bool use_prep_out = out.is_ktq() && !use_aq_out && prep_out.takes(n);
+        const bool skip_gate = use_aq_out || use_prep_out;
         if (selecting || !p.nonabs) {
+            const RadOperand rpos = fold_qrope(p, batch) ? rope_pos_slice(s, batch, r0, n) : RAD_NONE;
             RAD_ISSUE_N(c, op_absorb, n, rows_of(w.q_nope, H * N), RAD_W(kv_b), rows_of(w.q_lat, H * L));
             if (selecting) {
                 const int64_t K = s.ix_group_topk;
                 RAD_ISSUE_N(c, op_sel_pf, n, rows_of(w.q_lat, H * L), rows_of(w.q_rope, H * R),
                             kv_cache(kv, layer), brow_slice(sel, sel0 + r0, n, K),
-                            brow_slice(len, r0, n, 1), RAD_W(sinks), rows_of(w.lat, H * L));
+                            brow_slice(len, r0, n, 1), RAD_W(sinks), rows_of(w.lat, H * L), rpos);
             } else {
                 const RadOperand used = piece ? praw(kb->seqused, RAD_I32, 1)
                                               : brow_slice(cut.buf, cut.base + cut.used_slot(kv), 1, 1);
                 RAD_ISSUE_N(c, op_paged_pf, n, rows_of(w.q_lat, H * L), rows_of(w.q_rope, H * R),
                             kv_cache(kv, layer),
                             praw2(kb->block_table, RAD_I32, 1, kb->block_table_pitch), used, qcu,
-                            RAD_W(sinks), rows_of(w.lat, H * L));
+                            RAD_W(sinks), rows_of(w.lat, H * L), rpos);
             }
-            if (op_expand_gate)
+            if (op_expand_gate && !skip_gate)
                 RAD_ISSUE_N(c, op_expand_gate, n, rows_of(w.lat, H * L), RAD_W(kv_b),
                             rows_of(w.gate, vw), rows_of(w.ag, vw));
             else
@@ -930,9 +1062,15 @@ struct Attn {
                         piece ? brows(w.cu_p, 2) : brow_slice(cut.buf, cut.base, 2, 1), RAD_W(sinks),
                         rows_of(w.ao, vw));
         }
-        if (!(selecting || !p.nonabs) || !op_expand_gate)
+        if (!skip_gate && (!(selecting || !p.nonabs) || !op_expand_gate))
             RAD_ISSUE_N(c, op_gate, n, rows_of(w.ao, vw), rows_of(w.gate, vw), rows_of(w.ag, vw));
-        out.step(c, act(w.ag), w.o, p.T, r0, n);
+        if (out.is_ktq()) {
+            const rad::ktq::KtqAq* aqo = use_aq_out ? aq_out.issue_rows(c, r0, n) : nullptr;
+            const rad::ktq::KtqNtPrep* prepo = use_prep_out ? prep_out.issue_rows(c, r0, n) : nullptr;
+            out.step_ktq(c, w.ag, w.o, p.T, r0, n, -1, aqo, prepo);
+        } else {
+            out.step(c, act(w.ag), w.o, p.T, r0, n);
+        }
     }
 };
 

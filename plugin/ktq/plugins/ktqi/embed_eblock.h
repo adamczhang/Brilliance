@@ -44,6 +44,27 @@ int embed_eblock_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
 int embed_eblock_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                         const int* sel, const RadTensor* planes, int n_planes, RadLayout* out);
 int embed_eblock_host_launch(const RadArgs* a, RadStream s);
+int embed_eblock_device_launch(const RadArgs* a, RadStream s);
+void embed_eblock_freed(const void* base, int64_t bytes);
+
+typedef struct EmbedEblockCall {
+    const void*    tokens;
+    const uint8_t* codes;
+    const uint8_t* exc;
+    void*          x;
+    int64_t        M;
+    int64_t        n_embd;
+    int64_t        n_vocab;
+    int64_t        vocab_off;
+    int64_t        x_pitch;
+    int64_t        row_bytes;
+    int64_t        n_full;
+    int64_t        exc_count;
+    uint32_t       tok_i64;
+    uint32_t       x_f32;
+    uint32_t       last_rows;
+    uint8_t        tab[12];
+} EmbedEblockCall;
 
 #ifdef __cplusplus
 }

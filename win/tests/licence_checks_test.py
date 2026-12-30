@@ -13,9 +13,12 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
 from gate_check_lib import run_checks
+sys.path.insert(0, str(TOOLS.parent / "engine"))
+import components
 from package_audit import (COMGR_LICENCE, GOOSE_ACP_FILES, GOOSE_LICENSE_SHA256, HIP_DLLS, INDEX, MODELS, TEXT_RE,
-                           THIRD, Report, accepted_vendor_paths, check_goose_scheduler, check_internal,
-                           check_licences, check_plugins, expected_plugins)
+                           THIRD, UPI_EXE, UPI_LICENSE, VERIFIED_MODELS, ZIP_DEV_FILE, Report, accepted_vendor_paths,
+                           check_components, check_desktop, check_docs, check_goose_scheduler,
+                           check_internal, check_licences, check_manifest, check_plugins, check_server, expected_plugins)
 
 SCOPE = "win/tools/profile-scope.json"
 PROFILE = "win/profiles/tiny.yaml"
@@ -74,7 +77,7 @@ def source_fixture():
     return {path: text.encode("utf-8") for path, text in files.items()}
 
 
-def package_fixture(source, hip):
+def package_fixture(source, hip, *, server=False):
     files = {"bin/tiny-runtime.dll": b"dll", "bin/avcodec-62.dll": b"dll", "bin/WebView2Loader.dll": b"dll",
              THIRD + "/ffmpeg.LICENSE.txt": b"GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1\n"}
     files.update({f"{THIRD}/{name}": b"Runtime licence or notice\n" for name in PACKAGE_TEXTS})
@@ -92,6 +95,13 @@ def package_fixture(source, hip):
     if hip:
         files.update({"bin/" + dll: b"hip dll" for dll in HIP_DLLS})
         files[THIRD + "/" + COMGR_LICENCE] = b"COMGR notice\n"
+    if server:
+        del files["bin/WebView2Loader.dll"]
+        for name in PACKAGE_TEXTS:
+            del files[THIRD + "/" + name]
+        files["MANIFEST.json"] = json.dumps({
+            "edition": "server", "package": "Brilliance-1.0.0-abcdef1-win64-server" + ("" if hip else "-cpu"),
+        }).encode()
     return files
 
 
@@ -105,6 +115,7 @@ class LicenceChecksTest(unittest.TestCase):
         if package is not None:
             ctx.zip_names = package.keys
             ctx.zip_read = package.__getitem__
+            ctx.manifest = json.loads(package.get("MANIFEST.json", b"{}"))
         return {name: result for name, _, result in
                 run_checks(TOOLS / "gate_checks", ctx, pre_snapshot=package is None)}
 
@@ -278,6 +289,30 @@ class LicenceChecksTest(unittest.TestCase):
         report = self.audit(package_fixture(self.source, hip=False))
         self.assertEqual(report.errors + report.warnings, [])
 
+    def test_server_shares_index_but_only_omits_full_notices(self):
+        for hip in (False, True):
+            files = package_fixture(self.source, hip, server=True)
+            self.assertEqual(files[INDEX], self.source[RUNTIME_INDEX])
+            report = self.audit(files)
+            self.assertEqual(report.errors + report.warnings, [])
+            result = self.checks(files)["runtime-licences"]
+            self.assertEqual(result["verdict"], "pass", result)
+            required = ["ffmpeg.LICENSE.txt", "tiny-runtime.NOTICE"]
+            if hip:
+                required.append(COMGR_LICENCE)
+            for name in required:
+                missing = files.copy()
+                del missing[f"{THIRD}/{name}"]
+                self.assertIn(name + " is required", "\n".join(self.audit(missing).errors))
+                self.assert_failure(self.checks(missing), "runtime-licences", name + " is required")
+            for name in PACKAGE_TEXTS:
+                extra = {**files, f"{THIRD}/{name}": b"unexpected"}
+                self.assertIn(name, "\n".join(self.audit(extra).errors))
+            for manifest in (b"{}", b'{"edition":"full"}', b'{"edition":"Server"}'):
+                errors = "\n".join(self.audit({**files, "MANIFEST.json": manifest}).errors)
+                for name in PACKAGE_TEXTS:
+                    self.assertIn(name + " is required", errors)
+
     def test_hip_package_audit_requires_comgr_text(self):
         files = package_fixture(self.source, hip=True)
         report = self.audit(files)
@@ -288,16 +323,321 @@ class LicenceChecksTest(unittest.TestCase):
         self.assert_failure(self.checks(files), "runtime-licences", COMGR_LICENCE + " is required")
 
     def test_hip_kernel_prevents_cpu_only_exemption(self):
-        files = package_fixture(self.source, hip=False)
-        files["share/radiance/kernels/libr4d.dll"] = b"hip kernel library"
-        report = self.audit(files)
-        self.assertIn(COMGR_LICENCE + " is required", "\n".join(report.errors))
+        for rel in ("share/radiance/kernels/libr4d.dll", "share/radiance-ktq/kernels/ktqi.dll",
+                    "share/radiance-gguf/kernels/q4g_kernels.dll", "share/radiance/kernels/ktqi.dll",
+                    "share/radiance-q4g/kernels/q4g_kernels.dll"):
+            with self.subTest(rel=rel):
+                files = package_fixture(self.source, hip=False)
+                files[rel] = b"hip kernel library"
+                report = self.audit(files)
+                self.assertIn(COMGR_LICENCE + " is required", "\n".join(report.errors))
+                self.assert_failure(self.checks(files), "runtime-licences", COMGR_LICENCE + " is required")
 
     def test_cpu_only_still_requires_ffmpeg_licence(self):
         files = package_fixture(self.source, hip=False)
         del files[THIRD + "/ffmpeg.LICENSE.txt"]
         report = self.audit(files)
         self.assertIn("ffmpeg.LICENSE.txt is required", "\n".join(report.errors))
+
+
+class EditionAuditTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ["RAD_TEST_TMPDIR"])
+        self.addCleanup(tmp.cleanup)
+        self.stage = Path(tmp.name)
+        self.manifest = {"edition": "server", "brilliance": "1.0.0", "source_commit": "abcdef1" + "0" * 33,
+                         "package": "Brilliance-1.0.0-abcdef1-win64-server-cpu", "files": {}}
+        self.add(VERIFIED_MODELS, b"{}")
+
+    def add(self, rel, data=b"fixture"):
+        path = self.stage / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        self.manifest["files"][rel] = hashlib.sha256(data).hexdigest()
+
+    def audit(self, **fields):
+        (self.stage / "MANIFEST.json").write_text(json.dumps({**self.manifest, **fields}), encoding="utf-8")
+        report = Report()
+        # These small fixtures exercise the outer manifest checks independently
+        # of component regeneration and its complete engine and plugin inventory.
+        with patch("package_audit.check_components"):
+            check_manifest(self.stage, report)
+        return "\n".join(report.errors)
+
+    def test_edition_is_exact_and_must_match_package(self):
+        self.assertEqual(self.audit(), "")
+        for invalid in ("Server", "FULL", "", None, 1, ["server"]):
+            self.assertIn("invalid edition", self.audit(edition=invalid))
+        full = "Brilliance-1.0.0-abcdef1-win64-cpu"
+        self.assertIn("package name", self.audit(package=full))
+        self.assertIn("package name", self.audit(edition="full"))
+        self.assertIn("variant", self.audit(variant="server"))
+        for key in ("betterbench", "goose_scheduler", "upi"):
+            self.assertIn(key, self.audit(**{key: None}))
+        # Omitting edition cannot turn the new layout into an old Full package.
+        self.assertIn("upi provenance", self.audit(edition="full", package=full))
+        del self.manifest["edition"]
+        self.assertIn("upi provenance", self.audit(package=full))
+        self.assertIn("package name", self.audit())
+
+    def test_verified_models_required_in_both_editions(self):
+        del self.manifest["files"][VERIFIED_MODELS]
+        (self.stage / VERIFIED_MODELS).unlink()
+        self.assertIn("missing " + VERIFIED_MODELS, self.audit())
+        self.assertIn("missing " + VERIFIED_MODELS, self.audit(edition="full", upi={}))
+
+    def test_full_gpu_package_name(self):
+        base = "Brilliance-1.0.0-abcdef1-win64"
+        self.assertIn("handoff", self.audit(edition="full", package=base + "-full", handoff="legacy-to-full"))
+        for suffix in ("", "-server", "-full-cpu"):
+            self.assertIn("package name", self.audit(edition="full", package=base + suffix))
+        errors = self.audit(edition="full", package=base + "-full", toolchain={"gpu_targets": []})
+        self.assertNotIn("package name", errors)
+        self.assertIn("gpu_targets", errors)
+        self.assertIn("missing or mismatched Brilliance Runtime", errors)
+
+    def test_upi_release_pins(self):
+        pin = accepted_vendor_paths()["tools/upi/upi.exe"]
+        self.assertEqual(pin["sha256"], "29703ea7c6e9cf570139bdeed86a52533e9e6d96de15bf40962782a21c960409")
+        self.assertEqual(pin["license_sha256"], "dfa1c5de9de5ea19a0eba4f2464dc27c22cb36715ad9f380d4b7e46a267e34d5")
+
+    def stage_upi(self):
+        self.add(UPI_EXE, b"pinned executable")
+        self.add(UPI_LICENSE, b"pinned licence")
+        for name in ("upi_chat.py", "profile_fit.py", "verified_models.py", "attachments.py", "chat.js", "chat.css"):
+            self.add("dashboard/" + name)
+        files = self.manifest["files"]
+        pins = {UPI_EXE: {"sha256": files[UPI_EXE], "license_sha256": files[UPI_LICENSE], "accounts": []}}
+        self.enterContext(patch("package_audit.accepted_vendor_paths", return_value=pins))
+        return {"version": "0.5.15", "sha256": files[UPI_EXE]}
+
+    def stage_full(self):
+        self.manifest.update(edition="full", package="Brilliance-1.0.0-abcdef1-win64-cpu")
+        for tool in ("rad-info.exe", "rad-convert.exe", "rad-sidecar.exe", "rad-drafter.exe",
+                     "rad-tokcheck.exe", "rad-export", "rad-export.cmd"):
+            self.add("bin/" + tool)
+
+    def test_zip_developer_exclusions_match_both_powershell_checks(self):
+        for script in (TOOLS.parent / "package.ps1", TOOLS / "package-check.ps1"):
+            self.assertIn("'" + ZIP_DEV_FILE.pattern + "'", script.read_text(encoding="utf-8"), script)
+
+    def test_full_zip_requires_retained_tools(self):
+        self.stage_full()
+        self.manifest["upi"] = self.stage_upi()
+        self.add("share/radiance/kernels/libref.dll")
+        self.add("share/radiance/recipes/sample.recipe")
+        self.assertEqual(self.audit(), "")
+        for rel in sorted(self.manifest["files"]):
+            if rel.startswith("bin/rad-"):
+                del self.manifest["files"][rel]
+                (self.stage / rel).unlink()
+                self.assertIn("missing Full tool " + rel, self.audit())
+                self.add(rel)
+
+    def test_full_zip_rejects_hashed_developer_files_but_keeps_historical_ownership(self):
+        self.stage_full()
+        self.manifest["upi"] = self.stage_upi()
+        paths = ("bin/rad-kbench.exe", "bin/RAD-YAML.EXE", "bin/rad-schemas.exe",
+                 "bin/rad-kbench.pdb", "bin/rad-schemas.map", "share/radiance/kernels.rkb",
+                 "share/radiance/kernels_moe.rkb", "share/radiance/fixtures/model.RKB")
+        for rel in paths:
+            self.add(rel)
+        errors = self.audit()
+        for rel in paths:
+            self.assertIn("developer file in ZIP: " + rel, errors)
+            # A previous install must keep its original ownership for repair and rollback.
+            self.assertEqual(components.product_for(rel), "diagnostics")
+            self.assertEqual(components.classify(rel), "engine")
+
+    def test_pre_edition_full_keeps_its_tools_and_replays(self):
+        del self.manifest["edition"]
+        self.manifest.update(brilliance="0.4.2", package="Brilliance-0.4.2-abcdef1-win64-cpu")
+        del self.manifest["files"][VERIFIED_MODELS]
+        (self.stage / VERIFIED_MODELS).unlink()
+        self.add("bin/rad-kbench.exe")
+        self.add("share/radiance/kernels.rkb")
+        components.validate_manifest(self.manifest)
+        self.assertEqual(self.audit(), "")
+
+    def test_full_requires_exact_upi_provenance_and_pinned_files(self):
+        self.stage_full()
+        source = self.stage_upi()
+        self.assertIn("upi provenance", self.audit())
+        self.manifest["upi"] = source
+        self.assertEqual(self.audit(), "")
+        for invalid in (None, [], {}, dict(source, version="0.5.14"), dict(source, sha256="1" * 64),
+                        dict(source, extra="unexpected")):
+            self.assertIn("upi provenance", self.audit(upi=invalid))
+        for key in ("goose", "goose_scheduler"):
+            self.assertIn("Goose provenance", self.audit(**{key: None}))
+        # Even updating both hashes in the manifest cannot authorize different bytes.
+        self.add(UPI_EXE, b"substitute")
+        self.add(UPI_LICENSE, b"substitute licence")
+        source["sha256"] = self.manifest["files"][UPI_EXE]
+        self.add("tools/upi/extra.exe")
+        self.add("tools/Goose/goose.exe")
+        self.add("dashboard/goose.js")
+        errors = self.audit()
+        for rel in (UPI_EXE, UPI_LICENSE, "tools/upi/extra.exe", "tools/Goose/goose.exe", "dashboard/goose.js"):
+            self.assertIn(rel, errors)
+
+    def test_standalone_hashes_upi_directly_without_install_manifest(self):
+        (self.stage / VERIFIED_MODELS).unlink()
+        del self.manifest["files"][VERIFIED_MODELS]
+        self.stage_upi()
+        for module in components.SHARED_MODULES:
+            self.add("engine/" + module)
+        for rel in ("Brilliance Desktop.exe", "bin/BrillianceDashboard.exe", "bin/WebView2Loader.dll",
+                    "dashboard/desktop_engine.py", "dashboard/desktop_engine.js", "dashboard/index.html",
+                    "tools/dashboard.ps1", "runtime/python/python.exe", "bin/msvcp140.dll",
+                    "bin/vcruntime140.dll", "bin/vcruntime140_1.dll",
+                    THIRD + "/WebView2.LICENSE.txt", THIRD + "/WebView2.NOTICE.txt"):
+            self.add(rel)
+        (self.stage / "user").mkdir()
+
+        def errors():
+            report = Report()
+            with patch("package_audit.DESKTOP_ONLY", True):
+                check_desktop(self.stage, report)
+            return "\n".join(report.errors)
+
+        self.assertEqual(errors(), "")
+        for rel in (UPI_EXE, UPI_LICENSE, "dashboard/upi_chat.py", "dashboard/profile_fit.py",
+                    "dashboard/verified_models.py", "dashboard/attachments.py", "dashboard/chat.js", "dashboard/chat.css"):
+            with self.subTest(rel=rel):
+                original = (self.stage / rel).read_bytes()
+                (self.stage / rel).unlink()
+                self.assertIn(rel, errors())
+                self.add(rel, original)
+        self.add(UPI_EXE, b"substitute")
+        self.add(UPI_LICENSE, b"substitute licence")
+        self.add("Updater.exe")
+        self.add("engine/manage.py")
+        self.add(VERIFIED_MODELS)
+        result = errors()
+        for rel in (UPI_EXE, UPI_LICENSE, "Updater.exe", "engine/manage.py", VERIFIED_MODELS):
+            self.assertIn(rel, result)
+        self.add("MANIFEST.json", b"{}")
+        self.assertIn("MANIFEST.json", errors())
+
+    def test_server_requires_current_component_contract(self):
+        for extra in ({}, {"components": {"schema": 1}}):
+            path = self.stage / "MANIFEST.json"
+            path.write_text(json.dumps({**self.manifest, **extra}), encoding="utf-8")
+            report = Report()
+            check_manifest(self.stage, report)
+            self.assertIn("Server requires components schema 2", "\n".join(report.errors))
+
+    def test_receipt_validation_only_for_product_manifests(self):
+        components = {"schema": 2}
+        self.manifest["components"] = components
+        with patch("package_audit._load_source_helper") as load:
+            helper = load.return_value
+            helper.build_components.return_value = components
+            report = Report()
+            check_components(str(self.stage), self.manifest, report)
+            self.assertEqual(report.errors, [])
+            helper.check_product_stage.assert_not_called()
+
+            components["products"] = {}
+            for error in (ValueError("invalid receipt"), OSError("unreadable receipt")):
+                helper.check_product_stage.reset_mock()
+                helper.check_product_stage.side_effect = error
+                report = Report()
+                check_components(str(self.stage), self.manifest, report)
+                helper.check_product_stage.assert_called_once_with(self.stage, self.manifest)
+                self.assertEqual(report.errors, ["components: " + str(error)])
+
+    def test_product_receipts_are_hashed_like_payload_files(self):
+        for name in ("server", "updater"):
+            self.add(f"components/{name}/MANIFEST.json", b"{}")
+        self.assertEqual(self.audit(), "")
+        (self.stage / "components/server/MANIFEST.json").write_bytes(b"changed")
+        del self.manifest["files"]["components/updater/MANIFEST.json"]
+        errors = self.audit()
+        self.assertIn("components/server/MANIFEST.json does not match its SHA-256", errors)
+        self.assertIn("components/updater/MANIFEST.json is not listed", errors)
+
+    def test_server_rejects_full_payload_even_with_correct_hashes(self):
+        paths = ("Brilliance Desktop.exe", "dashboard/model_plugins.py", "tools/goose/goose.exe",
+                 "tools/upi/upi.exe", "tools/upi/LICENSE.txt", "dashboard/upi_chat.py",
+                 "bin/WebView2Loader.dll", "runtime/python/Lib/site-packages/betterbench/cli.py",
+                 "runtime/python/Lib/site-packages/numpy/__init__.py", "bin/RAD-CONVERT.EXE",
+                 "bin/rad-sidecar.exe", "bin/rad-export", "bin/rad-export.cmd", "bin/rad-drafter.exe",
+                 "bin/rad-info.exe", "bin/radiance.map",
+                 "libexec/brilliance/resolve-stacks.py", "tools/STACKS.md",
+                 "bin/tekken-to-hf.cmd", "libexec/brilliance/tekken_to_hf.py",
+                 "share/radiance/quantizers/libquant.dll", "share/radiance/recipes/test.recipe",
+                 "bin/rad-tokcheck.exe", "bin/rad-schemas.exe", "bin/rad-yaml.exe", "bin/rad-kbench.exe",
+                 "bin/device_test.exe", "bin/r4d_selftest.exe", "share/radiance/kernels.rkb",
+                 "share/radiance/fixtures/extra.txt", "tools/validate-rdna4.ps1",
+                 *(f"{THIRD}/{name}" for name in PACKAGE_TEXTS))
+        for path in paths:
+            self.add(path)
+        errors = self.audit()
+        for path in paths:
+            self.assertIn("Full-only file in Server: " + path, errors)
+
+    def test_server_runtime_and_hashes(self):
+        host, rank = "runtime/brt/radiance.exe", "bin/radiance.exe"
+        self.manifest.update(package="Brilliance-1.0.0-abcdef1-win64-server",
+                             toolchain={"gpu_targets": ["gfx1201", "gfx1200"]},
+                             brilliance_runtime=dict(schema=2, mode="integrated", device="brt-hip",
+                                                     supervisor=host, rank=rank,
+                                                     source_commit=self.manifest["source_commit"]))
+        self.add(host, b"supervisor")
+        self.add(rank, b"worker")
+        for path in ("bin/avcodec-62.dll", "runtime/brt/avcodec-62.dll", "libexec/brilliance/native-local.yaml"):
+            self.add(path)
+        self.assertIn("missing launch component engine/model_plugins.py", self.audit())
+        self.add("engine/model_plugins.py")
+        self.assertEqual(self.audit(), "")
+        self.assertIn("gpu_targets", self.audit(toolchain={"gpu_targets": ["gfx1200"]}))
+        self.add("runtime/brt/avcodec-62.dll", b"wrong copy")
+        self.assertIn("dependency mismatch", self.audit())
+        (self.stage / rank).write_bytes(b"changed")
+        self.assertIn("does not match its SHA-256", self.audit())
+
+    def test_server_launchers(self):
+        for module in components.SERVER_MODULES:
+            self.add("engine/" + module)
+        for path in ("Brilliance Server.cmd", "serve.ps1", "Updater.exe", "bin/radiance.exe",
+                     "tools/support-report.ps1",
+                     "libexec/brilliance/support-v1.json", "libexec/brilliance/native-local.yaml",
+                     "runtime/python/python.exe", "bin/brl-stacks.exe"):
+            self.add(path)
+        (self.stage / "user").mkdir()
+        report = Report()
+        check_server(self.stage, report)
+        self.assertEqual(report.errors, [])
+        for path in ("engine/manage.py", "engine/hfget.py", "bin/brl-stacks.exe"):
+            (self.stage / path).unlink()
+        (self.stage / "tools/support-report.ps1").unlink()
+        (self.stage / "libexec/brilliance/support-v1.json").unlink()
+        check_server(self.stage, report)
+        for path in ("engine/manage.py", "engine/hfget.py", "bin/brl-stacks.exe"):
+            self.assertIn(path + " is missing", "\n".join(report.errors))
+        self.assertIn("tools/support-report.ps1 is missing", "\n".join(report.errors))
+        self.assertIn("libexec/brilliance/support-v1.json is missing", "\n".join(report.errors))
+
+    def test_server_guides(self):
+        docs = [("win/app/README.txt", "README.txt"), ("win/SERVER.md", "docs/SERVER.md"),
+                ("win/tools/stacks/README.md", "tools/STACKS.md"),
+                ("win/DASHBOARD.md", "docs/DASHBOARD.md"),
+                ("win/rdna4/VALIDATE-RDNA4.md", "docs/VALIDATE-RDNA4.md"),
+                ("win/rdna4/VALIDATE-GFX1200.md", "docs/VALIDATE-GFX1200.md")]
+        (self.stage / "MANIFEST.json").write_bytes(b'{"edition":"server"}')
+        self.add("README.txt", (TOOLS.parent / "app/README-server.txt").read_bytes())
+        self.add("docs/SERVER.md", (TOOLS.parent / "SERVER.md").read_bytes())
+        with patch("package_audit.docs_check.RELEASE_DOCS", docs):
+            report = Report()
+            check_docs(self.stage, TOOLS.parents[1], report)
+            self.assertEqual(report.errors, [])
+            self.add("README.txt", (TOOLS.parent / "app/README.txt").read_bytes())
+            self.add("docs/DASHBOARD.md")
+            check_docs(self.stage, TOOLS.parents[1], report)
+            self.assertIn("README.txt differs", "\n".join(report.errors))
+            self.assertIn("docs/DASHBOARD.md ships", "\n".join(report.errors))
 
 
 class NativePathAuditTest(unittest.TestCase):
@@ -357,6 +697,14 @@ class NativePathAuditTest(unittest.TestCase):
         self.assertIn("UnexpectedVendor appears in 2 files", "\n".join(report.warnings))
         self.assertNotIn("accepted vendor path", "\n".join(changed.notes))
         self.assertIn(f"FixtureVendor appears in 1 files ({path})", "\n".join(changed.warnings))
+
+    def test_only_exact_upi_bytes_and_location_get_vendor_path_rules(self):
+        data = b"RSDS\0G:/vendor/build/upi.pdb\0"
+        pin = {UPI_EXE: {"sha256": hashlib.sha256(data).hexdigest(), "accounts": []}}
+        with patch("package_audit.accepted_vendor_paths", return_value=pin):
+            self.assertEqual(self.audit({UPI_EXE: data}).errors, [])
+            self.assertTrue(self.audit({UPI_EXE: data + b"changed"}).errors)
+            self.assertTrue(self.audit({"bin/upi.exe": data}).errors)
 
     def test_optional_goose_requires_launcher_and_installer_without_full_cli(self):
         path = "tools/goose/goose.exe"
@@ -461,22 +809,28 @@ class NativePathAuditTest(unittest.TestCase):
 class PluginAuditTest(unittest.TestCase):
     """check_plugins (plugload-2612): every plugin a shipped profile needs is in a GPU package."""
 
-    def package(self, drop=(), extra=(), cpu=False, copy_stock=False):
+    def package(self, drop=(), extra=(), cpu=False, copy_stock=False, server=False):
         root = Path(tempfile.mkdtemp(dir=os.environ["RAD_TEST_TMPDIR"]))
-        variant = "win64-cpu" if cpu else "win64"
-        (root / "MANIFEST.json").write_text(json.dumps({"package": variant}), encoding="utf-8")
+        variant = "win64-server" if server else "win64-full"
+        if cpu:
+            variant = "win64-server-cpu" if server else "win64-cpu"
+        manifest = {"package": variant}
+        if server:
+            manifest["edition"] = "server"
+        (root / "MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
         helpers = root / "libexec/brilliance"
         helpers.mkdir(parents=True)
-        for source in (TOOLS.parent / "cmake/package.tsv", TOOLS.parent / "libexec/activation.ps1"):
-            (helpers / source.name).write_bytes(source.read_bytes())
-        for rel in expected_plugins(cpu).union(extra):
+        (helpers / "package.tsv").write_bytes((TOOLS.parent / "cmake/package.tsv").read_bytes())
+        (root / "engine").mkdir(exist_ok=True)
+        (root / "engine/activation.py").write_bytes((TOOLS.parent / "engine/activation.py").read_bytes())
+        for rel in expected_plugins(cpu, server=server).union(extra):
             if rel not in drop:
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
                 (root / rel).write_bytes(b"MZ" + rel.encode())
         if copy_stock:
             stock = root / "share/radiance/architectures/qwen4exp_fp8.dll"
             (root / "share/radiance-looper/architectures/qwen4exp_fp8.dll").write_bytes(stock.read_bytes())
-        (root / "profiles").mkdir(parents=True)
+        (root / "profiles").mkdir(parents=True, exist_ok=True)
         (root / "profiles/ds-v4-pro-qwen35-9b-heretic-1card.yaml").write_text(
             "server:\n  kernels: libr3d,libavx\n", encoding="utf-8")
         (root / "profiles/ling.yaml").write_text("server:\n  kernels: libr4d,libavx,ktqi  # ranked\nmodels:\n  a:\n"
@@ -495,8 +849,18 @@ class PluginAuditTest(unittest.TestCase):
         self.assertEqual(rep.errors, [])
         self.assertIn("ktqi", "\n".join(rep.notes))
 
+    def test_server_omits_only_the_quantizer(self):
+        quantizer = "share/radiance/quantizers/libquant.dll"
+        for cpu in (False, True):
+            self.assertIn(quantizer, expected_plugins(cpu))
+            self.assertEqual(expected_plugins(cpu, server=True), expected_plugins(cpu) - {quantizer})
+            self.assertEqual(self.package(cpu=cpu, server=True).errors, [])
+            errors = self.package(cpu=cpu, server=True, extra={quantizer}).errors
+            self.assertIn("unexpected plugin file: " + quantizer, "\n".join(errors))
+            self.assertIn(quantizer + " is missing", "\n".join(self.package(cpu=cpu, drop={quantizer}).errors))
+
     def test_missing_kernel_plugin_names_the_profile(self):
-        rep = self.package(drop={"share/radiance/kernels/ktqi.dll"})
+        rep = self.package(drop={"share/radiance-ktq/kernels/ktqi.dll"})
         self.assertIn("profiles/ling.yaml names the kernel plugin ktqi", "\n".join(rep.errors))
 
     def test_wrong_home_does_not_supply_a_private_kernel(self):
@@ -534,31 +898,45 @@ class PluginAuditTest(unittest.TestCase):
 
     def test_missing_plugin_home_and_architectures(self):
         rep = self.package(drop={"share/radiance-ernie55/kernels/libr4d_ernie55.dll",
-                                 "share/radiance/architectures/bailing_ktq.dll"})
+                                 "share/radiance-ktq/architectures/bailing_ktq.dll"})
         text = "\n".join(rep.errors)
         self.assertIn("libr4d_ernie55", text)
         self.assertIn("bailing_ktq.dll is missing", text)
 
-    def test_coder_private_kernel_and_host_importer(self):
+    def test_retired_coder_files_are_rejected(self):
+        stale = {"share/radiance-gguf/architectures/qwen4exp_gguf.dll",
+                 "share/radiance-gguf/quantizers/ggufimport.dll", "share/radiance-gguf/kernels/q4g_kernels.dll",
+                 "share/doc/radiance/third_party/gguf-on-radiance.NOTICE", "tools/gguf-coder/pack_windows.py",
+                 "docs/GGUF-CODER.md", "profiles/flashnext-coder-gguf-1card.yaml",
+                 "bin/Q4G_STUB.DLL", "bin/q4g_ref.dll", "bin/qwen4exp_gguf.dll", "bin/ggufimport.dll",
+                 "bin/q4g_kernels.dll"}
         for cpu in (True, False):
-            expected = expected_plugins(cpu)
-            self.assertIn("share/radiance/architectures/qwen4exp_gguf.dll", expected)
-            self.assertIn("share/radiance/quantizers/ggufimport.dll", expected)
-            self.assertEqual("share/radiance-q4g/kernels/q4g_kernels.dll" in expected, not cpu)
-            self.assertFalse(any(p.endswith(("q4g_ref.dll", "q4g_stub.dll")) for p in expected))
-        for stem in ("q4g_ref", "q4g_stub", "q4g_kernels"):
-            wrong = f"share/radiance/kernels/{stem}.dll"
-            self.assertIn("unexpected plugin file: " + wrong, "\n".join(self.package(extra={wrong}).errors))
+            with self.subTest(cpu=cpu):
+                self.assertTrue(expected_plugins(cpu).isdisjoint(stale))
+                errors = "\n".join(self.package(cpu=cpu, extra=stale).errors)
+                for path in stale:
+                    self.assertIn("unexpected plugin file: " + path, errors)
 
-    def test_nemochonk_stock_architectures_and_gpu_kernels(self):
+    def test_provider_copies_outside_their_homes_are_rejected(self):
+        stale = {"share/radiance/architectures/hyv4flash_ktq.dll", "share/radiance/quantizers/ggufimport.dll",
+                 "share/radiance/architectures/qwen4exp_gguf.dll", "share/radiance/kernels/ktqi.dll",
+                 "share/radiance-q4g/kernels/q4g_kernels.dll", "share/radiance-ktq/kernels/q4g_kernels.dll",
+                 "share/radiance-gguf/kernels/ktqi.dll", "share/radiance-ktq/ktqi.dll", "bin/KTQI.DLL"}
+        for cpu in (False, True):
+            errors = "\n".join(self.package(extra=stale, cpu=cpu).errors)
+            for path in stale:
+                self.assertIn("unexpected plugin file: " + path, errors)
+
+    def test_nemochonk_stock_and_ktq_architectures_and_gpu_kernels(self):
         for cpu in (False, True):
             expected = expected_plugins(cpu)
-            for stem in ("mistrallarge5", "nemochonk_ktq"):
-                path = f"share/radiance/architectures/{stem}.dll"
+            for path in ("share/radiance/architectures/mistrallarge5.dll",
+                         "share/radiance-ktq/architectures/nemochonk_ktq.dll"):
                 self.assertIn(path, expected)
                 self.assertIn(path + " is missing", "\n".join(self.package(drop={path}, cpu=cpu).errors))
-            for stem in ("nano_r4d", "ktqi", "libr4d_nemochonk"):
-                self.assertEqual(f"share/radiance/kernels/{stem}.dll" in expected, not cpu)
+            for path in ("share/radiance/kernels/nano_r4d.dll", "share/radiance-ktq/kernels/ktqi.dll",
+                         "share/radiance-ktq/kernels/libr4d_nemochonk.dll"):
+                self.assertEqual(path in expected, not cpu)
 
     def test_cpu_package_requires_only_its_catalog(self):
         self.assertEqual(self.package(cpu=True).errors, [])

@@ -1698,7 +1698,9 @@ int Engine::follow() {
         if (s >= 0 && b->draft_pass == 0 && h.kind != ppc::kCmdModel) {
             tiering_dispatch(r, b->step, b->n_tok > b->n_seq);
             if (lending_) follow_post(r);
-            r.ctx.ct_poll();
+            /* A follower cannot invalidate the leader's requests locally. Signal the
+             * failed step through the job instead of ignoring missing expert rows. */
+            if (r.ctx.ct_poll()) s = RAD_E_DEVICE;
             profile_tick(r, b->step);
         }
         if (s < 0) { fail(s, h.step); break; }
@@ -1721,7 +1723,7 @@ int Engine::follow() {
              "sections applied %s", index, (unsigned long long)passes, (unsigned long long)packets,
              kinds.empty() ? "none" : kinds.c_str(), secs.empty() ? "none" : secs.c_str());
     ppc_log_moves(r);
-    xstats_close();
+    xstats_close(rc >= 0 || rc == RAD_E_CANCELLED);
     ppc_log_tier(r);
     ppc_leaving(rc < 0 && rc != RAD_E_CANCELLED);
     return rc;

@@ -30,41 +30,10 @@
 namespace rad {
 
 /* ------------------------------------------------------------------ the card's step state */
-/* Every rank's zeroed StepSlots and sorted end-of-generation ids, and the pinned host copy of rank
- * 0's slots the step reads back. Allocated once at start, so the step path never allocates. */
-int Engine::step_state_init() {
-    std::vector<int32_t> eog;
-    if (vocab_) eog = vocab_->eog();
-    std::sort(eog.begin(), eog.end());
-    eog.erase(std::unique(eog.begin(), eog.end()), eog.end());
-    /* Scheduler::ends_every_request reads the same ids. */
-    sched_.set_eog(eog);
-    const int64_t n_slot = cfg_.max_seqs > 0 ? cfg_.max_seqs : 1;
-    const int64_t slot_bytes = n_slot * (int64_t)sizeof(StepSlot);
-    for (auto& rk : ranks_) {
-        RAD_TRY(rad_dev_set(rk->device));
-        rk->step_slots = static_cast<StepSlot*>(rad_dev_alloc(slot_bytes, RAD_MEM_DEVICE));
-        rk->n_eog = (int32_t)eog.size();
-        rk->eog = static_cast<int32_t*>(
-            rad_dev_alloc(std::max<int64_t>(1, (int64_t)eog.size()) * 4, RAD_MEM_DEVICE));
-        if (!rk->step_slots || !rk->eog) {
-            RAD_ERR("step state: no device memory for %lld slot(s) on card %d",
-                    (long long)n_slot, rk->device);
-            return RAD_E_NOMEM;
-        }
-        RAD_TRY(rad_memset_async(rk->step_slots, 0, slot_bytes, rk->ctx.stream()));
-        if (!eog.empty())
-            RAD_TRY(rad_memcpy_async(rk->eog, eog.data(), (int64_t)eog.size() * 4,
-                                     rk->ctx.stream()));
-        RAD_TRY(rad_stream_sync(rk->ctx.stream()));
-    }
-    if (!ranks_.empty()) RAD_TRY(rad_dev_set(ranks_[0]->device));
-    slots_host_ = static_cast<StepSlot*>(rad_dev_alloc(slot_bytes, RAD_MEM_HOST_PINNED));
-    if (!slots_host_) return RAD_E_NOMEM;
-
-    /* --draft-coupling: the head's two planes, found by name in the declared program, and the
-     * pinned staging beside them. A program without them is refused rather than served
-     * uncoupled. */
+/* The declared programs already tell us whether the drafter can couple. Bind the handles
+ * before either --plan-only admits the plan or a normal start loads weights. Only the latter
+ * needs the pinned staging and events in step_state_init(). */
+int Engine::plan_draft_coupling() {
     const bool stage0_pipe = pipe_is_first_stage();  // PP2XTP2: hugypufy
     mtp_couple_ = cfg_.draft_coupling && !stage0_pipe;
     if (stage0_pipe && (cfg_.draft_coupling || cfg_.draft_depth_adaptive)) {
@@ -98,6 +67,7 @@ int Engine::step_state_init() {
         const Program& prog = ranks_[0]->program;
         /* By name in each rank's own program: handles index the program that declared them
          * (advance_all), and the draws are staged on every rank. */
+        couple_state_buf_ = 0;
         couple_draws_rank_.assign(ranks_.size(), 0);
         for (size_t r = 0; r < ranks_.size(); ++r) {
             const Program& pr = ranks_[r]->program;
@@ -114,10 +84,12 @@ int Engine::step_state_init() {
         bool all_draws = true;
         for (rad_buf h : couple_draws_rank_) all_draws = all_draws && h;
         if (!all_draws || !couple_state_buf_) {
-            RAD_ERR("--draft-coupling on, but the architecture declared no coupled MTP planes; "
-                    "this model's drafter cannot couple");
-            return RAD_E_STATE;
+            plan_fig_.refusal = "--draft-coupling on, but the architecture declared no coupled MTP planes; "
+                                "this model's drafter cannot couple";
+            RAD_ERR("%s", plan_fig_.refusal.c_str());
+            return RAD_E_UNSUPPORTED;
         }
+        const int64_t n_slot = cfg_.max_seqs > 0 ? cfg_.max_seqs : 1;
         const RadBufDecl& sd = prog.buffers[couple_state_buf_].decl;
         if (sd.rank != 3 || sd.shape[2] != (int64_t)RAD_MTP_COUPLE_STATE_WORDS ||
             sd.shape[0] < (int64_t)drafter_.depth || sd.shape[1] < n_slot) {
@@ -135,6 +107,43 @@ int Engine::step_state_init() {
         }
         couple_rows_ = sd.shape[1];
         couple_planes_ = sd.shape[0];
+    }
+    return RAD_OK;
+}
+
+/* Every rank's zeroed StepSlots and sorted end-of-generation ids, and the pinned host copy of rank
+ * 0's slots the step reads back. Allocated once at start, so the step path never allocates. */
+int Engine::step_state_init() {
+    std::vector<int32_t> eog;
+    if (vocab_) eog = vocab_->eog();
+    std::sort(eog.begin(), eog.end());
+    eog.erase(std::unique(eog.begin(), eog.end()), eog.end());
+    /* Scheduler::ends_every_request reads the same ids. */
+    sched_.set_eog(eog);
+    const int64_t n_slot = cfg_.max_seqs > 0 ? cfg_.max_seqs : 1;
+    const int64_t slot_bytes = n_slot * (int64_t)sizeof(StepSlot);
+    for (auto& rk : ranks_) {
+        RAD_TRY(rad_dev_set(rk->device));
+        rk->step_slots = static_cast<StepSlot*>(rad_dev_alloc(slot_bytes, RAD_MEM_DEVICE));
+        rk->n_eog = (int32_t)eog.size();
+        rk->eog = static_cast<int32_t*>(
+            rad_dev_alloc(std::max<int64_t>(1, (int64_t)eog.size()) * 4, RAD_MEM_DEVICE));
+        if (!rk->step_slots || !rk->eog) {
+            RAD_ERR("step state: no device memory for %lld slot(s) on card %d",
+                    (long long)n_slot, rk->device);
+            return RAD_E_NOMEM;
+        }
+        RAD_TRY(rad_memset_async(rk->step_slots, 0, slot_bytes, rk->ctx.stream()));
+        if (!eog.empty())
+            RAD_TRY(rad_memcpy_async(rk->eog, eog.data(), (int64_t)eog.size() * 4,
+                                     rk->ctx.stream()));
+        RAD_TRY(rad_stream_sync(rk->ctx.stream()));
+    }
+    if (!ranks_.empty()) RAD_TRY(rad_dev_set(ranks_[0]->device));
+    slots_host_ = static_cast<StepSlot*>(rad_dev_alloc(slot_bytes, RAD_MEM_HOST_PINNED));
+    if (!slots_host_) return RAD_E_NOMEM;
+
+    if (mtp_couple_) {
         /* One entry per card slot, indexed by StepEntry::card as slots_host_ is. */
         couple_by_card_.assign((size_t)n_slot, RadMtpCoupleDraw{});
         couple_draw_stage_ = static_cast<RadMtpCoupleDraw*>(
@@ -359,9 +368,14 @@ void Engine::step_state_fini() {
     if (couple_readback_) rad_dev_free(couple_readback_, RAD_MEM_HOST_PINNED);
     couple_draw_stage_ = nullptr;
     couple_readback_ = nullptr;
-    for (RadEvent& e : couple_copy_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
+    for (size_t i = 0; i < couple_copy_ev_.size(); ++i) {
+        if (i < ranks_.size()) (void)rad_dev_set(ranks_[i]->device);
+        if (couple_copy_ev_[i]) rad_event_destroy(couple_copy_ev_[i]);
+        couple_copy_ev_[i] = nullptr;
+    }
     couple_copy_ev_.clear();
     couple_copy_armed_.clear();
+    if (!ranks_.empty()) (void)rad_dev_set(ranks_[0]->device);
     if (depth_rb_) rad_dev_free(depth_rb_, RAD_MEM_HOST_PINNED);
     depth_rb_ = nullptr;
     for (RadEvent& e : depth_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
@@ -370,7 +384,6 @@ void Engine::step_state_fini() {
     depth_log_ = nullptr;
     sched_.clear_tps_pending();
     prefill_ev_free_n_ = 0;
-    if (!ranks_.empty()) (void)rad_dev_set(ranks_[0]->device);
     for (RadEvent& e : prefill_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
     for (RadEvent& e : prefill_ev_free_) e = nullptr;
     if (step_end_) rad_event_destroy(step_end_);
@@ -1186,6 +1199,10 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
             }
         }
         const auto tC = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lk(build_mu_);
+            fwd_done_ = 0;
+        }
         issue_what_.store(kIssueAll, std::memory_order_release);
         step_batch_.store(db, std::memory_order_release);
         /* Timed separately: the first crossing releases the parked ranks (the wake), the second
@@ -1302,6 +1319,33 @@ void Engine::couple_settle(const StepOut& so) {
     }
 }
 
+/* Verify that the card's acceptance matches the host's for every sampled row in `plan`. */
+static bool check_card_acceptance(const char* drafter_name, const StepPlan& plan,
+                                  const std::vector<int32_t>& first_row,
+                                  const std::vector<int32_t>& accepted,
+                                  const std::vector<int32_t>& token,
+                                  const std::vector<int32_t>& rows,
+                                  const StepSlot* slots_host, const char* pass_desc) {
+    for (size_t i = 0; i < plan.e.size(); ++i) {
+        const StepEntry& e = plan.e[i];
+        if (first_row[i] < 0) continue;
+        const StepSlot& S = slots_host[e.card];   /* in range: the builder refuses others */
+        if (S.acc != accepted[i] || S.tok[0] != token[i]) {
+            const int32_t d0 = (e.n_spec > 0 && e.draft) ? e.draft[0] : -1;
+            const int32_t y0 = (first_row[i] >= 0 && (size_t)first_row[i] < rows.size())
+                                   ? rows[(size_t)first_row[i]]
+                                   : -1;
+            RAD_ERR("drafter '%s': the card accepted %d draft(s) ending in token %d for "
+                    "sequence %llu and the host %d ending in %d; %s ran from the card's "
+                    "(card=%d dev=%d n_spec=%d host_d0=%d y0=%d slot_ctx=%d)",
+                    drafter_name, S.acc, S.tok[0], (unsigned long long)e.seq, accepted[i],
+                    token[i], pass_desc, e.card, e.dev ? 1 : 0, e.n_spec, d0, y0, S.ctx);
+            return false;
+        }
+    }
+    return true;
+}
+
 /* After commit: check the host's acceptance against the card's, publish the proposals through
  * set_draft, and move the history watermark. The card's acceptance positioned every draft pass,
  * so a disagreement is a defect and the step is refused. */
@@ -1313,20 +1357,10 @@ int Engine::finish_serial_drafter(const StepOut& so) {
     }
     if (!serial_drafting()) return RAD_OK;
     const StepPlan& plan = sched_.plan();
-    if (serial_done_ > 0 && serial_rows_ > 0) {
-        for (size_t i = 0; i < plan.e.size(); ++i) {
-            const StepEntry& e = plan.e[i];
-            if (so.first_row[i] < 0) continue;
-            const StepSlot& S = slots_host_[e.card];   /* in range: the builder refuses others */
-            if (S.acc != so.card_acc[i] || S.tok[0] != so.card_token[i]) {
-                RAD_ERR("drafter '%s': the card accepted %d draft(s) ending in token %d for "
-                        "sequence %llu and the host %d ending in %d; the draft passes ran from "
-                        "the card's", drafter_.name, S.acc, S.tok[0],
-                        (unsigned long long)e.seq, so.card_acc[i], so.card_token[i]);
-                return RAD_E_STATE;
-            }
-        }
-    }
+    if (serial_done_ > 0 && serial_rows_ > 0 &&
+        !check_card_acceptance(drafter_.name, plan, so.first_row, so.card_acc, so.card_token, so.rows,
+                               slots_host_, "the draft passes"))
+        return RAD_E_STATE;
     couple_settle(so);
     sched_.serial_end(serial_done_);
     for (DepthPend& pd : depth_pend_) pd.depth = 0;     /* settled above, or never verified */
@@ -1342,9 +1376,17 @@ int Engine::finish_serial_drafter(const StepOut& so) {
     }
     for (int i = 0; i < serial_rows_; ++i) {
         /* No draft for a request the sampler will not speculate on (a constraining grammar that
-         * cannot snapshot its state); the sampler would refuse the next step otherwise. */
-        if (!r0.sampler.allows_speculation(serial_row_[(size_t)i].seq)) continue;
+         * cannot snapshot its state); clear any coupled state left over from a prior step. */
         const uint64_t seq = serial_row_[(size_t)i].seq;
+        if (!r0.sampler.allows_speculation(seq)) {
+            if (mtp_couple_) {
+                for (auto& rk : ranks_) {
+                    const int st = rk->sampler.set_mtp_couple(seq, nullptr, 0);
+                    if (st < 0 && st != RAD_E_NOTFOUND) return st;
+                }
+            }
+            continue;
+        }
         /* Under --draft-depth adaptive the row's own chain: the drafts the step issued ahead was
          * planned with (issue_ahead's expect_draft), a prefix of the rounds that ran. */
         const int row_nodes = depth_cfg_.on ? depth_row_nodes(i) : done;
@@ -1549,6 +1591,10 @@ int Engine::block_pass(const RadBatch* db, const char* what, int step) {
                     "%s", drafter_.name, what, step, rad_strerror(rs));
             return rs;
         }
+    }
+    {
+        std::lock_guard<std::mutex> lk(build_mu_);
+        fwd_done_ = 0;
     }
     issue_what_.store(kIssueAll, std::memory_order_release);
     step_batch_.store(db, std::memory_order_release);
@@ -1890,18 +1936,10 @@ int Engine::finish_block_drafter(const StepOut& so) {
     if (!block_drafting()) return RAD_OK;
     if (block_rows_ > 0) {
         const StepPlan& plan = sched_.plan();
-        for (size_t i = 0; i < plan.e.size(); ++i) {
-            const StepEntry& e = plan.e[i];
-            if (so.first_row[i] < 0) continue;
-            const StepSlot& S = slots_host_[e.card];   /* in range: the builder refuses others */
-            if (S.acc != so.card_acc[i] || S.tok[0] != so.card_token[i]) {
-                RAD_ERR("drafter '%s': the card accepted %d draft(s) ending in token %d for "
-                        "sequence %llu and the host %d ending in %d; the query pass ran from the "
-                        "card's", drafter_.name, S.acc, S.tok[0], (unsigned long long)e.seq,
-                        so.card_acc[i], so.card_token[i]);
-                sched_.block_end();
-                return RAD_E_STATE;
-            }
+        if (!check_card_acceptance(drafter_.name, plan, so.first_row, so.card_acc, so.card_token,
+                                   so.rows, slots_host_, "the query pass")) {
+            sched_.block_end();
+            return RAD_E_STATE;
         }
     }
     couple_settle(so);
@@ -1934,8 +1972,16 @@ int Engine::finish_block_drafter(const StepOut& so) {
         /* As in finish_serial_drafter: the step issued ahead only carries a request whose answer
          * is fixed (Scheduler::step_next_locked), so this agrees with the count it verifies. A
          * tree's parents come from the same slot, as ADV_BTAKE took them. */
-        if (!r0.sampler.allows_speculation(block_row_[(size_t)i].seq)) continue;
         const uint64_t seq = block_row_[(size_t)i].seq;
+        if (!r0.sampler.allows_speculation(seq)) {
+            if (mtp_couple_) {
+                for (auto& rk : ranks_) {
+                    const int st = rk->sampler.set_mtp_couple(seq, nullptr, 0);
+                    if (st < 0 && st != RAD_E_NOTFOUND) return st;
+                }
+            }
+            continue;
+        }
         const StepSlot& S = slots_host_[block_row_[(size_t)i].card];
         /* --draft-depth adaptive: the prefix the step issued ahead was planned with. */
         const int row_nodes = depth_block_ ? depth_of_[(size_t)i] : steps;

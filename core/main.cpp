@@ -235,7 +235,8 @@ static int radiance_main(int argc, char** argv, rad::ppc::RankLink& rank_link) {
         std::string bad;
         const bool ppc = rad::ppc::ppc_wanted(c.process_per_card, std::getenv(rad::ppc::kEnvPpc), nullptr, &bad);
         if (c.tp != 1 || ppc || !bad.empty() || std::getenv(rad::ppc::kEnvRank) || c.plan_only ||
-            c.kld() || c.calib() || c.diagnose_mode() || c.debug_graph || !c.prefill_model.empty() ||
+            c.kld() || c.calib() || c.diagnose_mode() || c.autodiagnose_mode() || c.debug_graph ||
+            !c.prefill_model.empty() ||
             model.preload == rad::fleet::ModelEntry::Preload::No) {
             RAD_ERR("GPU memory estimate requires a TP1 serving profile that preloads its local model");
             return 2;
@@ -267,7 +268,8 @@ static int radiance_main(int argc, char** argv, rad::ppc::RankLink& rank_link) {
      * engine to its end and serves nothing; every other configuration is served by the fleet. */
     bool offline = false;
     for (const rad::fleet::ModelEntry& m : fleet.models)
-        offline |= m.cfg.kld() || m.cfg.calib() || m.cfg.diagnose_mode() || m.cfg.debug_graph;
+        offline |= m.cfg.kld() || m.cfg.calib() || m.cfg.diagnose_mode() ||
+                   m.cfg.autodiagnose_mode() || m.cfg.debug_graph;
     if (offline && !check && fleet.models.size() != 1) {
         RAD_ERR("%s: an offline mode or the graph dump runs one model; the file names %zu",
                 path.c_str(), fleet.models.size());

@@ -263,7 +263,7 @@ public:
     const uint32_t* staged_wl(int64_t row) const { return ngram_wl_stage_ + row * mask_words_; }
     const DeviceSampleParams* staged_late() const { return any_late_ ? late_stage_ : nullptr; }
     bool staged_logprobs() const {
-        return (!lp_rows_.empty() || lp_loaded_) && cur_stage_ == params_stage_;
+        return (lp_count_ > 0 || lp_loaded_) && cur_stage_ == params_stage_;
     }
     bool staged_any_ngram() const { return any_ngram_; }
     bool staged_any_wl() const { return any_ngram_wl_; }
@@ -326,6 +326,8 @@ public:
     const CoupleBuild& couple_build() const { return couple_build_; }
     /* The engine step whose build run() last issued the verify op for, or -1. */
     int64_t staged_couple_issued_step() const { return couple_issued_step_; }
+    /* Full model vocabulary width (embedding/logit rows), including any alignment padding. */
+    int64_t n_vocab() const { return cfg_.n_vocab; }
 
     /* Diagnostic counter: non-deferred GBNF fill_mask() invocations executed across build_step()
      * calls on this Sampler instance (monotonic). Zero while a `<think>`-deferred grammar stays
@@ -351,15 +353,16 @@ private:
         void advance(const ReasoningSpan& span, int32_t token, const VocabView* hermes);
     };
 
-    /* `dry` holds the resolved sequence breakers, empty when the request sent none. Empty does
-     * not mean DRY is off; DRY runs whenever its multiplier is set. */
+    /* `dry` holds the resolved sequence breakers (shared across requests and ranks via
+     * vocab_->dry_cache), null when the request sent none. Null does not mean DRY is off; DRY
+     * runs whenever its multiplier is set. */
     struct SeqState {
         std::unique_ptr<GrammarBackend> grammar;
         /* True iff `grammar` was actually armed in a dormant `<think>`-deferred state at
          * `begin_request()` (false for lazy/eager/fallback grammars even if
          * `sp.grammar_defer_think` was requested). */
         bool                            grammar_deferred = false;
-        DryBreakers                     dry;
+        std::shared_ptr<const DryBreakers> dry;
         /* Reasoning-block state over `output[0, think_seen)`. build_step advances it over the
          * newly committed tokens only, for a thinking budget or a distinct temperature. */
         ThinkingBudget                  think;
@@ -547,6 +550,7 @@ private:
         const DryBreakers* dry = nullptr;        /* lives in seqs_ for the request's lifetime */
     };
     std::vector<LpRow> lp_rows_;
+    size_t             lp_count_ = 0;           /* active entries in lp_rows_[0, lp_count_) */
     /* Rank 0's copies, written behind the pick: the summaries ([rows, W * lp_width()], W ranks
      * side by side) and the candidate planes the pick drew from. */
     float*   lp_host_    = nullptr;

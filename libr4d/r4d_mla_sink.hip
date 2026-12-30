@@ -278,7 +278,7 @@ __device__ __forceinline__ void mla_sink_rows_body(
     if constexpr (SEL) {
         pro = sink_pro<SEL>(bt, used, cu, len, m, r);
         sink_spans(pro, m, tid, NT, span_pages);
-        __syncthreads();
+        lds_barrier();
     }
     const int lo = pro.lo;
     const int begin = pro.begin, end = pro.end;
@@ -488,11 +488,11 @@ __device__ __forceinline__ void mla_sink_rows_body(
             rows_at[tid >> 4][tid & 15] = row;
             row_load_scale(tid >> 4, tid & 15, row);
         }
-        __syncthreads();
+        lds_barrier();
         fetch(0);
         stash(0);
     }
-    __syncthreads();
+    lds_barrier();
     int buf = 0;
     for (int start = first; begin < end && start < end; start += 16) {
         if (FUSED && slot_of(start) != slot) {
@@ -513,7 +513,7 @@ __device__ __forceinline__ void mla_sink_rows_body(
             dot = mma(frag(tile, kPitch, 0, quarter * 128 + s * 16, lane), query[s], dot);
         dot = mma(frag(tile, kPitch, 0, D + quarter * 16, lane), query[8], dot);
         *(v8f*)&partial[wave][lane * 8] = dot;
-        __syncthreads();
+        lds_barrier();
         v8f score = *(const v8f*)&partial[group * 4][lane * 8];
 #pragma unroll
         for (int k = 1; k < 4; ++k) score += *(const v8f*)&partial[group * 4 + k][lane * 8];
@@ -553,7 +553,7 @@ __device__ __forceinline__ void mla_sink_rows_body(
             }
             p_share[(group * 8 + e0) * 32 + lane] = pe0;
             p_share[(group * 8 + e0 + 1) * 32 + lane] = pe1;
-            __syncthreads();
+            lds_barrier();
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 p[e] = p_share[(group * 8 + e) * 32 + lane];
@@ -581,22 +581,24 @@ __device__ __forceinline__ void mla_sink_rows_body(
                      (uint32_t)f32_to_bf16(p[2 * i + 1] - bf16_to_f32(h1)) << 16;
         }
         const bool low = lane < 16;
-        const uint32_t hx0 = r4d_xor_lane_u32<16>(low ? phi[2] : phi[0]),
-                       hx1 = r4d_xor_lane_u32<16>(low ? phi[3] : phi[1]),
-                       lx0 = r4d_xor_lane_u32<16>(low ? plo[2] : plo[0]),
-                       lx1 = r4d_xor_lane_u32<16>(low ? plo[3] : plo[1]);
+        const uint32_t phi0 = phi[0], phi1 = phi[1], phi2 = phi[2], phi3 = phi[3];
+        const uint32_t plo0 = plo[0], plo1 = plo[1], plo2 = plo[2], plo3 = plo[3];
+        const uint32_t hx0 = r4d_xor_lane_u32<16>(low ? phi2 : phi0),
+                       hx1 = r4d_xor_lane_u32<16>(low ? phi3 : phi1),
+                       lx0 = r4d_xor_lane_u32<16>(low ? plo2 : plo0),
+                       lx1 = r4d_xor_lane_u32<16>(low ? plo3 : plo1);
         union {
             uint32_t w[4];
             v8bf f;
         } ph, pl;
-        ph.w[0] = low ? phi[0] : hx0;
-        ph.w[1] = low ? phi[1] : hx1;
-        ph.w[2] = low ? hx0 : phi[2];
-        ph.w[3] = low ? hx1 : phi[3];
-        pl.w[0] = low ? plo[0] : lx0;
-        pl.w[1] = low ? plo[1] : lx1;
-        pl.w[2] = low ? lx0 : plo[2];
-        pl.w[3] = low ? lx1 : plo[3];
+        ph.w[0] = low ? phi0 : hx0;
+        ph.w[1] = low ? phi1 : hx1;
+        ph.w[2] = low ? hx0 : phi2;
+        ph.w[3] = low ? hx1 : phi3;
+        pl.w[0] = low ? plo0 : lx0;
+        pl.w[1] = low ? plo1 : lx1;
+        pl.w[2] = low ? lx0 : plo2;
+        pl.w[3] = low ? lx1 : plo3;
 #pragma unroll
         for (int mt = 0; mt < 8; ++mt) {
             const auto v = fragT(tile, kPitch, quarter * 128 + mt * 16, 0, lane);
@@ -606,11 +608,11 @@ __device__ __forceinline__ void mla_sink_rows_body(
         }
         if (more) {
             /* One buffer: every wave's reads of the chunk are done before it is overwritten. */
-            if constexpr (KB == 1) __syncthreads();
+            if constexpr (KB == 1) lds_barrier();
             stash(buf ^ 1);
         }
         if (tid < 16) rows_at[buf][tid] = ahead;
-        __syncthreads();
+        lds_barrier();
         buf ^= 1;
     }
     /* fold() runs for every lane -- one without a head folds nothing -- so that the rotated
@@ -618,7 +620,7 @@ __device__ __forceinline__ void mla_sink_rows_body(
     if (FUSED) fold();
     /* The rotated epilogue's half-wave exchange reads the other half of the lane's block, which is
      * the partner lane's fold: publish the folds first. m.rot and FUSED are uniform in the block. */
-    if (FUSED && m.rot) __syncthreads();
+    if (FUSED && m.rot) lds_barrier();
     if (mine) {
         if (FUSED) {
             const float inv = sink_inv(acc_m, acc_d, sinks[(long long)head * m.ss]);
@@ -830,14 +832,14 @@ __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
     if constexpr (!SEL) {
         pro = sink_pro<SEL>(bt, used, cu, len, m, blockIdx.x);
         sink_spans(pro, m, threadIdx.x, HG * 128, span_pages);
-        __syncthreads();
+        lds_barrier();
     }
     if (CH::on) r4d_chain_wait_vec();
     if constexpr (SHARE) {
-        __shared__ __align__(16) float p_share[HG * 8 * 32];
+        __shared__ __align__(16) float p_share[HG][8][32];
         mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB, LAST_REDUCE, SHARE>(
             q, qrot, kv, bt, used, cu, len, sinks, out, scratch, ctr, m, pro, span_pages,
-            p_share);
+            &p_share[0][0][0]);
     } else {
         mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB, LAST_REDUCE, SHARE>(
             q, qrot, kv, bt, used, cu, len, sinks, out, scratch, ctr, m, pro, span_pages, nullptr);
@@ -1149,7 +1151,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
              dim3(HG * 128), 0, qp, rp, kp, bp, up, cp, lp, sp, op, scr, ctr, m)
 #define SINK_EMIT4(HG, WD, K8, FU, CH, KB, LR) SINK_EMIT5(HG, WD, K8, FU, CH, KB, LR, false)
 #define SINK_EMIT3(HG, WD, K8, FU, KB, LR)                                                         \
-    (chain ? SINK_EMIT4(HG, WD, K8, FU, r4dchain, KB, LR)                                          \
+    (chain ? SINK_EMIT5(HG, WD, K8, FU, r4dchain, KB, LR, false)                                   \
            : SINK_EMIT4(HG, WD, K8, FU, R4dUnchained, KB, LR))
 #define SINK_EMIT2(HG, WD, K8, KB)                                                                 \
     (fused ? SINK_EMIT3(HG, WD, K8, true, KB, false)                                               \

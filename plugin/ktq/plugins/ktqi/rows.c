@@ -29,10 +29,15 @@
 #include "embed_ktqi.h"
 #include "embed_tq.h"
 #include "embed_packed.h"
+#ifndef KTQ_SKIP_EBLOCK_OP
+/* RadianceTP4-Lab SDKs ship their own 5-param embed_lookup_eblock (libavx/libref) and ktq_eblock
+ * (libquant); -DKTQ_SKIP_EBLOCK_OP=ON omits ktqi's 7-param rows/schema/freed below. */
 #include "embed_eblock.h"
+#endif
 #include "ktqi_moe.h"
 #include "ktqi_dev.h"
 #include "ktqi_a8_dev.h"
+#include "ktqi_fp8_dev.h"
 #include "rad_abi_layout.h"
 
 #include <dirent.h>
@@ -72,8 +77,8 @@ static int nt_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
 
 static const RadConstraint c_nt[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
-    RAD_CIN("act", "f16"),      /* the f16 WMMA row; the int8 / int4 activation modes are other rows' */
+    RAD_CIN("codebook", "mad cub"),
+    RAD_CIN("act", "f16 fp8t fp8g128 fp8g256 fp8g512 fp8g1024 i8t i8g128 i8g256 i8g512 i8g1024"),   /* f16 and two-pass fp8/i8 WMMA row; mad all-M a8* modes belong to ktqi_gemm_nt_a8 */
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("N", 128),
@@ -118,7 +123,7 @@ static const RadConstraint c_rr[] = {
     RAD_CGE("M", 1),
     RAD_CGE("R", 1),
     RAD_CLE("R", KTQI_RERANK_MAX_R),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("N", 128),
@@ -148,7 +153,7 @@ static const RadConstraint c_embed_ktqi[] = {
  * implemented), f16 rows; the output width in 128s (gate_up: N / 2). */
 static const RadConstraint c_moe_gu[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CEQ("a_rot", 0),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
@@ -160,7 +165,7 @@ static const RadConstraint c_moe_gu[] = {
 #define N_MOE_GU (int)(sizeof c_moe_gu / sizeof c_moe_gu[0])
 static const RadConstraint c_moe_dn[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("N", 128),
@@ -169,9 +174,20 @@ static const RadConstraint c_moe_dn[] = {
     RAD_CGE("top_k", 1),
 };
 #define N_MOE_DN (int)(sizeof c_moe_dn / sizeof c_moe_dn[0])
+static const RadConstraint c_moe_dng[] = {
+    RAD_CGE("M", 1),
+    RAD_CIN("codebook", "mad cub"),
+    RAD_CGE("K", 128),
+    RAD_CDIV("K", 128),
+    RAD_CGE("N", 128),
+    RAD_CDIV("N", 128),
+    RAD_CGE("n_expert", 1),
+    RAD_CGE("top_k", 1),
+};
+#define N_MOE_DNG (int)(sizeof c_moe_dng / sizeof c_moe_dng[0])
 static const RadConstraint c_moe_up[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CIN("act", "relu2"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
@@ -183,7 +199,7 @@ static const RadConstraint c_moe_up[] = {
 #define N_MOE_UP (int)(sizeof c_moe_up / sizeof c_moe_up[0])
 static const RadConstraint c_moe_gu4[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CEQ("a_rot", 0),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
@@ -201,7 +217,7 @@ static const RadConstraint c_moe_gu4[] = {
 #define N_MOE_GU4 (int)(sizeof c_moe_gu4 / sizeof c_moe_gu4[0])
 static const RadConstraint c_moe_dn4[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("K_1", 128),
@@ -218,7 +234,7 @@ static const RadConstraint c_moe_dn4[] = {
 #define N_MOE_DN4 (int)(sizeof c_moe_dn4 / sizeof c_moe_dn4[0])
 static const RadConstraint c_moe_up4[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CIN("act", "relu2"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
@@ -237,7 +253,7 @@ static const RadConstraint c_moe_up4[] = {
 
 static const RadConstraint c_moe_up_rk[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CIN("act", "relu2"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
@@ -250,7 +266,7 @@ static const RadConstraint c_moe_up_rk[] = {
 #define N_MOE_UP_RK (int)(sizeof c_moe_up_rk / sizeof c_moe_up_rk[0])
 static const RadConstraint c_moe_dn_rk[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad cub"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("N", 128),
@@ -262,6 +278,7 @@ static const RadConstraint c_moe_dn_rk[] = {
 #define N_MOE_DN_RK (int)(sizeof c_moe_dn_rk / sizeof c_moe_dn_rk[0])
 static const RadConstraint c_moe_dn_rkg[] = {
     RAD_CGE("M", 1),
+    RAD_CIN("codebook", "mad"),
     RAD_CGE("K", 128),
     RAD_CDIV("K", 128),
     RAD_CGE("N", 128),
@@ -275,19 +292,29 @@ static const RadConstraint c_moe_dn_rkg[] = {
 };
 #define N_MOE_DN_RKG (int)(sizeof c_moe_dn_rkg / sizeof c_moe_dn_rkg[0])
 
+#ifndef KTQ_SKIP_EBLOCK_OP
+static const RadConstraint c_embed_eblock_dev[] = {
+    RAD_CIN("site", "device ram vram"),
+};
+#define N_EMBED_EBLOCK_DEV (int)(sizeof c_embed_eblock_dev / sizeof c_embed_eblock_dev[0])
+#endif
+
 /* rows 0 .. 4 are the dense, quant, rerank, and multi-suh prep rows; 5 .. 8 the embedding gathers (embed_tq and
- * embed_ktqi, device then host) */
+ * embed_ktqi, device then host); the two embed_lookup_eblock rows (28 .. 29) are omitted under
+ * KTQ_SKIP_EBLOCK_OP, shifting only the two trailing down-gather ref rows (see rad_kernel_reference) */
 #define KTQI_N_DENSE_ROWS 5
 
 static const RadKernelInfo k_rows[] = {
     {
         .name = "ktqi_gemm_nt", .op = KTQI_OP_NT, .family = "gemm",
         .computes = "KTQ dense linear: the dense GEMM's arithmetic (a x suh / suh.1 rotated, trellis decode in "
-                    "registers, f16 WMMA, output rotation, x svh, bf16 / f16 / f32 y; T2 two-pass prefill) with the "
+                    "registers, f16 WMMA, output rotation, x svh, bf16 / f16 / f32 y; T2 two-pass prefill for f16; "
+                    "two-pass RDNA 4 FP8 E4M3 / per-128 INT8 iu8 prefill for fp8t / fp8g<N> / i8t / i8g<N>) with the "
                     "decode at any rate m / 16 (integer K Plan<BITS>, fractional and sub-1 the plan table) in "
-                    "IQR's computed code mad (on the int8 grid)",
-        .shape = "any M; K % 128, N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps",
-        .dtypes = "ktqi (rate=, codebook= mad); a f16 or bf16; y bf16, f16 or f32",
+                    "codebook mad (K0.125 .. K8) or cub (K4.5 .. K8)",
+        .shape = "any M (FP8 from 129 rows, I8 from KTQI_I8_MIN_ROWS); K % 128 (and % G), N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps (cub 4.5 .. 8)",
+        .dtypes = "ktqi (rate=, codebook= mad | cub); act f16 | fp8t | fp8g128..1024 | i8t | i8g128..1024; a f16 or bf16; "
+                  "y bf16, f16 or f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_nt, .n_constraints = N_NT,
         .launch = ktqi_nt_launch, .scratch = ktqi_nt_scratch,
@@ -339,16 +366,18 @@ static const RadKernelInfo k_rows[] = {
         .dtypes = "ktqi (rate=, codebook= mad); x bf16 or f16; idx i32; val, pairs f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_rr, .n_constraints = N_RR,
-        .launch = ktqi_rerank_launch, .opd_shape = ktqi_rerank_shape,
+        .launch = ktqi_rerank_launch, .scratch = ktqi_rerank_scratch, .opd_shape = ktqi_rerank_shape,
         .layout = ktqi_nt_layout, .relayout = ktqi_nt_relayout, .unrelayout = ktqi_nt_unrelayout,
     },
     {
         .name = "ktqi_nt_prep", .op = KTQI_OP_PREP, .family = "quant",
         .computes = "KTQ single-read multi-suh f16 input rotation for up to six dense consumers sharing one x: "
-                    "reads each (row, 128-K block) of x once and writes f16(had128(f16(x * s_i)) / sqrt(128)) "
-                    "for each plane i into [M, planes * K] f16, consumed by ktqi_dense via aq",
+                    "reads each (row, 128-K block) of x once and writes f16(had128(f16(pre(x) * s_i)) / sqrt(128)) "
+                    "for each plane i into [M, planes * K] f16, consumed by ktqi_dense via aq; supports optional "
+                    "fused pre-stages (rmsnorm, silu_mul, gelu_mul, mul, sigmoid_mul, swiglu_clamped), residual "
+                    "add (res = 1), and sandwich post-norm + layer scalar (post = 1, scale = 1)",
         .shape = "any M; K % 128; planes 1 .. 6",
-        .dtypes = "x f16 or bf16; s0 .. s5 f16; out f16",
+        .dtypes = "x f16 or bf16; s0 .. s5 f16; optional x2/h/res/xo bf16, g/w_post/scalar bf16 or f32; out f16",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_prep, .n_constraints = N_PREP,
         .launch = ktqi_prep_launch, .opd_shape = ktqi_prep_shape,
@@ -481,7 +510,7 @@ static const RadKernelInfo k_rows[] = {
         .shape = "any M; K % 128, N % 128; hc 0..8; experts whole, two parity tables or one; rates 0.125 .. 8",
         .dtypes = "ktqi (rate in dtype, codebook= mad); h f16; ew f32/bf16; y/sh/sg/inj/hc_h bf16",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
-        .constraints = c_moe_dn, .n_constraints = N_MOE_DN,
+        .constraints = c_moe_dng, .n_constraints = N_MOE_DNG,
         .init = ktqi_moe_init, .fini = ktqi_moe_fini,
         .launch = ktqi_moe_dng_launch, .scratch = ktqi_moe_dng_scratch,
         .layout = ktqi_moe_dng_layout, .relayout = ktqi_moe_dng_relayout, .opd_shape = ktqi_moe_dng_shape,
@@ -597,6 +626,7 @@ static const RadKernelInfo k_rows[] = {
         .constraints = NULL, .n_constraints = 0,
         .launch = embed_packed_host_launch, .layout = embed_packed_layout, .opd_shape = embed_packed_shape,
     },
+#ifndef KTQ_SKIP_EBLOCK_OP
     {
         .name = "host_embed_lookup_eblock", .op = EMBED_EBLOCK_OP, .family = "vocab",
         .computes = "lossless block-packed BF16 host lookup (ktq_eblock), read in place, every block checked",
@@ -606,6 +636,33 @@ static const RadKernelInfo k_rows[] = {
         .constraints = NULL, .n_constraints = 0,
         .init = embed_eblock_init, .fini = embed_eblock_fini,
         .launch = embed_eblock_host_launch, .layout = embed_eblock_layout, .opd_shape = embed_eblock_shape,
+    },
+    {
+        .name = "embed_eblock_gather", .op = EMBED_EBLOCK_OP, .family = "vocab",
+        .computes = "lossless block-packed BF16 device / zero-copy pinned lookup (ktq_eblock), 4 Wave32 warps per WG",
+        .shape = "n_embd a multiple of 16 in 48..1024; negative or out-of-range id writes zero row",
+        .dtypes = "i32/i64 tokens, u11 codes, u8 header, u8 exc, bf16/f32 x, optional i32 ahead",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 100,
+        .constraints = c_embed_eblock_dev, .n_constraints = N_EMBED_EBLOCK_DEV,
+        .init = embed_eblock_init, .fini = embed_eblock_fini,
+        .launch = embed_eblock_device_launch, .layout = embed_eblock_layout, .opd_shape = embed_eblock_shape,
+    },
+#endif
+    {
+        .name = "ref_moe_ktqi_down_gather", .op = KTQI_OP_MOE_DNG, .family = "moe",
+        .computes = "the host reference (moe_ref.c): fused down + gather + optional shared/HyperConn",
+        .shape = "as the device row", .dtypes = "the container's planes (record u32, scales f16); y bf16",
+        .domain = RAD_DOMAIN_HOST, .priority = 0,
+        .constraints = c_moe_dng, .n_constraints = N_MOE_DNG,
+        .launch = ktqi_moe_ref_dng, .opd_shape = ktqi_moe_dng_shape,
+    },
+    {
+        .name = "ref_moe_ktqi_down_ragged_gather", .op = KTQI_OP_MOE_DN_RKG, .family = "moe",
+        .computes = "the host reference (moe_ref.c): ragged down + gather + optional shared/HyperConn",
+        .shape = "as the device row", .dtypes = "ragged U8/U32 chunk blobs (ktqi_ragged_abi.h); y bf16",
+        .domain = RAD_DOMAIN_HOST, .priority = 0,
+        .constraints = c_moe_dn_rkg, .n_constraints = N_MOE_DN_RKG,
+        .launch = ktqi_moe_ref_dnrkg, .opd_shape = ktqi_moe_dnrkg_shape,
     },
 };
 
@@ -667,7 +724,7 @@ int rad_plugin_open(void) {
 
 static const char* const k_opt_h_a8_vals[] = { "auto", "on", "off" };
 static const char* const k_opt_mode_vals[] = { "auto", "f16", "dot", "i8" };
-static const char* const k_opt_place_vals[] = { "auto", "disk", "ram" };
+static const char* const k_opt_place_vals[] = { "auto", "disk", "ram", "vram" };
 static const char* const k_opt_ksn_vals[]  = { "auto", "1", "2", "4", "8" };
 
 static const RadOptionSpec k_options[] = {
@@ -691,7 +748,13 @@ const RadOptionSpec* rad_plugin_option_at(int i) {
     return (i < 0 || i >= rad_plugin_option_count()) ? NULL : &k_options[i];
 }
 
-int                rad_kernel_schema_count(void) { return ktqi_schema_count() + 5 + ktqi_moe_schema_count() + 2; }
+int                rad_kernel_schema_count(void) {
+#ifdef KTQ_SKIP_EBLOCK_OP
+    return ktqi_schema_count() + 5 + ktqi_moe_schema_count() + 1;  /* dnrkg only; no embed_eblock */
+#else
+    return ktqi_schema_count() + 5 + ktqi_moe_schema_count() + 2;  /* dnrkg + embed_eblock */
+#endif
+}
 const RadOpSchema* rad_kernel_schema_at(int i) {
     const int n = ktqi_schema_count();
     const int nm = ktqi_moe_schema_count();
@@ -703,7 +766,9 @@ const RadOpSchema* rad_kernel_schema_at(int i) {
     if (i == n + 4) return embed_packed_schema();
     if (i < n + 5 + nm) return ktqi_moe_schema_at(i - n - 5);
     if (i == n + 5 + nm) return ktqi_moe_dnrkg_schema();
+#ifndef KTQ_SKIP_EBLOCK_OP
     if (i == n + 6 + nm) return embed_eblock_schema();
+#endif
     return 0;
 }
 int                rad_kernel_count(void) { return (int)(sizeof k_rows / sizeof k_rows[0]); }
@@ -713,7 +778,12 @@ const RadKernelInfo* rad_kernel_at(int i) { return i >= 0 && i < rad_kernel_coun
 void rad_plugin_freed(const void* base, int64_t bytes) {
     ktqi_nt_freed(base, bytes);
     ktqi_a8_freed(base, bytes);
+    ktqi_fp8_freed(base, bytes);
     ktqi_moe_ssuh_freed(base, bytes);
+    ktqi_wcache_freed(base, bytes);
+#ifndef KTQ_SKIP_EBLOCK_OP
+    embed_eblock_freed(base, bytes);
+#endif
 }
 
 /* Concurrent (the engine may overlap launches with disjoint operands and scratch): the dense rows,
@@ -726,7 +796,8 @@ int rad_kernel_concurrent(int i) {
 }
 
 /* Chaining (RadKernelChainFn, rad_abi.h): every decode/verify device row (dense, actq, rerank, embed,
- * and base routed-expert rows) emits r4dchain forms at decode/verify heights (M <= 64) when `chain` = 1.
+ * and base routed-expert rows) emits r4dchain forms when `chain` = 1 (M <= 128 for dense/actq/rerank/embed_tq;
+ * M <= 64 for embed_ktqi and MoE).
  * Returns 2 because every chained form invalidates the scalar data cache behind its agent-scope
  * acquire, so the engine can omit the packet processor's acquire. Prefill-only moe_ktq_down_gather,
  * moe_ktq_down_ragged_gather, and host reference rows stay 0. */
@@ -738,10 +809,17 @@ int rad_kernel_chain(int i) {
     return k_rows[i].domain == RAD_DOMAIN_DEVICE ? 2 : 0;
 }
 
-/* the host rows of the two embedding gathers (rows 6 and 8) and of the routed-expert ops (19 .. 26) are their
- * references; every other row serves */
+/* the host rows of the two embedding gathers (rows 6 and 8) and of the routed-expert ops (19 .. 26,
+ * plus 30 .. 31 -- 28 .. 29 with KTQ_SKIP_EBLOCK_OP -- for down_gather and down_ragged_gather)
+ * are their references; every other row serves */
 int rad_kernel_reference(int i) {
     const int ref0 = KTQI_N_DENSE_ROWS + 14;
+    /* The two down-gather refs sit after the (optionally skipped) eblock rows. */
+#ifdef KTQ_SKIP_EBLOCK_OP
+    const int ref_g0 = KTQI_N_DENSE_ROWS + 23;
+#else
+    const int ref_g0 = KTQI_N_DENSE_ROWS + 25;
+#endif
     return i == KTQI_N_DENSE_ROWS + 1 || i == KTQI_N_DENSE_ROWS + 3 ||
-           (i >= ref0 && i <= ref0 + 7);
+           (i >= ref0 && i <= ref0 + 7) || (i >= ref_g0 && i <= ref_g0 + 1);
 }

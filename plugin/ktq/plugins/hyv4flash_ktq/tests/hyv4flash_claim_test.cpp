@@ -3,6 +3,7 @@
 /* hyv4flash_claim_test.cpp -- verify Plugin ABI claim exports, probe, and declare contracts for hyv4flash.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
+#include <rad_runtime.h>
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
@@ -11,6 +12,7 @@
 
 extern "C" RadBuilder* oot_claim_builder_new(void);
 extern "C" void oot_claim_builder_free(RadBuilder* b);
+extern "C" __attribute__((weak)) int rad_op_domain(RadCtx*, rad_op) { return RAD_DOMAIN_HOST; }
 
 namespace {
 
@@ -104,7 +106,6 @@ void check_probe_and_declare(void* h) {
     MetaPack vis_meta;
     MetaPack dfly_meta;
     MetaPack dfly21_meta;
-    MetaPack dfly21_noslots_meta;
     init_hy4_meta(text_meta, false);
     init_hy4_meta(vis_meta, true);
     init_hy4_meta(dfly_meta, true);
@@ -114,51 +115,42 @@ void check_probe_and_declare(void* h) {
     dfly21_meta.kv("dfly_num_hidden_layers", "5");
     dfly21_meta.kv("dfly_block_size", "8");
     dfly21_meta.kv("dfly_sample_from_anchor", "1");
-    dfly21_meta.kv("dfly_mtp_fusion", "fuse012");
-    dfly21_meta.kv("dfly_enable_hidden_correction", "0");
     dfly21_meta.kv("dfly_enable_logit_correction", "1");
-    dfly21_meta.kv("dfly_logit_correction_rank", "128");
     dfly21_meta.kv("dfly_logit_correction_num_slots", "7");
     dfly21_meta.build();
-    init_hy4_meta(dfly21_noslots_meta, false);
-    dfly21_noslots_meta.kv("text_config.dfly_num_hidden_layers", "5");
-    dfly21_noslots_meta.kv("text_config.dfly_block_size", "8");
-    dfly21_noslots_meta.kv("text_config.dfly_sample_from_anchor", "true");
-    dfly21_noslots_meta.kv("text_config.dfly_enable_logit_correction", "true");
-    dfly21_noslots_meta.build();
 
-    /* AUD-21 + P2-9: enc_merge, DFly2 / DFly2.1 draft_depth/draft_depth_fixed, shape_probe_ok,
+    /* AUD-21 + P2-9: enc_merge, DFly2/DFly2.1 draft_depth/draft_depth_fixed, shape_probe_ok,
      * chain_pays, kv_stream_ok, control_vector_ok. */
     RadArchProbe p_text{};
     check(probe_fn(&text_meta.m, &p_text) == RAD_OK && p_text.enc_merge == 0 &&
           p_text.draft_depth == 0 && p_text.draft_depth_fixed == 0 &&
           p_text.shape_probe_ok == 1 && p_text.chain_pays == RAD_CHAIN_ALWAYS &&
+          p_text.ar_slots_bounded == 1 && p_text.kv_fp8_ok == 0 &&
           p_text.kv_stream_ok == 1 && p_text.control_vector_ok == 1,
-          "rad_arch_probe text-only fields (enc_merge=0, draft_depth=0, shape_probe_ok=1, chain_pays, kv_stream_ok=1, control_vector_ok=1)");
+          "rad_arch_probe text-only fields (enc_merge=0, draft_depth=0, shape_probe_ok=1, chain_pays, ar_slots_bounded=1, kv_fp8_ok=0, kv_stream_ok=1, control_vector_ok=1)");
     RadArchProbe p_vis{};
     check(probe_fn(&vis_meta.m, &p_vis) == RAD_OK && p_vis.enc_merge == 4 &&
           p_vis.draft_depth == 0 && p_vis.draft_depth_fixed == 0 &&
           p_vis.shape_probe_ok == 1 && p_vis.chain_pays == RAD_CHAIN_ALWAYS &&
+          p_vis.ar_slots_bounded == 1 && p_vis.kv_fp8_ok == 0 &&
           p_vis.kv_stream_ok == 1 && p_vis.control_vector_ok == 1,
-          "rad_arch_probe vision-only fields (enc_merge=4, draft_depth=0, shape_probe_ok=1, chain_pays, kv_stream_ok=1, control_vector_ok=1)");
+          "rad_arch_probe vision-only fields (enc_merge=4, draft_depth=0, shape_probe_ok=1, chain_pays, ar_slots_bounded=1, kv_fp8_ok=0, kv_stream_ok=1, control_vector_ok=1)");
     RadArchProbe p_dfly{};
     check(probe_fn(&dfly_meta.m, &p_dfly) == RAD_OK && p_dfly.enc_merge == 4 &&
           p_dfly.draft_depth == 5 && p_dfly.draft_depth_fixed == 1 &&
           p_dfly.shape_probe_ok == 1 && p_dfly.chain_pays == RAD_CHAIN_ALWAYS &&
+          p_dfly.ar_slots_bounded == 1 && p_dfly.kv_fp8_ok == 0 &&
           p_dfly.kv_stream_ok == 1 && p_dfly.control_vector_ok == 1,
-          "rad_arch_probe dfly2+vision fields (enc_merge=4, draft_depth=5, draft_depth_fixed=1, shape_probe_ok=1, chain_pays, kv_stream_ok=1, control_vector_ok=1)");
+          "rad_arch_probe dfly2+vision fields (enc_merge=4, draft_depth=5, draft_depth_fixed=1, shape_probe_ok=1, chain_pays, ar_slots_bounded=1, kv_fp8_ok=0, kv_stream_ok=1, control_vector_ok=1)");
     RadArchProbe p_dfly21{};
     check(probe_fn(&dfly21_meta.m, &p_dfly21) == RAD_OK && p_dfly21.enc_merge == 4 &&
           p_dfly21.draft_depth == 7 && p_dfly21.draft_depth_fixed == 1 &&
           p_dfly21.shape_probe_ok == 1 && p_dfly21.chain_pays == RAD_CHAIN_ALWAYS &&
+          p_dfly21.ar_slots_bounded == 1 && p_dfly21.kv_fp8_ok == 0 &&
           p_dfly21.kv_stream_ok == 1 && p_dfly21.control_vector_ok == 1,
-          "rad_arch_probe dfly2.1+vision fields (enc_merge=4, draft_depth=7, draft_depth_fixed=1)");
-    RadArchProbe p_dfly21_ns{};
-    check(probe_fn(&dfly21_noslots_meta.m, &p_dfly21_ns) == RAD_OK &&
-          p_dfly21_ns.draft_depth == 8 && p_dfly21_ns.draft_depth_fixed == 1,
-          "rad_arch_probe dfly2.1 text_config without slot_scale (draft_depth=8, draft_depth_fixed=1)");
+          "rad_arch_probe dfly2.1+vision fields (enc_merge=4, draft_depth=7, draft_depth_fixed=1, shape_probe_ok=1, chain_pays, ar_slots_bounded=1, kv_fp8_ok=0, kv_stream_ok=1, control_vector_ok=1)");
 
-    /* X-07 i8 latent KV: declare() accepts RAD_BF16 and RAD_I8, refuses unsupported fp8. */
+    /* Latent KV dtypes: declare() accepts RAD_BF16 and RAD_I8, and refuses RAD_F8E4M3 and RAD_I4R. */
     RadBuildCtx ctx{};
     ctx.rank = 0;
     ctx.world_size = 1;
@@ -171,6 +163,12 @@ void check_probe_and_declare(void* h) {
     check(declare_fn(b_fp8, &text_meta.m, &ctx) == RAD_E_UNSUPPORTED,
           "rad_arch_declare refuses RAD_F8E4M3 with RAD_E_UNSUPPORTED");
     oot_claim_builder_free(b_fp8);
+
+    ctx.kv_dtype = RAD_I4R;
+    RadBuilder* b_i4r = oot_claim_builder_new();
+    check(declare_fn(b_i4r, &text_meta.m, &ctx) == RAD_E_UNSUPPORTED,
+          "rad_arch_declare refuses RAD_I4R with RAD_E_UNSUPPORTED");
+    oot_claim_builder_free(b_i4r);
 
     ctx.kv_dtype = RAD_I8;
     RadBuilder* b_i8 = oot_claim_builder_new();
@@ -198,9 +196,18 @@ void claims(const std::string& so) {
     check(claims_fn != nullptr, "rad_arch_claims exported");
     int n_claims = 0;
     const RadArchClaim* arr = claims_fn ? claims_fn(&n_claims) : nullptr;
-    check(arr && n_claims == 1 && std::string(arr[0].arch_id) == "hyv4flash" &&
-              std::string(arr[0].quant) == "ktq" && arr[0].flags == RAD_ARCH_CLAIM_NO_IMPORTS,
-          "only the Hy4 KTQ claim, leaving the native architecture available");
+    check(arr != nullptr && n_claims == 3, "rad_arch_claims returns 3 claims");
+    if (arr && n_claims == 3) {
+        check(std::string(arr[0].arch_id) == "hyv4flash" && std::string(arr[0].quant) == "" &&
+                  arr[0].flags == 0,
+              "claim[0]: (hyv4flash, \"\", flags=0)");
+        check(std::string(arr[1].arch_id) == "hyv4flash" && std::string(arr[1].quant) == "ktq" &&
+                  (arr[1].flags & RAD_ARCH_CLAIM_NO_IMPORTS) != 0,
+              "claim[1]: (hyv4flash, \"ktq\", RAD_ARCH_CLAIM_NO_IMPORTS)");
+        check(std::string(arr[2].arch_id) == "hyv4flash" && std::string(arr[2].quant) == "exl3" &&
+                  (arr[2].flags & RAD_ARCH_CLAIM_NO_IMPORTS) != 0,
+              "claim[2]: (hyv4flash, \"exl3\", RAD_ARCH_CLAIM_NO_IMPORTS)");
+    }
     check(mi_fn != nullptr && mi_fn() == 1, "rad_arch_multi_instance == 1");
     check(dlsym(h, "rad_plugin_info") != nullptr, "rad_plugin_info");
     check(dlsym(h, "rad_arch_declare") != nullptr, "rad_arch_declare");

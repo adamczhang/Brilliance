@@ -417,7 +417,7 @@ static int topk_params(const RadArgs* a,
     *idx = r4d_opt(a, T_IDX);
     *val = r4d_opt(a, T_VAL);
     /* The scratch sizer runs at declare, with no tensors, through this same function. `M` and `N`
-     * are declared parameters of this op for that reason (spec sec. 2.1) and serve as the fallback;
+     * are declared parameters of this op for that reason and serve as the fallback;
      * when the tensor is present it wins, since a band ceiling is only an upper bound. */
     if (*x) {
         if ((*x)->rank != 2 || !r4d_contig(*x)) return R4D_NO(RAD_E_STRIDE);
@@ -481,7 +481,7 @@ extern "C" int r4d_rad_cast_rowtopk(const RadArgs* a, RadStream stream) {
         if (r4d_numel(pairs) < M * R * 2) return R4D_NO(RAD_E_SHAPE);
     }
 
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const bool ch = r4d_chain_ok(a, M, 64);
     return rowtopk_sharded_emit(r4d_addr(x), (int64_t)(uintptr_t)a->scratch, r4d_addr(val),
                                 r4d_addr(idx), pairs ? r4d_addr(pairs) : 0,
                                 (int)M, (int)N, (int)R, RC, NCH, PT1, (int)off, stream, ch);

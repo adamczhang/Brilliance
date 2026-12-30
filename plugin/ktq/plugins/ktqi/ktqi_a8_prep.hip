@@ -36,7 +36,7 @@ static_assert(sizeof(KtqiAqArgs) <= RAD_CHAIN_KARG_OFF, "KtqiAqArgs must fit bef
 // group's blocks held in registers (1, 2, 4, 8 = a8g128 .. a8g1024); 0: any count, rotated twice (absmax, then the
 // values: a8t and the wider groups).
 template <int NB>
-__global__ void __launch_bounds__(256) ktqi_a8_actq_kernel(KtqiA8Args a) {
+static __device__ __forceinline__ void ktqi_a8_actq_body(KtqiA8Args a) {
   const int lane = (int)threadIdx.x % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
   const int G = a.K / a.group, nbg = a.group / 128, nkb = a.K / 128;
@@ -78,18 +78,28 @@ __global__ void __launch_bounds__(256) ktqi_a8_actq_kernel(KtqiA8Args a) {
   }
 }
 
+static_assert(sizeof(KtqiA8Args) <= RAD_CHAIN_KARG_OFF, "KtqiA8Args must fit before RAD_CHAIN_KARG_OFF");
+
+template <int NB, class CH = R4dUnchained>
+__global__ void __launch_bounds__(256) ktqi_a8_actq_kernel(KtqiA8Args a) {
+  if constexpr (CH::on) r4d_chain_wait();
+  ktqi_a8_actq_body<NB>(a);
+  if constexpr (CH::on) r4d_chain_done();
+}
+
 extern "C" int ktqi_a8_actq(const KtqiA8Args* a, void* stream) {
   if (!a || a->M < 1 || a->K % 128 || a->group < 128 || a->group % 128 || a->K % a->group) return RAD_E_SHAPE;
   if (a->mats == 2 && !a->suh1) return RAD_E_INVAL;
   const long long tasks = (long long)a->mats * a->M * (a->K / a->group);
   if ((tasks + 7) / 8 > 0x7FFFFFFFLL) return RAD_E_SHAPE;
+  const bool ch = a->chain != 0 && a->M <= KTQI_CHAIN_MAX_M;
   const void* fn;
   switch (a->group / 128) {
-    case 1: fn = (const void*)ktqi_a8_actq_kernel<1>; break;
-    case 2: fn = (const void*)ktqi_a8_actq_kernel<2>; break;
-    case 4: fn = (const void*)ktqi_a8_actq_kernel<4>; break;
-    case 8: fn = (const void*)ktqi_a8_actq_kernel<8>; break;
-    default: fn = (const void*)ktqi_a8_actq_kernel<0>; break;
+    case 1: fn = ch ? (const void*)ktqi_a8_actq_kernel<1, r4dchain> : (const void*)ktqi_a8_actq_kernel<1, R4dUnchained>; break;
+    case 2: fn = ch ? (const void*)ktqi_a8_actq_kernel<2, r4dchain> : (const void*)ktqi_a8_actq_kernel<2, R4dUnchained>; break;
+    case 4: fn = ch ? (const void*)ktqi_a8_actq_kernel<4, r4dchain> : (const void*)ktqi_a8_actq_kernel<4, R4dUnchained>; break;
+    case 8: fn = ch ? (const void*)ktqi_a8_actq_kernel<8, r4dchain> : (const void*)ktqi_a8_actq_kernel<8, R4dUnchained>; break;
+    default: fn = ch ? (const void*)ktqi_a8_actq_kernel<0, r4dchain> : (const void*)ktqi_a8_actq_kernel<0, R4dUnchained>; break;
   }
   KtqiA8Args q;
   std::memcpy(&q, a, sizeof q);
@@ -312,14 +322,16 @@ static __device__ __forceinline__ float aq_gain_at(const void* g, size_t idx, in
 }
 
 template <bool SANDWICH>
-static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a) {
+static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a, uint32_t gx, uint32_t gy) {
   constexpr int kSwCacheMaxK = 8192;
   __shared__ float lds[8];
   __shared__ unsigned s_arrived;
-  __shared__ __attribute__((aligned(16))) unsigned short s_sw[SANDWICH ? kSwCacheMaxK : 1];
+  extern __shared__ unsigned short s_sw[];
   const int lane = (int)threadIdx.x % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
-  const int row = (int)blockIdx.x;
+  const uint32_t lin = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+  const int row = (int)(lin % gx);
+  const uint32_t by = lin / gx;
   if (row >= a.M) return;   /* padded grid steps past the gfx1201 2048-wave cliff */
   const bool cache_sw = SANDWICH && (a.K <= kSwCacheMaxK);
   const unsigned short* const xr = (const unsigned short*)a.x + (size_t)row * a.x_pitch;
@@ -413,11 +425,11 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
   for (int w = 0; w < 8; ++w) tot += lds[w];
   const float sc = rsqrtf(tot / (float)a.K + a.eps);
   const int nkb = a.K / 128;
-  const bool late = rr && gridDim.y > 1;   // xo and h left to the row's last workgroup
+  const bool late = rr && gy > 1u;   // xo and h left to the row's last workgroup
   // a wave's task: block kb with every plane, or with psplit (the decode band) one (block, plane i): plane 0's writes xo / h
   const int ntask = a.psplit ? nkb * a.planes : nkb;
 #pragma unroll 1
-  for (int task = (int)blockIdx.y * 8 + wave; task < ntask; task += 8 * (int)gridDim.y) {
+  for (int task = (int)by * 8 + wave; task < ntask; task += 8 * (int)gy) {
     const int kb = task % nkb, pi = task / nkb;
     const bool w0 = pi == 0;
     const size_t c = (size_t)kb * 128 + 4 * lane;
@@ -470,7 +482,7 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
   if (threadIdx.x == 0)
     s_arrived = __hip_atomic_fetch_add(&a.rctr[row], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
   __syncthreads();
-  if (s_arrived != gridDim.y - 1u) return;   // workgroup-uniform
+  if (s_arrived != gy - 1u) return;   // workgroup-uniform
   if (threadIdx.x == 0) __hip_atomic_store(&a.rctr[row], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
   // Each thread its 4-element groups q = threadIdx.x + 256 j.
   unsigned short* const xo = (unsigned short*)a.xo + (size_t)row * a.xo_pitch;
@@ -589,9 +601,9 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
 }
 
 template <bool SANDWICH, class CH = R4dUnchained>
-__global__ void __launch_bounds__(256) ktqi_aq_rmsnorm_kernel(KtqiAqArgs a) {
+__global__ void __launch_bounds__(256) ktqi_aq_rmsnorm_kernel(KtqiAqArgs a, uint32_t gx, uint32_t gy) {
   if constexpr (CH::on) r4d_chain_wait();
-  ktqi_aq_rmsnorm_body<SANDWICH>(a);
+  ktqi_aq_rmsnorm_body<SANDWICH>(a, gx, gy);
   if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -689,7 +701,13 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
                        : (const void*)ktqi_aq_rmsnorm_kernel<false, R4dUnchained>;
       }
       q.psplit = a->M <= KTQI_AQ_PSPLIT_MAX_ROWS && a->planes > 1;
-      grid = dim3((unsigned)a->M, a->M <= KTQI_AQ_SPLIT_MAX_ROWS ? (unsigned)((a->K / 128 * (q.psplit ? a->planes : 1) + 7) / 8) : 1u);
+      {
+        /* Above 32 rows for sandwich (dual RMSNorm + LDS cache) or 64 rows for res=1, 1 WG/row already fills
+         * gfx1201's 64 CUs (>= 256..512 waves) without 6-7x redundant global reads and last-arriver xo rewrites. */
+        const int split_max = (a->res && (a->gp || a->scl)) ? 32 : (a->res ? 64 : KTQI_AQ_SPLIT_MAX_ROWS);
+        grid = dim3((unsigned)a->M,
+                    a->M <= split_max ? (unsigned)((a->K / 128 * (q.psplit ? a->planes : 1) + 7) / 8) : 1u);
+      }
       if (a->res && grid.y > 1) {   // no counters (or the test pin KTQI_PIN_AQ_RES_SPLIT_OFF): one workgroup a row
         if (ktqi_pins[KTQI_PIN_AQ_RES_SPLIT_OFF] || !(q.rctr = ktqi_aq_rctr_for(stream, a->xo))) grid.y = 1;
       }
@@ -698,7 +716,19 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
     default: return RAD_E_INVAL;
   }
   grid.x = ktqi_cliff_rows(grid.x, grid.y, 8u);
-  return hipLaunchKernel(fn, grid, dim3(256), args, 0, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+  /* Dynamic LDS for sandwich norm cache: K * 2 bytes (10.5 KiB at K=5376, 13 KiB at K=6656)
+   * avoids the static 16,420 B > 16 KiB overflow that capped gfx1201 occupancy at 3 WGs/WGP. */
+  const size_t smem = (a->pre == KTQI_AQ_PRE_RMSNORM && (a->gp || a->scl) && a->K <= 8192)
+                          ? (size_t)a->K * sizeof(unsigned short)
+                          : 0u;
+  if (a->pre == KTQI_AQ_PRE_RMSNORM) {
+    if ((uint64_t)grid.x * (uint64_t)grid.y > 0x7FFFFFFFULL) return RAD_E_SHAPE;
+    uint32_t gx_arg = grid.x, gy_arg = grid.y;
+    void* rms_args[] = {&q, &gx_arg, &gy_arg};
+    return hipLaunchKernel(fn, dim3(gx_arg * gy_arg), dim3(256), rms_args, smem,
+                           (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+  }
+  return hipLaunchKernel(fn, grid, dim3(256), args, smem, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 // ============================================================================= wdec8
@@ -754,7 +784,7 @@ static __device__ __forceinline__ void wdec8_super(const KtqiA8Args& a, const R&
 }
 
 template <class R>
-__global__ void __launch_bounds__(256) ktqi_a8_wdec8_kernel(KtqiA8Args a) {
+static __device__ __forceinline__ void wdec8_body(KtqiA8Args a) {
   const int lane = (int)threadIdx.x % WAVE32;
   const int ntc = a.nc / 16, ksuper = a.K / 64;
   const size_t st = (size_t)blockIdx.x * 8 + threadIdx.x / WAVE32;
@@ -764,6 +794,13 @@ __global__ void __launch_bounds__(256) ktqi_a8_wdec8_kernel(KtqiA8Args a) {
   wdec8_super<R>(a, plan, rt, ks, lane);
 }
 
+template <class R, class CH = R4dUnchained>
+__global__ void __launch_bounds__(256) ktqi_a8_wdec8_kernel(KtqiA8Args a) {
+  if constexpr (CH::on) r4d_chain_wait();
+  wdec8_body<R>(a);
+  if constexpr (CH::on) r4d_chain_done();
+}
+
 template <class R>
 static int wdec8_go(const KtqiA8Args* a, void* stream) {
   const size_t st = (size_t)(a->nc / 16) * (a->K / 64);
@@ -771,26 +808,35 @@ static int wdec8_go(const KtqiA8Args* a, void* stream) {
   std::memcpy(&q, a, sizeof q);
   void* args[] = {&q};
   const unsigned nb = ktqi_cliff_rows((unsigned)((st + 7) / 8), 1u, 8u);
-  return hipLaunchKernel((const void*)ktqi_a8_wdec8_kernel<R>, dim3(nb), dim3(256), args, 0,
+  const bool ch = a->chain != 0 && a->M <= KTQI_CHAIN_MAX_M;
+  const void* fn = ch ? (const void*)ktqi_a8_wdec8_kernel<R, r4dchain>
+                      : (const void*)ktqi_a8_wdec8_kernel<R, R4dUnchained>;
+  return hipLaunchKernel(fn, dim3(nb), dim3(256), args, 0,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
-// The rate's policy, as ktqi_launch_cb picks it (codebook mad).
+// The rate's policy, as ktqi_launch_cb picks it (codebook mad or cub).
 template <int CB>
 static int wdec8_cb(const KtqiA8Args* a, void* stream) {
   const int m = a->m;
+  if (!ktqi_cb_rate_ok(CB == KTQI_DEV_CB_CUB ? KTQI_CB_CUB : KTQI_CB_MAD, m)) return RAD_E_DTYPE;
+  if constexpr (CB == KTQI_DEV_CB_MAD) {
+    if (m % 16 == 0) switch (m / 16) {
+      case 1: return wdec8_go<RateInt<1, CB>>(a, stream);
+      case 2: return wdec8_go<RateInt<2, CB>>(a, stream);
+      case 3: return wdec8_go<RateInt<3, CB>>(a, stream);
+      case 4: return wdec8_go<RateInt<4, CB>>(a, stream);
+      default: break;
+    }
+    if (m < 16) return wdec8_go<RateFrac<CB, 1>>(a, stream);
+    if (m < 64 && m % 16 != 0) return wdec8_go<RateFrac<CB, 0, true>>(a, stream);
+  }
   if (m % 16 == 0) switch (m / 16) {
-    case 1: return wdec8_go<RateInt<1, CB>>(a, stream);
-    case 2: return wdec8_go<RateInt<2, CB>>(a, stream);
-    case 3: return wdec8_go<RateInt<3, CB>>(a, stream);
-    case 4: return wdec8_go<RateInt<4, CB>>(a, stream);
     case 5: return wdec8_go<RateInt<5, CB>>(a, stream);
     case 6: return wdec8_go<RateInt<6, CB>>(a, stream);
     case 7: return wdec8_go<RateInt<7, CB>>(a, stream);
     default: return wdec8_go<RateInt<8, CB>>(a, stream);
   }
-  if (m < 16) return wdec8_go<RateFrac<CB, 1>>(a, stream);
-  if (m < 64) return wdec8_go<RateFrac<CB, 0, true>>(a, stream);
   if (m < 86) return wdec8_go<RateFrac<CB, 0, false>>(a, stream);
   return wdec8_go<RateFrac<CB, 2, true>>(a, stream);
 }
@@ -801,8 +847,9 @@ extern "C" int ktqi_a8_wdec8(const KtqiA8Args* a, void* stream) {
   const int m = a->m;
   if (m < 2 || m > 128 || m % 2) return RAD_E_DTYPE;
   if ((size_t)(a->nc / 16) * (a->K / 64) / 8 + 1 > 0x7FFFFFFFu) return RAD_E_SHAPE;
-  if (a->cb != KTQI_DEV_CB_MAD) return RAD_E_UNSUPPORTED;   /* the A8 plane is mad's */
-  return wdec8_cb<KTQI_DEV_CB_MAD>(a, stream);
+  if (a->cb == KTQI_DEV_CB_MAD) return wdec8_cb<KTQI_DEV_CB_MAD>(a, stream);
+  if (a->cb == KTQI_DEV_CB_CUB) return wdec8_cb<KTQI_DEV_CB_CUB>(a, stream);
+  return RAD_E_UNSUPPORTED;
 }
 
 // ============================================================================= the fused A8 GEMM (FUSE, mad)
@@ -821,10 +868,9 @@ extern "C" int ktqi_a8_wdec8(const KtqiA8Args* a, void* stream) {
 // branches leave the compiler no thread-0 path to split off.
 template <class R, uint32_t PWA>
 static __device__ __forceinline__ void ktqi_a8_gemmd_body(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
-  if (blockIdx.y >= p.gn) return;
   constexpr int kWaves = (int)(PWA * ktqi_8a8::kPWW);
   uint32_t bm, bn;
-  ktqi_8a8::raster(bm, bn, p.gn);
+  if (!ktqi_8a8::raster1d(bm, bn, p.gm, p.gn, p.group_m)) return;
   unsigned* const c = ctl + 3u * bn;
   __shared__ unsigned s_v;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
@@ -854,7 +900,7 @@ static __device__ __forceinline__ void ktqi_a8_gemmd_body(ktqi_8a8::Tile p, Ktqi
   __threadfence();   // every wave's acquire: the tile's plane as the decoders wrote it
   ktqi_8a8::ktq_8a8_body_at<PWA>(p, bm, bn);
   __syncthreads();
-  if (threadIdx.x == 0 && __hip_atomic_fetch_add(c + 2, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1u) {
+  if (threadIdx.x == 0 && __hip_atomic_fetch_add(c + 2, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == p.gm - 1u) {
     __hip_atomic_store(c, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __hip_atomic_store(c + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __hip_atomic_store(c + 2, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -865,12 +911,6 @@ template <class R>
 __global__ __launch_bounds__(ktqi_8a8::kPWaves * ktqi_8a8::kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
 void ktqi_a8_gemmd_kernel(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
   ktqi_a8_gemmd_body<R, 2>(p, a, ctl);
-}
-
-template <class R>
-__global__ __launch_bounds__(ktqi_8a8::kPWW * ktqi_8a8::kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
-void ktqi_a8_gemmd_64_kernel(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
-  ktqi_a8_gemmd_body<R, 1>(p, a, ctl);
 }
 
 // The fused GEMM's counters: a block of KTQI_A8D_CTL a (device, stream, output), zero from module load.
@@ -912,7 +952,12 @@ static int gemmd_go(const KtqiA8Args* a, unsigned* ctl, void* stream) {
   p.mats = (uint32_t)a->mats;
   p.y_pitch = (uint32_t)a->y_pitch;
   p.y_dt = (uint32_t)a->y_dt;
-  p.C = KTQI_A8_WS * 0.08838834764831845f;
+  p.softcap = a->softcap;
+  /* Cap gemmd raster group_m to the 8 decoded strips per weight tile so excess WGs do not spin-wait. */
+  const uint32_t gm_raw = a8_group_m(p.K, p.mats);
+  p.group_m = gm_raw > 8u ? 8u : gm_raw;
+  const float ws = (a->cb == KTQI_DEV_CB_CUB) ? KTQI_CUB_A8_WS : KTQI_A8_WS;
+  p.C = ws * 0.08838834764831845f;
   // the activation planes: the arena's [mats][M][K] / [mats][M][K / 128], or AQ's packed rows (a_ld set)
   p.a_ld = a->a_ld ? (uint64_t)a->a_ld : (uint64_t)a->K;
   p.a_ms = a->a_ld ? (uint64_t)a->a_ms : (uint64_t)a->M * a->K;
@@ -920,22 +965,17 @@ static int gemmd_go(const KtqiA8Args* a, unsigned* ctl, void* stream) {
   p.sa_ms = a->a_ld ? (uint64_t)a->sa_ms : (uint64_t)a->M * (a->K / 128);
   const unsigned gm128 = (unsigned)((a->M + kPBM - 1) / kPBM);
   const unsigned gn = (unsigned)(a->nc / kPBN);
-  if (gn > 65535u) return RAD_E_SHAPE;
+  const uint64_t total = (uint64_t)gm128 * (uint64_t)gn;
+  if (total == 0ull || total > 0x7FFFFFFFull) return RAD_E_SHAPE;
+  p.gm = gm128;
   p.gn = gn;
   KtqiA8Args q;
   std::memcpy(&q, a, sizeof q);
   void* args[] = {&p, &q, &ctl};
-  if (gm128 * gn < 64u) {
-    const unsigned gm64 = (unsigned)((a->M + 63) / 64);
-    unsigned gn_pad = ktqi_cliff_rows(gn, gm64, kPWW);
-    if (gn_pad > 65535u) gn_pad = gn;
-    const dim3 grid64(gm64, gn_pad);
-    return hipLaunchKernel((const void*)ktqi_a8_gemmd_64_kernel<R>, grid64, dim3(kPWW * kWave), args, 0,
-                           (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
-  }
-  unsigned gn_pad = ktqi_cliff_rows(gn, gm128, kPWaves);
-  if (gn_pad > 65535u) gn_pad = gn;
-  const dim3 grid(gm128, gn_pad);
+  // Always dispatch the 8-wave PWA=2 kernel on a 1D grid (0 VGPR spills, zero ttmp7/blockIdx.y)
+  // to avoid gfx1201 CWSR preemption and TTMP7 2D-grid faults (Radiance 2.14.0 parity).
+  const unsigned grid_x = ktqi_cliff_rows((unsigned)total, 1u, kPWaves);
+  const dim3 grid(grid_x, 1u, 1u);
   return hipLaunchKernel((const void*)ktqi_a8_gemmd_kernel<R>, grid, dim3(kPWaves * kWave), args, 0,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
@@ -947,7 +987,10 @@ static int gemmd_go(const KtqiA8Args* a, unsigned* ctl, void* stream) {
 template <int CB>
 static int gemmd_cb(const KtqiA8Args* a, unsigned* ctl, void* stream);
 extern "C" int ktqi_a8_gemmd(const KtqiA8Args* a, void* stream) {
-  if (ktqi_pins[KTQI_PIN_A8_FUSE_OFF] || !a || a->cb != KTQI_DEV_CB_MAD) return RAD_E_UNSUPPORTED;
+  if (ktqi_pins[KTQI_PIN_A8_FUSE_OFF] || !a || (a->cb != KTQI_DEV_CB_MAD && a->cb != KTQI_DEV_CB_CUB))
+    return RAD_E_UNSUPPORTED;
+  if (!ktqi_cb_rate_ok(a->cb == KTQI_DEV_CB_CUB ? KTQI_CB_CUB : KTQI_CB_MAD, a->m)) return RAD_E_DTYPE;
+  if (a->chain != 0 && a->M <= KTQI_CHAIN_MAX_M) return RAD_E_UNSUPPORTED;
   // aq's row pitch a_ld: the tile reads the rows 16 bytes at a time (ktqi_8a8.hip.h stage8_load), so a pitch
   // outside 16 is refused here and in ktqi_a8_gemm
   if (a->M < 1 || a->K % 128 || a->N % 128 || a->c0 % 128 || a->nc % 128 || a->nc < 128 || a->c0 + a->nc > a->N ||
@@ -960,25 +1003,31 @@ extern "C" int ktqi_a8_gemmd(const KtqiA8Args* a, void* stream) {
   if (a->K > 8192 && a->M <= 4 * (int)ktqi_8a8::kPBM) return RAD_E_UNSUPPORTED;
   unsigned* const ctl = ktqi_a8d_ctl_for(stream, a->y);
   if (!ctl) return RAD_E_UNSUPPORTED;
+  if (a->cb == KTQI_DEV_CB_CUB) return gemmd_cb<KTQI_DEV_CB_CUB>(a, ctl, stream);
   return gemmd_cb<KTQI_DEV_CB_MAD>(a, ctl, stream);
 }
 
 template <int CB>
 static int gemmd_cb(const KtqiA8Args* a, unsigned* ctl, void* stream) {
   const int m = a->m;
-  if (m < 2 || m > 128 || m % 2) return RAD_E_DTYPE;
+  if (!ktqi_cb_rate_ok(CB == KTQI_DEV_CB_CUB ? KTQI_CB_CUB : KTQI_CB_MAD, m)) return RAD_E_DTYPE;
+  if constexpr (CB == KTQI_DEV_CB_MAD) {
+    if (m % 16 == 0) switch (m / 16) {
+      case 1: return gemmd_go<RateInt<1, CB>>(a, ctl, stream);
+      case 2: return gemmd_go<RateInt<2, CB>>(a, ctl, stream);
+      case 3: return gemmd_go<RateInt<3, CB>>(a, ctl, stream);
+      case 4: return gemmd_go<RateInt<4, CB>>(a, ctl, stream);
+      default: break;
+    }
+    if (m < 16) return gemmd_go<RateFrac<CB, 1>>(a, ctl, stream);
+    if (m < 64 && m % 16 != 0) return gemmd_go<RateFrac<CB, 0, true>>(a, ctl, stream);
+  }
   if (m % 16 == 0) switch (m / 16) {
-    case 1: return gemmd_go<RateInt<1, CB>>(a, ctl, stream);
-    case 2: return gemmd_go<RateInt<2, CB>>(a, ctl, stream);
-    case 3: return gemmd_go<RateInt<3, CB>>(a, ctl, stream);
-    case 4: return gemmd_go<RateInt<4, CB>>(a, ctl, stream);
     case 5: return gemmd_go<RateInt<5, CB>>(a, ctl, stream);
     case 6: return gemmd_go<RateInt<6, CB>>(a, ctl, stream);
     case 7: return gemmd_go<RateInt<7, CB>>(a, ctl, stream);
     default: return gemmd_go<RateInt<8, CB>>(a, ctl, stream);
   }
-  if (m < 16) return gemmd_go<RateFrac<CB, 1>>(a, ctl, stream);
-  if (m < 64) return gemmd_go<RateFrac<CB, 0, true>>(a, ctl, stream);
   if (m < 86) return gemmd_go<RateFrac<CB, 0, false>>(a, ctl, stream);
   return gemmd_go<RateFrac<CB, 2, true>>(a, ctl, stream);
 }

@@ -117,7 +117,7 @@ struct VramFacts {
     int64_t host_pinned  = 0;
     /* Brilliance, PPC-1: what this card keeps free, in bytes, where the configuration of the process
      * that resolves does not say it: a rank process posts its own card's named reserve here, and the
-     * job's folded facts carry the largest (vram_budget_fold_reserves). -1: the configuration's. */
+     * job's folded facts carry the binding card's (vram_budget_fold_reserves). -1: the configuration's. */
     int64_t reserve      = -1;
 };
 

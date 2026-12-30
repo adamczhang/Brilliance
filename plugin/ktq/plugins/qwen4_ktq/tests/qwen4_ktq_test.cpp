@@ -24,6 +24,7 @@
 
 #include <cstring>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -51,6 +52,7 @@ int64_t TEST_GDN_CONV_DIM  = 8192;
 int64_t TEST_GDN_V_DIM     = 4096;
 int64_t TEST_GDN_NV        = 32;
 std::unordered_map<std::string, std::pair<int64_t, int64_t>> TEST_PER_TENSOR_I8;
+std::unordered_map<std::string, std::tuple<int64_t, int64_t, int, int>> TEST_CUB_WEIGHTS;
 
 int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
                          int64_t* shape, uint32_t* rank) {
@@ -92,6 +94,13 @@ int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
     if (TEST_PER_TENSOR_I8.count(source)) {
         const auto& sh = TEST_PER_TENSOR_I8[source];
         return ret_w8h(sh.first, sh.second);
+    }
+    if (TEST_CUB_WEIGHTS.count(source)) {
+        const auto [rows, cols, m, r16] = TEST_CUB_WEIGHTS[source];
+        if (shape) { shape[0] = rows; shape[1] = cols; }
+        if (rank) *rank = 2;
+        return r16 ? ktqi_encoding_make_r16(m, KTQI_CB_CUB, 0, rows, cols, out)
+                   : ktqi_encoding_make(m, KTQI_CB_CUB, 0, rows, cols, out);
     }
 
     if (TEST_PLE_PLANES && std::strstr(source, ".ple_ngram.weight")) {
@@ -458,9 +467,11 @@ TEST(qwen4moe_pr51678_defaults_declare_and_step_tp1_tp2_tp4) {
     const RadModelMeta meta = mv.build("qwen4moe", /*n_layer=*/4, 2048, 16, 2, 256, 512);
 
     for (int world : {1, 2, 4}) {
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuilder fb;
         const RadBuildCtx ctx = make_ctx(0, world, 0);
         const int rc = qwen4moe_ktq::declare(&fb, &meta, &ctx);
+        unsetenv("RADIANCE_KTQ_PREFILL");
         REQUIRE_EQ(rc, RAD_OK);
 
         /* Verify width-sharded TP on 512-wide KTQ experts: 512 / world per rank. */
@@ -869,8 +880,10 @@ TEST(qwen4_dense_pr51678_tp1_tp2_tp4_and_mtp) {
         const RadModelMeta meta = mv.build("qwen4", 4, 2048, 16, 2, 256, 12288);
         const RadBuildCtx ctx = make_ctx(0, world, 1);
 
+        setenv("RADIANCE_KTQ_PREFILL", "off", 1);
         RadBuilder fb;
         REQUIRE_EQ(qwen4_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        unsetenv("RADIANCE_KTQ_PREFILL");
 
         const auto& m = qwen4_ktq::g_model[0];
         CHECK_EQ(m.g.n_ff, 12288LL / world);
@@ -995,7 +1008,7 @@ TEST(qwen4_dense_pr51678_tp1_tp2_tp4_and_mtp) {
  * - PLE layer 2 (0-indexed layer 1): ngram_vocab_size_base=10000000, divisor=512,
  *   128 shards -> exact 160,003,584 rows (128 x 1,250,028)
  * - QSA: 4 heads x 128 dim, ratio=4, budget=2048, 2D qsa_bpos [max_work, 3]
- * - MTP: mtp_enter ngroup=1, history-only fast path (n_draft_out=0), drafting
+ * - MTP: mtp_enter ngroup=hc, history-only fast path (n_draft_out=0), drafting
  *   history pass (draft_out_ids), round 2 carry, final round skip-carry,
  *   drafter name="mtp" and mask_token=-1
  * - Vision tower + MediaRows before embed all-reduce at TP2/TP4
@@ -1100,7 +1113,7 @@ TEST(qwen4_35b_a3b_release_mrope_ple_qsa_mtp_tp1_tp2_tp4) {
         CHECK_EQ(bpos->d.shape[0], m.qsacfg.max_work);
         CHECK_EQ(bpos->d.shape[1], 3LL);
 
-        /* Verify mtp_enter declares ngroup=1 (flat GemmaRMSNorm across the full [hc*n] row). */
+        /* Verify mtp_enter declares ngroup=hc (grouped RMSNorm per HyperConn stream). */
         auto op_pi = [](const RecOp& op, const char* key, long long def) -> long long {
             for (const auto& pp : op.p)
                 if (pp.key == key) return pp.ival;
@@ -1110,7 +1123,7 @@ TEST(qwen4_35b_a3b_release_mrope_ple_qsa_mtp_tp1_tp2_tp4) {
         for (const auto& op : fb.ops) {
             if (op.op == "mtp_enter") {
                 saw_mtp_enter = true;
-                CHECK_EQ(op_pi(op, "ngroup", -1), 1LL);
+                CHECK_EQ(op_pi(op, "ngroup", -1), 4LL);
                 CHECK_EQ(op_pi(op, "hc", -1), 4LL);
             }
         }
@@ -4256,16 +4269,16 @@ TEST(qwen4_mainline_sync_and_p0_p1_fixes) {
         const RadModelMeta meta = mv.build("qwen4exp", 4, 2048, 16, 2, 256, 512);
         RadBuilder fb;
         RadBuildCtx ctx = make_ctx(0, 2, /*max_spec=*/2);
-        ctx.max_seqs = 8;
+        ctx.max_seqs = 12;
         ctx.max_tok = 64;
         REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
         const auto& m = qwen4exp_ktq::g_model[0];
         CHECK(m.wt_lm_head.r16);
         CHECK(m.op_logits_span != 0 && m.op_logits_gather != 0);
-        CHECK_EQ(m.head_span_rows, (int64_t)16);
+        CHECK_EQ(m.head_span_rows, (int64_t)32);
         CHECK(m.mtp.op_logits_span != 0 && m.mtp.op_logits_gather != 0);
 
-        /* n_out = 8 <= 16 -> span + all_gather on trunk, and L = 2 <= 16 -> span + all_gather on MTP. */
+        /* n_out = 8 <= 32 -> span + all_gather on trunk, and L = 2 <= 32 -> span + all_gather on MTP. */
         const RadCtx rc_v8 = run_full_step(fb, 0, 2, 8, 8, RAD_PHASE_DECODE);
         CHECK(rc_v8.step_fail.empty());
         CHECK_EQ(count_issued_handle(rc_v8, m.op_logits_span), 1);
@@ -4279,13 +4292,20 @@ TEST(qwen4_mainline_sync_and_p0_p1_fixes) {
         CHECK_EQ(count_issued_handle(rc_h, m.mtp.op_logits), 0);
         CHECK_LINT(fb, &rc_v8, &rc_h);
 
-        /* n_out = 20 > 16 falls back to full op_logits. */
+        /* n_out = 20 <= 32 takes span + all_gather; n_out = 34 > 32 falls back to full op_logits. */
         const RadCtx rc_v20 = run_full_step(fb, 0, 2, 24, 20, RAD_PHASE_PREFILL);
         CHECK(rc_v20.step_fail.empty());
         CHECK_LINT(fb, &rc_v20);
-        CHECK_EQ(count_issued_handle(rc_v20, m.op_logits_span), 0);
-        CHECK_EQ(count_issued_handle(rc_v20, m.op_logits_gather), 0);
-        CHECK_EQ(count_issued_handle(rc_v20, m.op_logits), 1);
+        CHECK_EQ(count_issued_handle(rc_v20, m.op_logits_span), 1);
+        CHECK_EQ(count_issued_handle(rc_v20, m.op_logits_gather), 1);
+        CHECK_EQ(count_issued_handle(rc_v20, m.op_logits), 0);
+
+        const RadCtx rc_v34 = run_full_step(fb, 0, 2, 36, 34, RAD_PHASE_PREFILL);
+        CHECK(rc_v34.step_fail.empty());
+        CHECK_LINT(fb, &rc_v34);
+        CHECK_EQ(count_issued_handle(rc_v34, m.op_logits_span), 0);
+        CHECK_EQ(count_issued_handle(rc_v34, m.op_logits_gather), 0);
+        CHECK_EQ(count_issued_handle(rc_v34, m.op_logits), 1);
         TEST_HEAD_KTQ = 0;
     }
 
@@ -4578,7 +4598,7 @@ TEST(qwen4_f32_router_option_env_mtp_and_refusals) {
         CHECK(!has_op(fb, "router_gemm_topk_scatter_f32"));
     }
 
-    /* 2. ABI 52 plugin-options: f32-router=on enables F32 moe_logits + OOT router_*_f32 ops
+    /* 2. ABI 53 plugin-options: f32-router=on enables F32 moe_logits + OOT router_*_f32 ops
      *    on both trunk MoE layers and native MTP MoE layer, and passes step linting. */
     {
         EnvGuard eg(nullptr);
@@ -5099,6 +5119,474 @@ TEST(per_tensor_int8_records_mixed_with_ktq) {
     }
     TEST_PER_TENSOR_I8.clear();
     TEST_SHARED_KTQ = 0;
+}
+
+TEST(qwen4exp_hybrid_cub_and_mad_a8g128) {
+    TEST_CUB_WEIGHTS = {
+        { "blk.0.ssm_z.weight",    { TEST_GDN_V_DIM, TEST_N_EMBD,   72,  0 } },
+        { "blk.3.attn_k.weight",   { TEST_KV_DIM,    TEST_N_EMBD,   80,  0 } },
+        { "blk.3.ffn_down.weight", { TEST_N_EMBD,    TEST_N_FF_DENSE, 84, 0 } },
+        { "output.weight",         { 248320,         TEST_N_EMBD,   104, 1 } },
+    };
+    MetaVec mv;
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "320");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("layer_types",
+           "[\"linear_attention\",\"linear_attention\",\"linear_attention\","
+           "\"indexed_attention\"]");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "silu");
+    mv.add("indexer_n_heads", "16");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "256");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    mv.add("ktq.act.*", "a8g128");
+    RadModelMeta meta = mv.build("qwen4", 4, 2048, 16, 2, 256, TEST_N_FF_DENSE);
+    for (int world : { 1, 2 }) {
+        RadBuilder b;
+        RadBuildCtx ctx = make_ctx(0, world, 0);
+        ctx.max_tok = 64;
+        CHECK_EQ(qwen4_ktq::declare(&b, &meta, &ctx), RAD_OK);
+        bool saw_z = false, saw_k = false, saw_dn = false, saw_head = false, saw_qkv = false;
+        for (const auto& op : b.ops) {
+            if (op.op != "ktqi_dense" || op.w.empty()) continue;
+            std::string act, cb;
+            for (const auto& p : op.p) {
+                if (p.key == "act") act = p.sval;
+                if (p.key == "codebook") cb = p.sval;
+            }
+            const std::string wn = b.weights[op.w[0] - 1].name;
+            if (wn == "blk.0.ssm_z.weight.record")    { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "f16"); saw_z = true; }
+            if (wn == "blk.3.attn_k.weight.record")   { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "f16"); saw_k = true; }
+            if (wn == "blk.3.ffn_down.weight.record") { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "f16"); saw_dn = true; }
+            if (wn == "output.weight.record")         { CHECK_EQ(cb, "cub"); CHECK_EQ(act, "f16"); saw_head = true; }
+            if (wn == "blk.0.ssm_qkv.weight.record")  { CHECK_EQ(cb, "mad"); CHECK_EQ(act, "a8g128"); saw_qkv = true; }
+        }
+        CHECK(saw_z && saw_k && saw_dn && saw_head && saw_qkv);
+        auto kd = rad_fake::kit(b, { 1 }, {});
+        auto kp = rad_fake::kit(b, {}, { 32 });
+        auto v = rad_fake::run_passes(b, qwen4_ktq::step, { kd.get(), kp.get() }, 0, world);
+        CHECK(rad_fake::steps_ok(v));
+        CHECK_EQ(report_lint(lint_step(b, rad_fake::view(v))), 0);
+    }
+    TEST_CUB_WEIGHTS.clear();
+}
+
+TEST(qwen4_ktq_nt_prep_f16) {
+    TEST_SHARED_KTQ   = 1;
+    TEST_DENSE_KTQ    = 1;
+    TEST_HEAD_KTQ     = 0;
+    TEST_HEAD_I8      = 0;
+    TEST_TRUNK_I8     = 0;
+    TEST_PURE_SSM_AB  = 0;
+    TEST_N_EMBD       = 2048;
+    TEST_N_FF_EXP     = 512;
+    TEST_N_FF_SHEXP   = 512;
+    TEST_N_FF_DENSE   = 4096;
+    TEST_Q_DIM        = 4096;
+    TEST_KV_DIM       = 512;
+    TEST_GDN_CONV_DIM = 8192;
+    TEST_GDN_V_DIM    = 4096;
+    TEST_GDN_NV       = 32;
+
+    auto make_q4_meta = [&](bool moe, MetaVec& mv) {
+        mv.add("hc_count", "4");
+        mv.add("hc_lowrank", moe ? "256" : "320");
+        mv.add("partial_rotary_factor", "0.25");
+        mv.add("layer_types",
+               "[\"linear_attention\",\"linear_attention\",\"linear_attention\","
+               "\"indexed_attention\"]");
+        mv.add("linear_num_key_heads", "16");
+        mv.add("linear_num_value_heads", "32");
+        mv.add("linear_key_head_dim", "128");
+        mv.add("linear_value_head_dim", "128");
+        mv.add("linear_conv_kernel_dim", "4");
+        mv.add("output_gate_type", moe ? "sigmoid" : "silu");
+        mv.add("indexer_n_heads", "16");
+        mv.add("indexer_kv_heads", "1");
+        mv.add("indexer_head_dim", moe ? "128" : "256");
+        mv.add("indexer_budget", "2048");
+        mv.add("indexer_compress_ratio", "4");
+        if (moe) {
+            mv.add("num_experts", "256");
+            mv.add("num_experts_per_tok", "8");
+            mv.add("moe_intermediate_size", "512");
+            mv.add("shared_expert_intermediate_size", "512");
+        }
+        return mv.build(moe ? "qwen4moe" : "qwen4", 4, 2048, 16, 2, 256, moe ? 512 : TEST_N_FF_DENSE);
+    };
+
+    /* 1. Qwen4 dense with explicit act="f16": GdnHcKTQ, AttnQsaKTQ, and MlpHcKTQ share ktqi_nt_prep at TP1 & TP2. */
+    setenv("RADIANCE_KTQ_PREFILL", "off", 1);
+    {
+        MetaVec mv;
+        RadModelMeta meta = make_q4_meta(false, mv);
+        for (int world : { 1, 2 }) {
+            RadBuilder b;
+            RadBuildCtx ctx = make_ctx(0, world, 0);
+            ctx.max_tok = 64;
+            CHECK_EQ(qwen4_ktq::declare(&b, &meta, &ctx), RAD_OK);
+            int n_prep = 0;
+            for (const auto& op : b.ops) if (op.op == "ktqi_nt_prep") ++n_prep;
+            /* 3 GDN + 1 QSA attn + 4 stacked ffn_gate_up = 8 shared ktqi_nt_prep ops. */
+            CHECK_EQ(n_prep, 8);
+            auto kd = rad_fake::kit(b, { 1 }, {});
+            auto kp = rad_fake::kit(b, {}, { 32 });
+            auto v = rad_fake::run_passes(b, qwen4_ktq::step, { kd.get(), kp.get() }, 0, world);
+            CHECK(rad_fake::steps_ok(v));
+            CHECK_EQ(report_lint(lint_step(b, rad_fake::view(v))), 0);
+            CHECK_EQ(rad_fake::count_issued(rad_fake::issued_ops(b, *v[0]), "ktqi_nt_prep"), 8);
+            CHECK_EQ(rad_fake::count_issued(rad_fake::issued_ops(b, *v[1]), "ktqi_nt_prep"), 8);
+        }
+    }
+
+    /* 2. Qwen4 MoE with act="f16": GdnHcKTQ, AttnQsaKTQ, and MoeQKTQ shared-expert gate_up share ktqi_nt_prep. */
+    {
+        MetaVec mv;
+        RadModelMeta meta = make_q4_meta(true, mv);
+        for (int world : { 1, 2 }) {
+            RadBuilder b;
+            RadBuildCtx ctx = make_ctx(0, world, 0);
+            ctx.max_tok = 64;
+            CHECK_EQ(qwen4moe_ktq::declare(&b, &meta, &ctx), RAD_OK);
+            int n_prep = 0;
+            for (const auto& op : b.ops) if (op.op == "ktqi_nt_prep") ++n_prep;
+            /* 3 GDN + 1 QSA attn + 4 stacked ffn_gate_up_shexp = 8 shared ktqi_nt_prep ops. */
+            CHECK_EQ(n_prep, 8);
+            auto kd = rad_fake::kit(b, { 1 }, {});
+            auto kp = rad_fake::kit(b, {}, { 32 });
+            auto v = rad_fake::run_passes(b, qwen4moe_ktq::step, { kd.get(), kp.get() }, 0, world);
+            CHECK(rad_fake::steps_ok(v));
+            CHECK_EQ(report_lint(lint_step(b, rad_fake::view(v))), 0);
+            CHECK_EQ(rad_fake::count_issued(rad_fake::issued_ops(b, *v[0]), "ktqi_nt_prep"), 8);
+            CHECK_EQ(rad_fake::count_issued(rad_fake::issued_ops(b, *v[1]), "ktqi_nt_prep"), 8);
+        }
+    }
+
+    unsetenv("RADIANCE_KTQ_PREFILL");
+    TEST_SHARED_KTQ = 0;
+    TEST_DENSE_KTQ  = 0;
+}
+
+TEST(qwen4_ktq_v2130_parity_and_cub_prefetch) {
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_MTP_PLAIN     = 0;
+    TEST_MTP_I8        = 0;
+    TEST_DENSE_KTQ     = 1;
+    TEST_SHARED_KTQ    = 1;
+    TEST_TRUNK_I8      = 0;
+    TEST_HEAD_KTQ      = 0;
+    TEST_HEAD_I8       = 0;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 768;
+    TEST_N_FF_SHEXP    = 768;
+    TEST_N_FF_DENSE    = 4096;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 36;
+
+    /* 1. DFlash2 graceful probe/declare fallback + enc_merge overflow guard. */
+    {
+        MetaVec mv;
+        mv.add("hc_count", "4");
+        mv.add("hc_lowrank", "256");
+        mv.add("partial_rotary_factor", "0.25");
+        mv.add("layer_types",
+               "linear_attention linear_attention linear_attention full_attention");
+        mv.add("linear_num_key_heads", "16");
+        mv.add("linear_num_value_heads", "32");
+        mv.add("linear_key_head_dim", "128");
+        mv.add("linear_value_head_dim", "128");
+        mv.add("linear_conv_kernel_dim", "4");
+        mv.add("output_gate_type", "sigmoid");
+        mv.add("num_experts", "256");
+        mv.add("num_experts_per_tok", "8");
+        mv.add("shared_expert_intermediate_size", "512");
+        mv.add("indexer_n_heads", "4");
+        mv.add("indexer_kv_heads", "1");
+        mv.add("indexer_head_dim", "128");
+        mv.add("indexer_budget", "2048");
+        mv.add("indexer_compress_ratio", "4");
+        mv.add("mtp_num_hidden_layers", "1");
+        mv.add("vision_config.depth", "2");
+        mv.add("vision_config.spatial_merge_size", "3037000500");
+        mv.add("draft.architectures", "DFlash2DraftModel");
+        mv.add("draft.num_hidden_layers", "2");
+        mv.add("draft.head_dim", "128");
+        mv.add("draft.num_attention_heads", "16");
+        mv.add("draft.num_key_value_heads", "2");
+        mv.add("draft.intermediate_size", "6144");
+        mv.add("draft.rms_norm_eps", "1e-06");
+        mv.add("draft.rope_theta", "10000000");
+        mv.add("draft.vocab_size", "248320");
+        mv.add("draft.dflash_config.target_layer_ids", "1 99");
+        mv.add("draft.dflash_config.block_size", "8");
+        mv.add("draft.dflash_config.selector_rank", "256");
+        mv.add("draft.dflash_config.selector_top_k", "16");
+        const RadModelMeta bad_df = mv.build("qwen4moe", 4, 2048, 16, 2, 256, 512, 248320);
+
+        RadArchProbe pr{};
+        CHECK_EQ(qwen4moe_ktq::probe(&bad_df, &pr), RAD_OK);
+        CHECK_EQ(pr.draft_depth, 3);       /* falls back to native MTP */
+        CHECK_EQ(pr.draft_depth_fixed, 0);
+        CHECK_EQ(pr.enc_merge, 0LL);       /* overflow guard skips k*k */
+
+        TEST_N_FF_EXP   = 512;
+        TEST_N_FF_SHEXP = 512;
+        TEST_GDN_NV     = 32;
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 1, 3);
+        REQUIRE_EQ(qwen4moe_ktq::declare(&fb, &bad_df, &ctx), RAD_OK);
+        const auto& m = qwen4moe_ktq::g_model[0];
+        CHECK(!m.have_df);
+        CHECK(m.have_mtp);
+    }
+
+    /* 2. TP6 ragged vocab sharding on MTP 2-bit draft head + ngroup = hc. */
+    {
+        TEST_N_FF_EXP   = 768;
+        TEST_N_FF_SHEXP = 768;
+        TEST_Q_DIM      = 6144;
+        TEST_KV_DIM     = 1536;
+        TEST_GDN_CONV_DIM = 7680;
+        TEST_GDN_V_DIM  = 4608;
+        TEST_GDN_NV     = 36;
+        MetaVec mv;
+        mv.add("hc_count", "4");
+        mv.add("hc_lowrank", "256");
+        mv.add("partial_rotary_factor", "0.25");
+        mv.add("layer_types",
+               "linear_attention linear_attention linear_attention full_attention");
+        mv.add("linear_num_key_heads", "12");
+        mv.add("linear_num_value_heads", "36");
+        mv.add("linear_key_head_dim", "128");
+        mv.add("linear_value_head_dim", "128");
+        mv.add("linear_conv_kernel_dim", "4");
+        mv.add("output_gate_type", "sigmoid");
+        mv.add("num_experts", "256");
+        mv.add("num_experts_per_tok", "8");
+        mv.add("shared_expert_intermediate_size", "768");
+        mv.add("indexer_n_heads", "12");
+        mv.add("indexer_kv_heads", "1");
+        mv.add("indexer_head_dim", "128");
+        mv.add("indexer_budget", "2048");
+        mv.add("indexer_compress_ratio", "4");
+        mv.add("mtp_num_hidden_layers", "1");
+        const RadModelMeta meta6 = mv.build("qwen4moe", 4, 2048, 24, 6, 256, 768, 248320);
+
+        RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+        rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+        RadBuilder fb;
+        fb.encs = { { "mtp.draft_head.weight", u2 } };
+        RadBuildCtx ctx = make_ctx(/*rank=*/5, /*world=*/6, /*max_spec=*/3);
+        REQUIRE_EQ(qwen4moe_ktq::declare(&fb, &meta6, &ctx), RAD_OK);
+        const auto& m = qwen4moe_ktq::g_model[5];
+        CHECK(m.have_mtp);
+        CHECK(m.mtp.q2);
+        CHECK_EQ(m.mtp.ngroup, 4LL);
+        CHECK(qwen4moe_ktq::MtpHcKTQ::head_sharded(m.g));
+        CHECK_EQ(m.g.n_vocab, 40960LL);
+        CHECK_EQ(m.g.vocab_off, 207360LL);
+        const RecWeight* dw = find_w(fb, "mtp.draft_head.weight");
+        const RecWeight* ds = find_w(fb, "mtp.draft_head.scale");
+        CHECK(dw && dw->span_set && dw->span_lo == 207360LL && dw->span_hi == 248320LL);
+        CHECK(ds && ds->span_set && ds->span_lo == 207360LL && ds->span_hi == 248320LL);
+        CHECK(find_b(fb, "mtp_dpair") != nullptr);
+        CHECK(find_b(fb, "mtp_dgath") != nullptr);
+    }
+
+    /* 3. Dense qwen4_ktq: MtpHcDenseKTQ ngroup=hc, KtqAq form="f16" + MlpHcKTQ::pass aq_gu,
+     *    kv_only_last_chunk in step() & step_pipelined(), and cub temporal prefetch. */
+    TEST_N_FF_EXP   = 512;
+    TEST_N_FF_SHEXP = 512;
+    TEST_Q_DIM      = 4096;
+    TEST_KV_DIM     = 512;
+    TEST_GDN_CONV_DIM = 8192;
+    TEST_GDN_V_DIM  = 4096;
+    TEST_GDN_NV     = 32;
+    TEST_CUB_WEIGHTS = {
+        { "blk.0.ssm_out.weight",     { TEST_N_EMBD,       TEST_GDN_V_DIM, 72, 0 } },
+        { "blk.3.attn_output.weight", { TEST_N_EMBD,       TEST_Q_DIM,     80, 0 } },
+        { "blk.3.ffn_gate_up.weight", { 2 * TEST_N_FF_DENSE, TEST_N_EMBD,  80, 0 } },
+    };
+    {
+        MetaVec dmv;
+        dmv.add("hc_count", "4");
+        dmv.add("hc_lowrank", "320");
+        dmv.add("partial_rotary_factor", "0.25");
+        dmv.add("layer_types",
+                "[\"linear_attention\",\"linear_attention\",\"linear_attention\","
+                "\"indexed_attention\"]");
+        dmv.add("linear_num_key_heads", "16");
+        dmv.add("linear_num_value_heads", "32");
+        dmv.add("linear_key_head_dim", "128");
+        dmv.add("linear_value_head_dim", "128");
+        dmv.add("linear_conv_kernel_dim", "4");
+        dmv.add("output_gate_type", "silu");
+        dmv.add("indexer_n_heads", "16");
+        dmv.add("indexer_kv_heads", "1");
+        dmv.add("indexer_head_dim", "256");
+        dmv.add("indexer_budget", "2048");
+        dmv.add("indexer_compress_ratio", "4");
+        dmv.add("ktq.act.*", "a8g128");
+        const RadModelMeta dmeta = dmv.build("qwen4", 4, 2048, 16, 2, 256, TEST_N_FF_DENSE, 248320);
+
+        /* Default: cub weights skip L2 prefetch; a8g128 dense layers declare aq_f16 and
+         * issue aq_gu.issue_rows inside MlpHcKTQ::pass() during step_pipelined(). */
+        setenv("RADIANCE_Q4_PREFILL_PIPE", "1", 1);
+        {
+            RadBuilder fb;
+            RadBuildCtx ctx = make_ctx(0, 2, 0);
+            ctx.max_tok = 4096;
+            ctx.max_mixed_tok = 2048;
+            REQUIRE_EQ(qwen4_ktq::declare(&fb, &dmeta, &ctx), RAD_OK);
+            const auto& m = qwen4_ktq::g_model[0];
+            CHECK(m.pipe_on);
+            CHECK_EQ(m.layers[0].gdn.op_pf_out, (rad_op)0);
+            CHECK_EQ(m.layers[3].attn.op_pf_o, (rad_op)0);
+            CHECK_EQ(m.layers[3].op_pf_gu, (rad_op)0);
+#ifdef KTQI_AQ_HAS_FORM_F16
+            CHECK(m.aq.name_f16 != nullptr);
+            CHECK_EQ(m.aq.rows_f16, (int64_t)(KTQI_AQ_MIN_ROWS - 1));
+            CHECK(m.layers[0].mlp.aq_gu.op_f16 != 0);
+#endif
+            /* kv_only_last_chunk in step() (n_tok=32, n_out=0) and step_pipelined() (n_tok=2080, n_out=0). */
+            auto run_pf_mid = [&](int64_t nt) {
+                RadCtx rc{};
+                rc.b = &fb; rc.rank = 0; rc.world = 2; rc.slot_base = 0;
+                std::vector<int32_t> tids((size_t)nt, 42), pos((size_t)nt), slots((size_t)nt);
+                for (int64_t i = 0; i < nt; ++i) { pos[(size_t)i] = (int32_t)i; slots[(size_t)i] = (int32_t)i; }
+                int32_t cu[2] = { 0, (int32_t)nt }, cl[1] = { 0 }, sq[1] = { (int32_t)nt };
+                int32_t btable[1024] = {};
+                for (int i = 0; i < 1024; ++i) btable[i] = i;
+                int32_t sidx[1] = { 0 }, nacc[1] = { 1 };
+                std::vector<RadKVGroupBatch> kvb;
+                std::vector<int32_t> used_max;
+                for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
+                    RadKVGroupBatch kb{};
+                    kb.group = (rad_kvgroup)(gi + 1);
+                    kb.slot_mapping = slots.data();
+                    kb.block_table = btable;
+                    kb.block_table_pitch = 1024;
+                    kb.seqused = sq;
+                    kb.state_index = sidx;
+                    kb.state_index_pitch = 1;
+                    kvb.push_back(kb);
+                    used_max.push_back(sq[0]);
+                }
+                RadBatch b{};
+                b.n_tok = nt; b.n_seq = 1; b.n_out = 0; b.phase = RAD_PHASE_PREFILL;
+                b.max_q_len = (int32_t)nt; b.max_ctx_len = 0;
+                b.token_ids = tids.data(); b.positions = pos.data();
+                b.cu_seqlens = cu; b.ctx_lens = cl; b.num_accepted = nacc;
+                b.kv = kvb.data(); b.n_kv_groups = (int)kvb.size();
+                b.kv_used_max_h = used_max.data();
+                rc.batch = &b;
+                qwen4_ktq::step(&rc, &b);
+                CHECK(rc.step_fail.empty());
+                int n_attn = 0, n_kv = 0, n_l3_mlp = 0;
+                for (const auto& is : rc.issues) {
+                    if (is.op == m.layers[3].attn.op_attn) ++n_attn;
+                    if (is.op == m.layers[3].attn.op_kv_store) ++n_kv;
+                    if (is.op == m.layers[3].mlp.op_gate_up) ++n_l3_mlp;
+                }
+                CHECK_EQ(n_attn, 0);
+                CHECK_EQ(n_kv, 1);
+                CHECK_EQ(n_l3_mlp, 0);
+            };
+            run_pf_mid(32);
+            run_pf_mid(2080);
+
+            /* MlpHcKTQ::pass() in step_pipelined() (n_out=1, n_tok=2080 -> piece 1 has 32 rows)
+             * must issue aq_gu.op on layer 0. */
+            {
+                RadCtx rc{};
+                rc.b = &fb; rc.rank = 0; rc.world = 2; rc.slot_base = 0;
+                const int64_t nt = 2080;
+                std::vector<int32_t> tids((size_t)nt, 42), pos((size_t)nt), slots((size_t)nt);
+                for (int64_t i = 0; i < nt; ++i) { pos[(size_t)i] = (int32_t)i; slots[(size_t)i] = (int32_t)i; }
+                int32_t cu[2] = { 0, (int32_t)nt }, cl[1] = { 0 }, sq[1] = { (int32_t)nt };
+                int32_t btable[1024] = {};
+                for (int i = 0; i < 1024; ++i) btable[i] = i;
+                int32_t sidx[1] = { 0 }, nacc[1] = { 1 }, oids[1] = { (int32_t)(nt - 1) };
+                std::vector<RadKVGroupBatch> kvb;
+                std::vector<int32_t> used_max;
+                for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
+                    RadKVGroupBatch kb{};
+                    kb.group = (rad_kvgroup)(gi + 1);
+                    kb.slot_mapping = slots.data();
+                    kb.block_table = btable;
+                    kb.block_table_pitch = 1024;
+                    kb.seqused = sq;
+                    kb.state_index = sidx;
+                    kb.state_index_pitch = 1;
+                    kvb.push_back(kb);
+                    used_max.push_back(sq[0]);
+                }
+                RadBatch b{};
+                b.n_tok = nt; b.n_seq = 1; b.n_out = 1; b.phase = RAD_PHASE_PREFILL;
+                b.max_q_len = (int32_t)nt; b.max_ctx_len = 0;
+                b.token_ids = tids.data(); b.positions = pos.data();
+                b.cu_seqlens = cu; b.ctx_lens = cl; b.num_accepted = nacc;
+                b.out_ids = oids;
+                b.kv = kvb.data(); b.n_kv_groups = (int)kvb.size();
+                b.kv_used_max_h = used_max.data();
+                rc.batch = &b;
+                qwen4_ktq::step(&rc, &b);
+                CHECK(rc.step_fail.empty());
+                int n_aq_gu = 0;
+                for (const auto& is : rc.issues)
+                    if (is.op == m.layers[0].mlp.aq_gu.op || is.op == m.layers[0].mlp.aq_gu.op_f16)
+                        ++n_aq_gu;
+                CHECK_EQ(n_aq_gu, 2);
+            }
+        }
+        unsetenv("RADIANCE_Q4_PREFILL_PIPE");
+
+        /* With RADIANCE_KTQ_PREFETCH_CUB=1, cub weights (gdn.wt_out, attn.wt_o, mlp.wt_gate_up)
+         * enable bounded prefetch while mad weights (layer 1/2 gdn.wt_out) remain skipped. */
+        setenv("RADIANCE_KTQ_PREFETCH_CUB", "1", 1);
+        setenv("RADIANCE_KTQ_PREFETCH_KB", "4096", 1);
+        {
+            RadBuilder fb;
+            RadBuildCtx ctx = make_ctx(0, 2, 0);
+            ctx.max_tok = 64;
+            REQUIRE_EQ(qwen4_ktq::declare(&fb, &dmeta, &ctx), RAD_OK);
+            const auto& m = qwen4_ktq::g_model[0];
+            CHECK(m.layers[0].gdn.op_pf_out != 0 && m.layers[0].gdn.op_pf_out_v != 0);
+            CHECK_EQ(m.layers[1].gdn.op_pf_out, (rad_op)0);
+            CHECK(m.layers[3].attn.op_pf_o != 0 && m.layers[3].attn.op_pf_o_v != 0);
+            CHECK(m.layers[3].op_pf_gu != 0 && m.layers[3].op_pf_gu_v != 0);
+            CHECK_EQ(m.layers[0].op_pf_gu, (rad_op)0);
+        }
+        unsetenv("RADIANCE_KTQ_PREFETCH_CUB");
+        unsetenv("RADIANCE_KTQ_PREFETCH_KB");
+
+        /* Dense MTP head (MtpHcDenseKTQ) uses ngroup = hc. */
+        {
+            MetaVec dmtp = dmv;
+            dmtp.add("mtp_num_hidden_layers", "1");
+            const RadModelMeta dm = dmtp.build("qwen4", 4, 2048, 16, 2, 256, TEST_N_FF_DENSE, 248320);
+            RadBuilder fb;
+            RadBuildCtx ctx = make_ctx(0, 1, 3);
+            REQUIRE_EQ(qwen4_ktq::declare(&fb, &dm, &ctx), RAD_OK);
+            CHECK(qwen4_ktq::g_model[0].have_mtp);
+            CHECK_EQ(qwen4_ktq::g_model[0].mtp.ngroup, 4LL);
+        }
+    }
+
+    TEST_CUB_WEIGHTS.clear();
+    unsetenv("RADIANCE_KTQ_PREFILL");
+    TEST_SHARED_KTQ = 0;
+    TEST_DENSE_KTQ  = 0;
 }
 
 RAD_TEST_MAIN()

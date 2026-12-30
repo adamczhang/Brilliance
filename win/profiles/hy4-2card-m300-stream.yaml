@@ -1,0 +1,43 @@
+# Brilliance profile: opt-in expert streaming for hy4-2card-m300.yaml
+# Reduce the pinned pool from 17,408 to 4,096 MiB, including staging.
+# Budget up to 16 GiB of ordinary RAM for routed experts beyond VRAM and the pool.
+# Both budgets are totals across ranks. Copying experts on demand can slow decoding.
+# The original .rad file supplies any missing experts. File reads can be much slower.
+# The Engram table stays on disk. Expert staging shares the smaller pinned pool.
+# brilliance-fetch: keptn/hy4-flash-exl3 39c05295bc8cdf3bf08415d02cb760a64989be95 hy4-flash-exl3-v3-m300.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libavx,ktqi,spechub
+scheduler:
+  load-timeout: 1200s
+models:
+  hy4-flash:
+    model: D:/models/hf/keptn/hy4-flash-exl3/hy4-flash-exl3-v3-m300.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 16384
+    expert-profile: hy4-expert-profile.json
+    max-model-len: 32768
+    max-num-seqs: 2
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 4096
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 5
+    draft-window: fixed
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-load: on
+    draft-depth-load-from: 1
+    draft-suffix: on
+    ngram-placement: disk
+    # Warm the disk table in reclaimable cache when enough host memory is free.
+    ngram-warm: true
+    vision-tower-placement: ram
+    mm-max-patches: 4096
+    deterministic: false

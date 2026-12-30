@@ -189,6 +189,13 @@
       ]
     }
   },
+  "upi 0.5.15": {
+    "tools/upi/upi.exe": {
+      "sha256": "29703ea7c6e9cf570139bdeed86a52533e9e6d96de15bf40962782a21c960409",
+      "license_sha256": "dfa1c5de9de5ea19a0eba4f2464dc27c22cb36715ad9f380d4b7e46a267e34d5",
+      "accounts": []
+    }
+  },
   "Goose ACP 1.62.0": {
     "tools/goose/goose-acp.exe": {
       "sha256": "453eacd3b61f49ab3734d4e0c69a92912ab75a26984a077536be52d53415ebfc",

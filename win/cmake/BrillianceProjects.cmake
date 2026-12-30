@@ -18,7 +18,6 @@ function(brl_add_projects)
   add_subdirectory(plugin/radiance-mesh)
   # freqmodn's Cascade 3 architecture, for the containers that name it (plugin/nemotronnano/UPSTREAM.md).
   add_subdirectory(plugin/nemotronnano/arch/nemotronnano)
-  add_subdirectory(plugin/gguf-on-radiance)
   add_subdirectory(plugin/pearcenator/libr4d)
   # libr4d_ernie55: ERNIE-5.5's kernel library from RadianceErnie55, kept apart from libr4d so the fork's
   # updates merge in place (plugin/ernie55/UPSTREAM.md). RDNA4 only; it skips itself on other targets.

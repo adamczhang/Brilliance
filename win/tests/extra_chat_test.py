@@ -1,108 +1,201 @@
-"""Headless Sandbox checks with an isolated ACP provider and temporary workspace."""
+"""Local Desktop HTTP boundary. No engine, µPi executable or external service is started."""
 
+import base64
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
-from contextlib import closing
+from http.client import HTTPConnection
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "dashboard"))
+from attachments import MAX_IMAGE_BYTES
 from dashboard import Dashboard, Server
-from goose_foundation_test import wait_for
+
+CHROME = os.getenv("BRILLIANCE_COMPOSER_TEST_CHROME")
+EMPTY = {"messages": [], "running": False, "error": ""}
+IMAGE = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
 
 
-class ExtraChat(unittest.TestCase):
+class ChatApiTests(unittest.TestCase):
     def setUp(self):
-        self.chrome = os.environ.get("BRILLIANCE_COMPOSER_TEST_CHROME")
-        if not self.chrome or not Path(self.chrome).is_file():
-            self.fail("Set BRILLIANCE_COMPOSER_TEST_CHROME to the headless Chromium executable.")
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name).resolve()
-        self.workspace = self.root / "Selected workspace"
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.workspace = self.root / "Workspace with spaces"
         self.workspace.mkdir()
-        (self.workspace / "Second folder").mkdir()
-        (self.workspace / "note.txt").write_text("Only a local fixture attachment.", encoding="utf-8")
-        (self.root / "downloads").mkdir()
-        command = [sys.executable, "-B", "-u", str(HERE / "extra_chat_acp_fixture.py")]
-        for guard in (patch("dashboard.goose_command", return_value=command),
-                      patch("dashboard.GooseCli.find", return_value=None),
-                      patch("dashboard.windows_adapters", return_value=[]),
-                      patch("goose_settings.GooseKeyring", side_effect=AssertionError("No keyring")),
-                      patch("dashboard.Dashboard.read_engine", side_effect=AssertionError("No engine"))):
-            guard.start()
-            self.addCleanup(guard.stop)
-        app = Dashboard(SimpleNamespace(user_dir=self.root, state_dir=self.root, model_dir=[],
-                                        observe=None, exe=None, goose=None, port=0, engine_port=7))
-        self.app = app
-        self.addCleanup(app.chat.shutdown)
-        app.data.set_discover_hidden(True)
-        app.catalog.configured_dirs = (str(self.workspace),)
-        app.catalog_view = lambda: dict(profiles=[], local_models=[], roots=[str(self.workspace)], drives=[],
-                                        default_profile=None, native_profile=None, load_settings={},
-                                        download_root=str(self.root / "downloads"))
-        app.data.remember("workspaces", str(self.workspace))
-        app.chat.bind("fixture", "", None, self.workspace, local=False, provider="fixture")
-        wait_for(app.chat.snapshot, lambda data: data["state"] == "ready")
-        self.server = Server(0, app)
-        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.app = Dashboard(SimpleNamespace(desktop=True, model_dir=[], exe=None, port=0,
+                                             upi=self.root / "missing.exe", user_dir=self.root / "user",
+                                             state_dir=self.root / "state", observe=18111, engine_port=18112))
+        self.addCleanup(self.app.chat.shutdown)
+        self.app.key = "local-fixture-key"
+        self.cards = {"data": [
+            {"id": "cold", "state": "loading"},
+            {"id": "generator", "state": "ready", "capabilities": {"chat": False, "image": True}},
+            {"id": "tiny", "object": "model", "owned_by": "radiance", "state": "resident", "max_model_len": 8192,
+             "capabilities": {"chat": True, "image": True, "tools": False}},
+        ]}
+        self.app.read_engine = Mock(return_value=self.cards)
+        self.server = self.enterContext(Server(0, self.app))
+        # Join outstanding browser requests before the temporary user folder
+        # is removed. A preferences request can still hold its Windows lock.
+        self.server.daemon_threads = False
+        thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
-        self.addCleanup(self.server.server_close)
         self.addCleanup(thread.join)
         self.addCleanup(self.server.shutdown)
 
-    def browser(self, scenario):
-        result = subprocess.run(
-            ["node", str(HERE / "extra_chat_browser_test.mjs"), self.chrome,
-             f"http://127.0.0.1:{self.server.server_port}/", str(self.root / "profile"),
-             scenario, str(self.workspace), str(self.root / "downloads")],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", timeout=180,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-        print(result.stdout, end="", flush=True)
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("COMPLETE " + scenario, result.stdout)
+    def request(self, path="/api/chat", body=None, expected=200, **headers):
+        conn = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            conn.request("POST" if body is not None else "GET", path,
+                         None if body is None else json.dumps(body),
+                         {"Content-Type": "application/json", "X-Brilliance-Dashboard": "1", **headers})
+            reply = conn.getresponse()
+            payload = reply.read()
+            self.assertNotIn(self.app.key.encode(), payload)
+            self.assertEqual(reply.status, expected, payload[:300])
+            return json.loads(payload)
+        finally:
+            conn.close()
 
-    def test_workspace(self):
-        self.browser("workspace")
-        self.assertEqual(self.app.data.read()["workspaces"]["selected"], str(self.workspace / "Second folder"))
+    def test_only_the_selected_loopback_engine_supplies_model_and_credentials(self):
+        self.assertEqual(self.request(), EMPTY)
+        with patch.object(self.app.chat, "start") as start:
+            self.assertEqual(self.request("/api/chat/send", {"message": "Local µPi"}), EMPTY)
+            start.assert_called_once_with(message="Local µPi", base_url="http://127.0.0.1:18111/v1",
+                                          api_key=self.app.key, model="tiny", images=[], mode="chat", workspace="",
+                                          max_model_len=8192, accepts_images=True)
+            self.app.read_engine.assert_called_once_with("/v1/models", self.app.key, 18111)
+            start.reset_mock()
+            body = {"message": "Describe", "images": [IMAGE], "mode": "agent", "workspace": str(self.workspace)}
+            self.request("/api/chat/send", body)
+            start.assert_called_once_with(**body, base_url="http://127.0.0.1:18111/v1",
+                                          api_key=self.app.key, model="tiny", max_model_len=8192, accepts_images=True)
 
+    def test_invalid_messages_and_cross_origin_requests_never_reach_the_engine(self):
+        with patch.object(self.app.chat, "start") as start:
+            for field in ("provider", "model", "base_url", "api_key", "session", "tools"):
+                with self.subTest(field=field):
+                    self.request("/api/chat/send", {"message": "hi", field: "outside"}, 400)
+            for body in ({}, {"message": " "}, {"message": 1}, {"message": "a\0b"},
+                         {"message": "hi", "mode": "tool"}, {"message": "hi", "workspace": []}):
+                self.request("/api/chat/send", body, 400)
+            for suffix in ("/send", "/stop", "/reset"):
+                self.request("/api/chat" + suffix, {"message": "hi"}, 403, Origin="https://example.invalid")
+            self.request(expected=403, **{"X-Brilliance-Dashboard": "0"})
+            start.assert_not_called()
+            self.app.read_engine.assert_not_called()
+
+    def test_images_need_valid_inline_data_and_explicit_model_support(self):
+        with patch.object(self.app.chat, "start") as start:
+            for images in ([IMAGE] * 5, ["https://example.invalid/a.gif"], ["file:///a.gif"], [None], IMAGE,
+                           [IMAGE.replace("gif", "png")], ["data:image/png;base64,!!!"],
+                           ["data:image/png;base64,iVBORw0KGgo="], ["data:image/gif;base64,R0lGODlh"],
+                           ["data:image/jpeg;base64,/9j/"], ["data:image/webp;base64,UklGRgAAAABXRUJQ"]):
+                with self.subTest(images=images):
+                    self.request("/api/chat/send", {"images": images}, 400)
+            gif = base64.b64decode(IMAGE.partition(",")[2])
+            large = "data:image/gif;base64," + base64.b64encode(gif + bytes(MAX_IMAGE_BYTES // 2)).decode()
+            with self.assertRaisesRegex(ValueError, "4 MiB"):
+                self.app.send_chat({"images": [large, large]})
+            self.app.read_engine.assert_not_called()
+            for capabilities in ({"chat": True, "image": False}, None):
+                self.cards["data"][-1]["capabilities"] = capabilities
+                self.assertIn("image", self.request("/api/chat/send", {"images": [IMAGE]}, 400)["error"])
+            start.assert_not_called()
+            # A legacy server still accepts text.
+            self.cards["data"][-1].pop("max_model_len")
+            self.request("/api/chat/send", {"message": "hello"})
+            self.assertEqual(start.call_args.kwargs["model"], "tiny")
+            self.assertFalse(start.call_args.kwargs["accepts_images"])
+            self.assertIsNone(start.call_args.kwargs["max_model_len"])
+
+    def test_stale_send_cannot_restart_chat_after_stop_reset_or_switch(self):
+        for action in ("stop", "reset", "switch"):
+            def interrupt(*_args):
+                if action == "switch":
+                    self.app.advance_engine_generation()
+                else:
+                    self.assertEqual(self.request("/api/chat/" + action, {}), EMPTY)
+                return self.cards
+
+            self.app.read_engine.side_effect = interrupt
+            with self.subTest(action=action), patch.object(self.app.chat, "start") as start:
+                failure = self.request("/api/chat/send", {"message": "late"}, 400)
+                self.assertIn("changed", failure["error"])
+                start.assert_not_called()
+
+    def test_no_worker_without_bundled_executable(self):
+        self.assertIn("µPi", self.request("/api/chat/send", {"message": "hello"}, 400)["error"])
+        self.assertEqual(self.request(), EMPTY)
+
+    def test_verified_models_are_bound_to_the_selected_installation(self):
+        path = "/api/verified-models"
+        empty = {"schema": 1, "models": []}
+        self.app.engine_root = None
+        self.assertEqual(self.request(path), empty)
+        self.app.engine_root = self.root
+        self.assertEqual(self.request(path), empty)
+        registry = self.root / "libexec/brilliance/verified-models.json"
+        registry.parent.mkdir(parents=True)
+        registry.write_bytes((HERE.parent / "libexec/verified-models.json").read_bytes())
+        source = json.loads(registry.read_bytes())["models"]
+        rows = self.request(path)["models"]
+        self.assertTrue(rows)
+        self.assertEqual([(m["repo"], m["file"], m["revision"]) for m in rows],
+                         [(m["repo"], m["file"], m["revision"]) for m in source])
+        self.assertTrue(all(m["download_profile"] is None for m in rows), "no profiles installed")
+        registry.write_bytes(b"{")
+        self.assertEqual(self.request(path), empty)
+        self.app.read_engine.assert_not_called()
+
+    @unittest.skipUnless(CHROME, "Headless Chromium executable not supplied")
     def test_composer(self):
-        self.browser("composer")
-        user = self.app.chat.snapshot()["messages"][0]
-        self.assertEqual(user["attachments"][0]["name"], "note.txt")
-        session = self.app.chat.current
-        database = self.app.chat.stores.store(session.store_id) / "data" / "sessions" / "sessions.db"
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-            stored = db.execute("SELECT conversation FROM sessions WHERE id = ?", (session.session_id,)).fetchone()
-        resource = json.loads(stored[0])[0]["content"][1]["resource"]
-        self.assertEqual(resource["uri"], "attachment:///note.txt")
-        self.assertEqual(resource["text"], "Only a local fixture attachment.")
+        # Exercise the real renderer, HTTP handlers and image validation without launching a worker.
+        state = dict(EMPTY)
 
-    def test_settings(self):
-        self.browser("settings")
-        settings = json.loads(self.app.chat.settings.config.read_text(encoding="utf-8"))
-        self.assertEqual(settings["GOOSE_MODE"], "smart_approve")
-        self.assertIs(settings["GOOSE_DISABLE_SESSION_NAMING"], False)
-        self.assertEqual(settings["GOOSE_PROVIDER"], "fixture")
-        self.assertEqual(settings["GOOSE_MODEL"], "fixture-next")
-        self.assertEqual((self.workspace / ".goosehints").read_text(encoding="utf-8"), "Fixture hint only")
+        def start(**options):
+            prompt = options["message"]
+            user = {"role": "user", "content": prompt}
+            if options.get("images"):
+                user["image_count"] = len(options["images"])
+            reply = ("Local <b>answer</b>" if prompt == "Describe this" else
+                     "**Bold** and *italic* and `code` and [external](https://example.invalid)\n\n"
+                     "```python\nprint(1)\n```\n\n> quoted\n\n---\n\n| a | b |\n| --- | --- |\n| 1 | 2 |")
+            state.update(messages=[user, {"role": "assistant", "content": reply}], running=True,
+                         scope=dict(mode=options.get("mode", "chat"), workspace=options.get("workspace", "")))
 
-    def test_history(self):
-        self.browser("history")
+        self.app.chat = Mock()
+        self.app.chat.start.side_effect = start
+        self.app.chat.snapshot.side_effect = state.copy
+        self.app.chat.stop.side_effect = lambda: state.update(running=False)
+        def reset():
+            state.clear()
+            state.update(EMPTY)
 
-    def test_conversation(self):
-        self.browser("conversation")
-
-    def test_recipes(self):
-        self.browser("recipes")
+        self.app.chat.reset.side_effect = reset
+        self.app.cached_adapters = Mock(return_value=[])
+        self.app.read_engine.side_effect = lambda path, *_: self.cards if path == "/v1/models" else None
+        result = subprocess.run(
+            ["node", str(HERE / "extra_chat_browser_test.mjs"), CHROME,
+             f"http://127.0.0.1:{self.server.server_port}/", str(self.root / "profile"), str(self.workspace)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", timeout=90,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("COMPLETE composer", result.stdout)
+        calls = self.app.chat.start.call_args_list
+        self.assertEqual(len(calls), 3)
+        self.assertEqual((calls[0].kwargs["message"], calls[0].kwargs["mode"]), ("Describe this", "chat"))
+        self.assertEqual(len(calls[0].kwargs["images"]), 1)
+        self.assertTrue(calls[0].kwargs["images"][0].startswith("data:image/png;base64,"))
+        self.assertEqual((calls[1].kwargs["message"], calls[1].kwargs["mode"]), ("Format this", "chat"))
+        self.assertEqual((calls[2].kwargs["workspace"], calls[2].kwargs["mode"]), (str(self.workspace), "agent"))
+        self.assertEqual(calls[2].kwargs["images"], [])
 
 
 if __name__ == "__main__":

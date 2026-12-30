@@ -1,35 +1,28 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-if not "%~1"=="" goto serve
+set "active=%~dp0"
+rem Only an interrupted switch without current may use current.old.
+if exist "%~dp0current.old\" set "active=%~dp0current.old\"
+if exist "%~dp0current\" set "active=%~dp0current\"
+if not exist "%active%engine\manage.py" goto legacy
+if not exist "%active%runtime\python\python.exe" goto broken
 if [%1]==[] goto help
-
-:serve
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0serve.ps1" %*
+"%active%runtime\python\python.exe" -I -B "%active%engine\manage.py" serve %*
 exit /b %errorlevel%
 
 :help
-echo Brilliance Server runs the production API for local AI models.
-echo.
-echo From a terminal opened in this folder, run:
-echo   PowerShell:     ^& ".\Brilliance Server.cmd" ^<profile^> [switches]
-echo   Command Prompt: "Brilliance Server.cmd" ^<profile^> [switches]
-echo.
-echo Recommended profiles:
-set "BRILLIANCE_SERVER_HELP_ROOT=%~dp0"
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command ^
-  "$root = $env:BRILLIANCE_SERVER_HELP_ROOT; $active = $root;" ^
-  "foreach ($name in 'current', 'current.old') {" ^
-  "  $candidate = Join-Path $root $name;" ^
-  "  if (Test-Path -LiteralPath (Join-Path $candidate 'serve.ps1') -PathType Leaf) { $active = $candidate; break }" ^
-  "}; $catalog = Join-Path $active 'libexec\brilliance\recommended.json';" ^
-  "if (Test-Path -LiteralPath $catalog -PathType Leaf) {" ^
-  "  $data = Get-Content -LiteralPath $catalog -Raw -Encoding UTF8 | ConvertFrom-Json;" ^
-  "  $profiles = @($data.first_test.profile) + @($data.recommended | ForEach-Object { $_.profile });" ^
-  "  $profiles | Where-Object { $_ } | Select-Object -Unique | ForEach-Object { Write-Host ('  ' + $_) }" ^
-  "} else { Write-Host ('  See ' + (Join-Path $active 'profiles')) }"
-echo.
-echo Read README.txt and docs\PREVIEW.md for setup and API examples.
-echo For the desktop sandbox, double-click Brilliance Desktop.exe.
-echo.
+"%active%runtime\python\python.exe" -I -B "%active%engine\manage.py" help
+if errorlevel 1 exit /b %errorlevel%
 pause
 exit /b 0
+
+:legacy
+rem Only a rollback to a package predating the Python manager uses this path.
+if not exist "%active%serve.ps1" goto broken
+if exist "%active%engine\forward.ps1" goto broken
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%active%serve.ps1" %*
+exit /b %errorlevel%
+
+:broken
+echo Brilliance needs its bundled Python. Run Updater.exe -Recovery -Repair. 1>&2
+exit /b 1

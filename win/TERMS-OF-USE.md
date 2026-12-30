@@ -3,15 +3,14 @@
 These terms cover your use of this server and of the AI models it runs. The operator of this
 server, the person or organisation that runs it, sets them and is responsible for them.
 
-> **For the operator.** This page is a template that comes with Brilliance. It is not legal
-> advice, and the Brilliance and Radiance projects are not a party to it. Before you let other
-> people use your server, adopt it as your own: copy it, name yourself as the operator, remove the
-> models you do not serve, add your own terms, and set `terms-file:` under `server:` to your copy.
-> Then remove this note. Some model licences require whoever serves the model to other people to
-> pass the licence's use restrictions on to them as enforceable terms. The sections below carry
-> those restrictions for the models listed here. Other licences set conditions on you,
-> the operator, before you serve the model commercially: Qwen3.8-Flash-Next's licence is one
-> (its section below). Read those conditions before you serve the model to anyone.
+> **For the operator.** This template is not legal advice. Brilliance and
+> Radiance are not parties to your terms. Before giving anyone access, copy
+> the template, identify yourself as the operator and keep the sections for
+> the models you serve. Add your own terms. Preserve any restrictions you
+> must pass on as enforceable terms. Check the conditions on commercial use,
+> including those for Qwen3.8-Flash-Next, before offering the service.
+> Set `terms-file:` under `server:` to your copy, remove this note and
+> confirm that `/terms` shows your text.
 
 ## Using this service
 
@@ -34,13 +33,17 @@ The full text of each licence is at `/terms/licenses` on this server.
 | SDXL base 1.0 (pictures) | CreativeML Open RAIL++-M | Yes, below |
 | EmbeddingGemma 2 (embeddings) | Apache 2.0 | The Gemma Prohibited Use Policy, below |
 | Qwen3.8-27B | Apache 2.0 | None |
+| Qwen2.5-0.5B-Instruct | Apache 2.0, Copyright 2024 Alibaba Cloud | None |
 | Qwen3.8-Flash-Next | Qwen Community License 1.0 | Yes, below: lawful use that infringes no one's intellectual property; commercial-use and attribution conditions on the operator |
 | MiniCPM5-2B | Apache 2.0 | None |
 | Inkling 2 Mini | Apache 2.0 | Thinking Machines' Model Acceptable Use Policy applies (https://thinkingmachines.ai/model-acceptable-use-policy/). |
 | Qwen3-ASR 1.7B (transcription) | Apache 2.0 | None |
 | Relic-Y2K-20B-Chat | Apache 2.0 | None |
 | GPT-OSS 120B | Apache 2.0 | None |
+| Llama 3.1 Nemotron Safety Guard 8B v3 | NVIDIA Open Model License, with Llama 3.1 Community License Agreement | See the Safety Guard section below |
 | Nemotron 3.5 Rerank 8B (rerank) | OpenMDW 1.1 | None |
+| Nemotron 3.5 Embed 1B BF16 | OpenMDW 1.1, with Apache 2.0 for the Ministral 3 3B and 8B bases | None |
+| Nemotron 3.5 Embed 8B KTQ M488 | OpenMDW 1.1, with Apache 2.0 for the Ministral 3 8B base | None |
 | Nemotron 3.5 Bolt E4B | OpenMDW 1.1, with Apache 2.0 for the Google Gemma 4 base | None |
 | Nemotron 3.5 Bolt 74B-A9B | OpenMDW 1.1 | None |
 | Nemotron Cascade 3 30B | OpenMDW 1.1 | None |
@@ -68,6 +71,20 @@ The full text of each licence is at `/terms/licenses` on this server.
 | DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic | Apache 2.0 | None |
 
 Relic-Y2K-20B-Chat is copyright 2026 General Reasoning. Keep the source LICENSE and NOTICE with redistributed copies and identify modifications.
+
+## Llama 3.1 Nemotron Safety Guard 8B v3
+
+**Built with Llama**. This profile uses a checkpoint supplied by the operator.
+NVIDIA's model card identifies the NVIDIA Open Model License
+(`/terms/licenses/nvidia-open-model`) and the Llama 3.1 Community License Agreement
+(`/terms/licenses/llama-3.1-community`).
+
+Use must comply with NVIDIA's Trustworthy AI terms
+(`/terms/licenses/nvidia-trustworthy-ai`) and the Llama 3.1 Acceptable Use Policy
+(`/terms/licenses/llama-3.1-use-policy`). Observe the guardrail conditions in
+section 2 of NVIDIA's agreement. Check the additional commercial terms in section 2
+of the Llama agreement before use. Keep required licences and attribution notices
+(`/terms/licenses/nemotron-safety-guard-notice`) with any copies you distribute.
 
 ## Inkling 2 Mini
 

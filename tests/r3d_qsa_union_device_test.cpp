@@ -4,7 +4,7 @@
  * Both forms are R3D rows; no gfx12 instruction is involved. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
-#include "plugin_loader.h"
+#include "r3d_test_target.h"
 #include "device_test_util.h"
 
 #include <algorithm>
@@ -353,11 +353,10 @@ int main(int argc, char** argv) {
     if (!catalogue) {
         if (const int skip = rad_devtest::require_hip_device(argv[1])) return skip;
 #ifdef _WIN32
-        // The Windows RDNA3 build ships only the gfx1100 code object.
         hipDeviceProp_t device{};
         hipcheck(hipGetDeviceProperties(&device, 0), "device properties");
-        if (std::strncmp(device.gcnArchName, "gfx1100", 7) != 0) {
-            std::printf("card %s is not gfx1100: skipped\n", device.gcnArchName);
+        if (!r3d_test_target(device.gcnArchName)) {
+            std::printf("card %s outside RDNA3 test targets (%s): skipped\n", device.gcnArchName, R3D_TEST_TARGETS);
             return 77;
         }
 #endif

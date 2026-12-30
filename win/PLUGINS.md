@@ -4,30 +4,88 @@ How Brilliance keeps the plugin projects it takes from other repositories, how t
 chooses plugins, and how to update a project from its upstream. Section 6 is the short guide for users;
 the package carries it as SUPPORT.md's "Plugins" section.
 
-**The rule:** keep each plugin project's plugins as separate plugins, with the upstream's names and
-layout, so a new upstream release can be taken in as a near drop-in. Shared libraries (libr4d,
-libgeneric, libref, libavx, core, abi) change only where a plugin truly needs it, and each such change is
-listed with its reason in the project's `UPSTREAM.md`.
+## Provider ownership
+
+Full and Server ship the same engine, inference providers, profiles and model downloads.
+Server retains the shared Python runtime and plugin selection helpers. Desktop integrations,
+model conversion tools and recipes, and advanced validators are Full-only. Either edition serves
+the resulting supported `.rad` files.
+
+A model has one inference provider. Radiance Core owns the native readers and Windows runtime,
+including GLM, SpecHub and Relic. A supported GGUF converted to a native `.rad` layout
+uses Radiance Core. KTQ owns KTQ, HEPH and legacy EXL3. Keep upstream IDs stable across layout changes.
+The manifest maps these providers to components and pins their engine compatibility. Only the
+external updater replaces the complete installation. Updates, repair and rollback stay within
+the installed edition. The [December 27 portable upgrade](SERVER.md#update) targets Full only.
+
+The model catalog records the provider, required and optional extensions, and experimental modes
+per profile. Sandbox members retain their individual assignments. Mesh and TP4-Lab are alternate
+NemoChonk graphs. NemoSand depends on KTQ and NemoChonk. OpenCast and Looper are opt-in features.
+PP2xTP2 is an execution mode. Companion tools and Desktop integrations stay outside inference.
+
+### Provider builds and compatibility
+
+Run `win/build.ps1 -Flavor hip -Provider ktq -StageDir <empty-directory>` from the
+repository root to inspect KTQ. Use `-Provider engine` with a separate empty destination
+for Radiance Core. The corresponding build targets are `brl-ktq` and `brl-engine`.
+Host builds omit device kernels. Package a complete GPU build with `win/package.ps1`.
+Choose `-Edition Full` (default) or `-Edition Server` for one ZIP, or `-Edition Both` for the pair.
+
+The stock home is `share/radiance`. KTQ adds `share/radiance-ktq` ahead of stock.
+Explicit home lists remain authoritative. Older combined layouts remain readable.
+Sandbox uses one shared registry for KTQ and stock models.
+
+Component schema 2 records provider versions separately from the app date. Radiance
+2.14.0 (ABI 54, Brilliance plugin ABI 2) and KTQ 2.14.0-r0.7.17 form the reviewed set.
+Review pins and file ownership in `win/engine/components.py`.
+Run `python -I -B win/tools/update_policy.py --write` to refresh the updater's embedded
+copy. Packaging checks both copies so repair can work with a damaged Python runtime.
+Adjacent app builds may use this set.
+Every dependency still pins the exact packaged build. A candidate cannot declare
+its own compatibility. The replacement and interruption exercises in
+`tests/components_test.py` use temporary synthetic files only.
+
+### Admission and retirement
+
+Prefer a native implementation or a narrow upstream fix. Add a provider only for a missing format
+or capability shared across models or essential to an important use case. Name its maintainer,
+interface, version, dependencies and retirement conditions. Require an isolated build, ownership
+audit, compatibility checks, functional tests and regressions. A performance-only fork needs a
+repeatable gain of at least 10% on a supported workload or a material capacity gain, with no
+unexplained correctness changes or material losses elsewhere. Record shared changes in the
+project's port map. Compare with the pinned upstream again at each upgrade.
+
+Before replacing a shipped path, verify real generation, tool arguments, vision where supported,
+memory, throughput and one-process-per-card behavior. Include long prompt processing for prefill
+optimizations. Keep explicit presets working until their replacement passes. A matching
+architecture name or successful registration alone is insufficient.
+
+The Windows package uses `win/cmake/package.tsv` to assign files to
+plugin families. KTQ ships as a matched set. OpenCast and Looper have
+their own plugin homes. Looper's shadow architecture must match its base
+architecture. The Qwen4 and ERNIE 5.5 kernel overlays depend on the
+corresponding engine build. The package audit checks those boundaries.
+Use the complete Brilliance update to change versions. Replacing individual
+DLLs can break the dependencies recorded in `MANIFEST.json`.
 
 **Brilliance lists these plugin projects:**
 
 | # | Project | Upstream | What Brilliance has | In the source |
 |---|---|---|---|---|
-| 1 | radiance-ktq (keptn42) | https://git.radiance.stilldeadco.de/ktquant/radiance-ktq | KTQI and HEPH, the Hy4.1 Flash KTQ and NemoChonk architectures and RDNA4 companions, and the `qwen4_ktq` and `bailing_ktq` architecture plugins | `plugin/ktq` |
+| 1 | radiance-ktq (keptn42) | https://git.stilldeadco.de/ktquant/radiance-ktq | KTQI and HEPH, the Hy4.1 Flash KTQ and NemoChonk architectures and RDNA4 companions, and the `qwen4_ktq` and `bailing_ktq` architecture plugins | `plugin/ktq` |
 | 2 | RadianceErnie55 (Code000) | https://github.com/Code000-211/RadianceErnie55 | ERNIE-5.5's kernel library, `libr4d_ernie55`, in a plugin home of its own | `plugin/ernie55` |
 | 3 | Radiance-Looper (adamczhang) | https://github.com/adamczhang/Radiance-Looper | Preview on RDNA4 | `plugin/looper` |
 | 4 | PP2xTP2 (hugypufy) | https://codeberg.org/hugypufy/radiance, branch `pp2xtp2` | the experimental two-stage pipeline, in the engine at upstream's paths | `plugin/pp2xtp2` (the record) |
 | 5 | GPU-RAID0 (adamczhang) | https://github.com/adamczhang/GPU-RAID0 | nothing shipped: a record of the project | `plugin/gpu-raid0` (the record) |
 | 6 | RadianceQwen4 (Code000) | https://github.com/Code000-211/RadianceQwen4 | its Qwen4-35B-A3B hyper-connection and int8 GEMM units as the kernel library `libr4d_qwen4`, in a plugin home of its own | `plugin/qwen4` |
-| 7 | RadianceOpenCast (Code000) | https://github.com/Code000-211/RadianceOpenCast | OpenCast 6.5.0, opt-in GPU steering | `plugin/opencast` |
+| 7 | RadianceOpenCast (Code000) | https://github.com/Code000-211/RadianceOpenCast | OpenCast 7.0.0, opt-in GPU steering | `plugin/opencast` |
 | 8 | NemoChonk Nano (hazyumps) | https://codeberg.org/hazyumps/radiance/src/branch/mistrallarge5 | `mistrallarge5` architecture and `nano_r4d` device rows for [experimental text inference](../docs/NEMOCHONK.md) | `plugin/nemochonk` |
 | 9 | RadianceDeepSeek41 (Pearcenator) | https://github.com/Pearcenator/RadianceDeepSeek41 | Experimental RDNA4 prefill for DeepSeek 1214 DSpark | [Port map](../plugin/pearcenator/UPSTREAM.md) |
-| 10 | DeepSeek Computer Use | https://api-docs.deepseek.com/guides/computer_use/ | Optional Desktop Agent extension using the user's DSH installation | [MCP contract](../plugin/deepseek-computer-use/UPSTREAM.md) |
-| 11 | gguf-on-radiance (zzpanic) | https://github.com/zzpanic/gguf-on-radiance | Experimental Flash-Next Coder importer, architecture and isolated GPU kernels | [Port map](../plugin/gguf-on-radiance/UPSTREAM.md) |
-| 12 | nemotronnano (freqmodn) | https://huggingface.co/freqmodn/Cascade-3-30B-A3B-rad-iq4r-v4 | `nemotronnano` architecture for freqmodn's Nemotron Cascade 3 container, on one card | [Port map](../plugin/nemotronnano/UPSTREAM.md) |
-| 13 | RadianceTP4-Lab (Pearcenator) | https://github.com/Pearcenator/RadianceTP4-Lab | Experimental `mistrallarge5` architecture for the NemoChonk Flash 422B IQ3R-S container on four cards, in a plugin home of its own | [Port map](../plugin/tp4lab/UPSTREAM.md) |
-| 14 | NemoSand (RNA4219) | https://github.com/RNA4219/NemoSand | `nemosand` architecture and `sand_mem` kernels for NemoSand Nano on two or four cards, under MITNC-1.0 | [Port map](../plugin/nemosand/UPSTREAM.md) |
-| 15 | radiance-mesh (constantix) | https://github.com/constantix/radiance-mesh | Experimental `mistrallarge5` architecture and `libr4d_mesh` kernels for NemoChonk Flash 422B on four cards, expert widths per layer included, in a plugin home of its own | [Port map](../plugin/radiance-mesh/UPSTREAM.md) |
+| 10 | DeepSeek Computer Use | https://api-docs.deepseek.com/guides/computer_use/ | Retired Desktop integration | [MCP contract](../plugin/deepseek-computer-use/UPSTREAM.md) |
+| 11 | nemotronnano (freqmodn) | https://huggingface.co/freqmodn/Cascade-3-30B-A3B-rad-iq4r-v4 | `nemotronnano` architecture for freqmodn's Nemotron Cascade 3 container, on one card | [Port map](../plugin/nemotronnano/UPSTREAM.md) |
+| 12 | RadianceTP4-Lab (Pearcenator) | https://github.com/Pearcenator/RadianceTP4-Lab | Experimental `mistrallarge5` architecture for the NemoChonk Flash 422B IQ3R-S container on four cards, in a plugin home of its own | [Port map](../plugin/tp4lab/UPSTREAM.md) |
+| 13 | NemoSand (RNA4219) | https://github.com/RNA4219/NemoSand | `nemosand` architecture and `sand_mem` kernels for NemoSand Nano on two or four cards, under MITNC-1.0 | [Port map](../plugin/nemosand/UPSTREAM.md) |
+| 14 | radiance-mesh (constantix) | https://github.com/constantix/radiance-mesh | Experimental `mistrallarge5` architecture and `libr4d_mesh` kernels for NemoChonk Flash 422B on four cards, expert widths per layer included, in a plugin home of its own | [Port map](../plugin/radiance-mesh/UPSTREAM.md) |
 
 Everything else Brilliance took from forks and pull requests (Hy4-Flash, DeepSeek-V4.1, GLM, SpecHub and
 upstream fixes) is part of the base engine and tracks upstream Radiance (section 3).
@@ -46,7 +104,7 @@ upstream fixes) is part of the base engine and tracks upstream Radiance (section
   libraries load in file-name order, and the first one with a row for an op serves it.
 - **Architecture choice.** An architecture plugin is chosen by its claim, `(arch_id, quant)`. A claim with
   `RAD_ARCH_CLAIM_NO_IMPORTS` serves only containers already written for it.
-- **ABI.** Radiance ABI 53 is the source baseline. Windows requires Brilliance SDK ABI 2 as well:
+- **ABI.** Radiance ABI 54 is the source baseline. Windows requires Brilliance SDK ABI 2 as well:
   `brl_plugin_sdk_v1` identifies the SDK and checks three extended record sizes before the full
   layout fingerprint and metadata. Even a change in padding can change the fingerprint without
   changing a record's size. `RAD_PLUGIN_ABI_LAYOUT_EXPORT` supplies both exports in C and C++.
@@ -76,19 +134,19 @@ directive, a profile kernel list or automatic matching, in that order. See
   reference decoder), `common/ktq_arch/` (shared architecture blocks), `common/tests/`,
   `common/r4d_chain.h`; a root `CMakeLists.txt`; `radiance-target.json` (the Radiance version and ABI).
   Upstream's releases are Linux builds, so Brilliance builds from source.
-- **Brilliance's layout:** `plugin/ktq/` mirrors upstream's tree one to one: `plugins/ktqi/`,
+- **Brilliance's layout:** `plugin/ktq/` follows the upstream layout with the Windows HEPH name. It includes `plugins/ktqi/`,
   `plugins/qwen4_ktq/`, `plugins/bailing_ktq/`, `plugins/nemochonk_ktq/`, `plugins/libr4d_nemochonk/`,
   `plugins/libr4d_heph/`, `common/heph/`, `plugins/libr4d_bailing/`, `plugins/museglimmer_ktq/`, `plugins/libr4d_museglimmer/`, `common/ktqimport/`,
   `common/ktq_arch/`, `common/tests/`, `common/r4d/` and `common/r4d_chain.h`. Brilliance's `plugin/ktq/CMakeLists.txt` stands in for
-  upstream's root `CMakeLists.txt`. The packaged names are upstream's: `share\radiance\kernels\ktqi.dll`,
+  upstream's root `CMakeLists.txt`. The Windows bundle includes `share\radiance-ktq\kernels\ktqi.dll`,
   `libr4d_heph.dll`, `libr4d_nemochonk.dll`, `libr4d_bailing.dll` and `libr4d_museglimmer.dll`, `architectures\qwen4_ktq.dll`, `bailing_ktq.dll`,
   `nemochonk_ktq.dll` and `museglimmer_ktq.dll`.
 - **Taken and not taken.** `ktqi`, `qwen4_ktq`, `bailing_ktq`, `nemochonk_ktq`, `libr4d_nemochonk`,
   `libr4d_bailing`, `museglimmer_ktq` and `libr4d_museglimmer` are taken, every one from
-  `ktq-2.13.0-r0.7.8`. V1-Next adds [HEPH](../plugin/ktq/UPSTREAM.md#v1-next-heph-experts-on-windows)
-  from `ktq-2.13.0-r0.0.1-next`. Put `libr4d_heph` first for M382. Keep the Hy4.1 Flash
+  `ktq-2.14.0-r0.7.17`. The bundle includes the `nemotron35_embed_ktq` and `gemma4_ktq` readers for Nemotron 3.5 Embed and Bolt E4B. The same tag includes HEPH. Windows retains the
+  `libr4d_heph` name for profile compatibility. Put it first for M382. Keep the Hy4.1 Flash
   KTQ architecture and `libr4d_hy4flash` alongside these plugins. Each delta library loads with its model
-  (`win/dashboard/model_plugins.py`, `KTQ_DELTAS`, and the profiles that list their kernels).
+  (`win/engine/model_plugins.py`, `KTQ_DELTAS`, and the profiles that list their kernels).
   Automatic selection puts the model's delta first, then `nano_r4d` for NemoChonk,
   then `ktqi` and the stock kernels. An explicit kernel list keeps its order.
   Use standalone profiles for NemoChonk Nano KTQ, NemoSand Nano and Muse Glimmer KTQ.
@@ -98,6 +156,8 @@ directive, a profile kernel list or automatic matching, in that order. See
   taken; `plugin/ktq/UPSTREAM.md` records what was left out and why. keptn's own PP2xTP2 relay left
   upstream's main at r0.7.0, and is gone from `plugin/ktq` too.
 - **Shared code, with reasons:**
+  - `plugin/ktq/sdk.cmake` pins the four public header inputs compiled into Core and the graph
+    consumed by the NemoSand generator. Review changes against both consumers before repinning.
   - `arch/common/rad_block_moe_q.h` serves KTQ routed experts in Brilliance's own architectures. It
     includes `plugin/ktq/common/ktqimport/include/ktqi_moe_abi.h` and
     `plugin/ktq/common/ktq_arch/ktqi_moe_bank.h`. Reason: the in-tree `arch/hyv4flash` serves keptn's
@@ -202,7 +262,7 @@ profiles keep their usual plugin selection.
   - Brilliance's own `libr4d/` is unchanged. The fork's one-line `r4d_selftest.cpp` change is taken in place
     (test only).
 - **What ships:** `share\radiance-qwen4\kernels\libr4d_qwen4.dll`. Brilliance puts
-  this library first when the resolved patch is `qwen4`. Stock `libr4d` serves collectives.
+  this library first only when explicitly selected by a profile or user. Stock `libr4d` serves collectives.
   The library can change greedy text on both IQ4R-V4-DFlash2 layouts. Compare the fixed
   CTL and Q4P variants in separate processes.
 - **Not taken:** the fork's all-reduce changes (collectives stay in libr4d), its libgeneric chained forms,
@@ -211,10 +271,12 @@ profiles keep their usual plugin selection.
 
 ### 2.7 RadianceOpenCast (Code000)
 
-OpenCast 6.5.0 supplies opt-in CAST routing, steering, token-gate and PID kernels.
-No packaged profile needs it. Use a separate GPU server and a trusted, matching
-`.ocast` bundle for a model whose architecture schedules CAST, such as Qwen4-35B-A3B. A bundle
-is not a `.rad` model or a substitute for one. Brilliance does not supply trained bundles.
+OpenCast 7.0.0 supplies opt-in CAST routing, steering, token-gate and PID kernels.
+A bundle can now use a token gate at an earlier layer to inform the router's decision.
+No packaged profile enables OpenCast. Use a separate GPU server with a model that
+schedules CAST, such as Qwen4-35B-A3B, and a trusted `.ocast` v1 or v2 bundle for that model.
+For a CAST v3 GGUF/JSON pair, use the bundle tool's `from-gguf` command to create the
+`.ocast` file first. Brilliance does not supply trained bundles.
 
 1. From the unpacked package, set the bundle path, verify it and emit a shim (Python 3.10 or
    newer, standard library only). The shim writer needs F32 for tensors copied to GGUF.
@@ -239,8 +301,9 @@ is not a `.rad` model or a substitute for one. Brilliance does not supply traine
 opens. Restart to change profiles or bundles. Use one matching model per process.
 Keep this custom profile outside the Sandbox and omit model patch selectors.
 
-Windows includes the bundle tool and host and HIP kernels. The upstream TTC gateway
-and proxy depend on POSIX sockets and are excluded. See [port details](../plugin/opencast/UPSTREAM.md).
+Windows includes the bundle tool and host and HIP kernels. Protocol v4 Tap and
+`.ocrv` router packs are unsupported. The upstream TTC gateway and proxy depend
+on POSIX sockets and are excluded. See [port details](../plugin/opencast/UPSTREAM.md).
 
 ### 2.8 NemoChonk Nano (hazyumps)
 
@@ -252,48 +315,41 @@ shared converter, tokenizer, reference and AVX changes.
 
 ### 2.9 RadianceDeepSeek41 (Pearcenator)
 
-The two Pearcenator profiles put `pearce_r4d` before `libr4d`
+The standard 1214 V2 preset uses native prefill. Select `-Plugin pearcenator` to compare.
+The tuned and legacy Pearcenator prefill profiles put `pearce_r4d` before `libr4d`
 and keep the bound Windows DSpark supervisor. The [port map](../plugin/pearcenator/UPSTREAM.md)
 lists the optimized operations and the shared fallback code.
 
 ### 2.10 DeepSeek Computer Use
 
-The [Desktop extension](../docs/DEEPSEEK-COMPUTER-USE.md) starts a user-installed
-DeepSeek Harness over stdio MCP for one interactive Agent chat. The model and
-kernel selection are independent. [Upstream contract](../plugin/deepseek-computer-use/UPSTREAM.md).
+The Goose integration was retired. Desktop uses µPi for local chat and read-only
+workspace access. The [former MCP contract](../plugin/deepseek-computer-use/UPSTREAM.md) remains for reference.
 
-### 2.11 Flash-Next Coder GGUF
-
-[Pack and serve IQ1_M](../docs/GGUF-CODER.md) with the one-card
-profile. The q4g_kernels DLL has a separate home. The ggufimport quantizer
-and qwen4exp_gguf architecture have distinct names in the standard home.
-
-### 2.12 nemotronnano (freqmodn)
+### 2.11 nemotronnano (freqmodn)
 
 The `nemotronnano` architecture DLL is in the normal plugin home and uses the stock kernels. It
 loads only for a container that names it. Other Cascade 3 containers use the base engine's
 `nemotronh`. [Port map](../plugin/nemotronnano/UPSTREAM.md).
 
-### 2.13 RadianceTP4-Lab (Pearcenator)
+### 2.12 RadianceTP4-Lab (Pearcenator)
 
 The `tp4lab` plugin is the NemoChonk architecture (section 2.8) plus the parts of Pearcenator's fork
 that the Flash 422B IQ3R-S container needs. Its `mistrallarge5` DLL has a separate home,
 `share\radiance-tp4lab`, and loads only for a profile that names it or with `-Plugin tp4lab`. It uses
 the stock kernels. [Port map](../plugin/tp4lab/UPSTREAM.md) and [status](../plugin/tp4lab/STATUS.md).
 
-### 2.14 NemoSand (RNA4219)
+### 2.13 NemoSand (RNA4219)
 
 The `nemosand` architecture and `sand_mem` kernel DLLs share the normal plugin home and serve
 [NemoSand Nano](SUPPORT.md#nemosand-nano-h385-q8_0). The architecture is built from the KTQ NemoChonk
 sources (section 2.1), so update the two together. The [MITNC-1.0 notice and
 exclusion](licenses/NemoSand.LICENSE) apply to it. [Port map](../plugin/nemosand/UPSTREAM.md).
 
-### 2.15 radiance-mesh (constantix)
+### 2.14 radiance-mesh (constantix)
 
 The `mesh` plugin is a second NemoChonk Flash 422B architecture with its own kernel library, for
 containers whose expert width varies by layer. Its `mistrallarge5` and `libr4d_mesh` DLLs have a separate
-home, `share\radiance-mesh`, and load only for a profile that names it or with `-Plugin mesh`. No shipped
-profile does yet. [Port map](../plugin/radiance-mesh/UPSTREAM.md) and
+home, `share\radiance-mesh`, and load only for a profile that names it or with `-Plugin mesh`. Flash and Nano DFlash2 presets use this path. [Port map](../plugin/radiance-mesh/UPSTREAM.md) and
 [status](../plugin/radiance-mesh/STATUS.md).
 
 ## 3. Base engine, not plugins
@@ -390,7 +446,7 @@ plugin/
 - **A plugin must match your Brilliance.** Use the DLLs shipped with your engine and device code for
   your card (gfx1201 or gfx1200). Do not mix packages: old engines with new DLLs are unsupported.
   A refusal names the DLL. `lacks brl_plugin_sdk_v1` means an older or non-Brilliance build, even
-  at Radiance ABI 53. Wrong epoch, record size or layout means incompatible headers or build settings.
+  at Radiance ABI 54. Wrong epoch, record size or layout means incompatible headers or build settings.
   Remove the named DLL or rebuild it; a bad earlier home shadows later copies, with no fallback.
   Restart the process after correcting the first such home in the `;`-separated search path.
 - **Rebuilding.** Install your engine build with `cmake --install build-win/hip --prefix C:/brl-sdk`
@@ -432,7 +488,7 @@ Each plugin project is updated from its own upstream, alongside an upstream Radi
 1. **Survey.** Fetch the upstream read-only. Note the new tag or head, its Radiance version and ABI
    (`radiance-target.json` for radiance-ktq), and diff it against `UPSTREAM.md`'s base commit, limited to
    the paths in the file map. List new and removed plugins.
-2. **ABI check.** Even at ABI 53, check the source contracts and rebuild with the Windows SDK.
+2. **ABI check.** Even at ABI 54, check the source contracts and rebuild with the Windows SDK.
    On another ABI, plan the additive adaptation first
    (section 5, rule 6).
 3. **Take the files.** For each file taken unchanged, copy the upstream's new bytes over ours. For each

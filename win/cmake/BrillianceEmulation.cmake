@@ -28,12 +28,17 @@
 set(R4D_DIR ${CMAKE_SOURCE_DIR}/libr4d)
 set(GEN_DIR ${CMAKE_SOURCE_DIR}/libgeneric)
 set(R4D_EMU ${CMAKE_CURRENT_SOURCE_DIR}/r4d_emu)
+# MLA's matrix and paged tiles guard the wave-local score barrier with the HIP device
+# macro. Enable it only on this emulated unit so the shim synchronises wave 0 before
+# softmax reads its scores. The other waves wait at the later workgroup barrier.
+set(R4D_EMU_MLA ${R4D_DIR}/r4d_mla.hip)
+set_property(SOURCE ${R4D_EMU_MLA} APPEND PROPERTY COMPILE_DEFINITIONS __HIP_DEVICE_COMPILE__=1)
 set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${GEN_DIR}/gen_pair_argmax_f32.hip
                 ${GEN_DIR}/gen_norm_join_bf16.hip ${GEN_DIR}/gen_expert_scale_bf16.hip
                 ${GEN_DIR}/gen_qsa_select_bf16.hip ${R4D_DIR}/r4d_lora_bf16.hip
                 ${GEN_DIR}/gen_glm.hip ${GEN_DIR}/gen_router.hip
                 ${GEN_DIR}/gen_mhc.hip ${GEN_DIR}/gen_kda.hip
-                ${R4D_DIR}/r4d_mla.hip ${R4D_DIR}/r4d_quant_act_fp8.hip
+                ${R4D_EMU_MLA} ${R4D_DIR}/r4d_quant_act_fp8.hip
                 ${R4D_DIR}/r4d_mla_sink.hip
                 ${GEN_DIR}/gen_kv_resolve.hip ${R4D_DIR}/r4d_dsa.hip
                 ${R4D_DIR}/r4d_keyed.hip ${GEN_DIR}/gen_lili.hip
@@ -54,6 +59,9 @@ list(APPEND R4D_EMU_TESTS attn_kv_sink hy4 mla_sink mla_kv)
 # Brilliance: row_topk over f32, whose single-row form must read a shortlist's `ids` (upstream #1596).
 list(APPEND R4D_EMU_HIP ${GEN_DIR}/gen_rowtopk_bf16.hip)
 list(APPEND R4D_EMU_TESTS rowtopk)
+# Muse QAD256 vocabulary lookup and logits share the same packed rows.
+list(APPEND R4D_EMU_HIP ${R4D_DIR}/r4d_muse_qad.hip)
+list(APPEND R4D_EMU_TESTS muse_qad)
 # Shared compiler discovery and build helper for r4d_emu and halo_emu.
 set(RAD_EMU_NATIVE_CLANG OFF)
 set(RAD_EMU_CXX "")
@@ -121,6 +129,9 @@ function(rad_add_emu_suite prefix)
       if(src MATCHES "\\.hip$")
         set(lang -x c++)
       endif()
+      if(src STREQUAL R4D_EMU_MLA)
+        list(APPEND lang -D__HIP_DEVICE_COMPILE__=1)
+      endif()
       add_custom_command(OUTPUT ${dir}/${stem}.o
         COMMAND ${RAD_EMU_CXX} ${flags} -MD -MF ${dir}/${stem}.o.d ${lang} -c ${src}
                 -o ${dir}/${stem}.o
@@ -160,7 +171,7 @@ rad_add_emu_suite(r4d_emu
   TESTS       ${R4D_EMU_TESTS}
   OUT_BUILT   R4D_EMU_BUILT)
 if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvi6r kvr hy4 mla_sink mla_kv rowtopk)
+  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvi6r kvr hy4 mla_sink mla_kv rowtopk muse_qad)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # Hy4-flash's non-absorbed prefill (attn_kv_sink_h256): about 4 s.
@@ -176,7 +187,7 @@ if(R4D_EMU_BUILT)
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_f32 r4d_emu_mhc
                        r4d_emu_kda r4d_emu_moefuse r4d_emu_kvres r4d_emu_kvi6r
                        r4d_emu_dsa r4d_emu_lili r4d_emu_vit r4d_emu_sconv r4d_emu_l2clip r4d_emu_rel r4d_emu_attnres
-                       r4d_emu_inkling r4d_emu_ds41mr r4d_emu_kvr r4d_emu_rowtopk
+                       r4d_emu_inkling r4d_emu_ds41mr r4d_emu_kvr r4d_emu_rowtopk r4d_emu_muse_qad
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The MLA sink attention (every form, the verify rows, the stable suite, the edges at 64 heads):
   # one thread through the emulator and no time check of its own, so ctest's limit is the only one

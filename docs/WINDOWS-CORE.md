@@ -252,3 +252,139 @@ web client belong to Radiance Core, on upstream paths. Changes carried into them
 (Fleet's retry, waiter order and orphan cancel, or the Hermes tool envelopes and longer thinking closers)
 stay Radiance Core. Plugin code belongs to its project in `plugin/<project>/`, and the desktop window
 belongs to the Windows Desktop App.
+
+### Components by part
+
+| Component | Part | Where |
+| --- | --- | --- |
+| Desktop window, local engine selection, local files, verified models, loading and switching | Windows Desktop App | `win/app/` |
+| Desktop companion (local µPi chat and BetterBench in Full) and its default settings | Windows Desktop App | `win/dashboard/` |
+| KTQ quantization plugins | Plugins (DLL) | `plugin/ktq/` |
+| Radiance Looper and HC-Cascade (Preview) | Plugins | `plugin/looper/` |
+| OpenCast steering (opt-in) | Plugins (DLL) | `plugin/opencast/` |
+| ERNIE 5.5 kernels | Plugins (private overlay) | `plugin/ernie55/` |
+| RadianceQwen4 kernels (selectable with `-Plugin qwen4`) | Plugins (private overlay) | `plugin/qwen4/` |
+| PP2×TP2 two-stage pipeline (experimental) | Plugins (static extension) | `plugin/pp2xtp2/` |
+| GPU-RAID0 replica router (record only; the project lives outside this tree) | Plugins (external) | `plugin/gpu-raid0/` |
+| NemoChonk, NemoSand, Nemotron Nano and Relic-Y2K | Plugins | `plugin/nemochonk/`, `plugin/nemosand/`, `plugin/nemotronnano/`, `plugin/relicy2k/` |
+| Pearcenator kernels and alternative model loaders | Plugins | `plugin/pearcenator/`, `plugin/tp4lab/`, `plugin/radiance-mesh/` |
+| GLM and SpecHub plugins | Plugins (from upstream Radiance) | `plugin/glm/`, `plugin/spechub/` |
+| Windows platform layer (files, processes, services, GPU and system queries) | Windows Core | `win/os/`, `win/compat/`, `win/diag/` |
+| HIP device backend (streams, events, copies and fills, pinned memory, GPU-memory accounting, stall watch, transport binding) | Windows Core | `win/brt/` and `win/device/` |
+| Multi-card collective transport (host mailbox, resend, setup and binding) | Windows Core | `libr4d/r4d_ar_wide_*`, `libr4d/r4d_ar_seq.h`, `libr4d/r4d_ar_entry.hip`, `libr4d/r4d_mbsec.h` |
+| Host and pinned-memory budget (limits, reservations, refusals) | Windows Core | `win/os/host_budget*`, `win/os/host_probe.h`, `core/device/host_budget.h`, `core/place/host_admit.h`, `win/device/pin_ledger.h` |
+| One process per card (ranks, jobs, recovery, `-Advise`) | Windows Core | `core/ppc/`, `core/engine_ppc.cpp` |
+| Client adapters (Anthropic and OpenAI translation, tool search, limits, shutdown) | Windows Core | seams in `core/server/` |
+| Plugin SDK check (Brilliance SDK ABI 2 beside Radiance ABI 54) | Windows Core | `abi/brl_plugin_sdk.h`, `core/plugin/plugin_abi_check.h`, `win/cmake/RadWindowsPlugin.cmake` |
+| Launcher, downloads and updates | Windows Core | `win/serve.cmd`, `win/engine/`, `win/app/Brilliance Server.cmd`, `win/updater/`, `win/libexec/` |
+| Profiles | Windows Core | `win/profiles/` |
+| Build, setup and packaging | Windows Core | `win/cmake/`, `win/build.ps1`, `win/setup.ps1`, `win/package.ps1` |
+| Windows tests and checks | Windows Core | `win/tests/`, `win/tools/` |
+| Engine runtime (scheduler, memory, placement, sampling, text, formats, API server) | Radiance Core | `core/` |
+| Model architectures | Radiance Core | `arch/` |
+| GPU and CPU kernel libraries (RDNA 4 in `libr4d`, apart from the collective transport) | Radiance Core | `kernelcommon/`, `lib*/` |
+| Operator and data contracts | Radiance Core | `abi/` |
+| Sandbox web client | Radiance Core | `dashboard/` |
+
+## Build prerequisites
+
+### RX 7800 XT source build
+
+[jazzatar](https://github.com/adamczhang/Brilliance/pull/69) contributed the
+`gfx1101` setup changes and reported testing on an RX 7800 XT. This is an
+experimental single-card build. The integrated changes still need verification
+on that hardware. The Windows ZIP and RDNA4 model patches do not apply.
+
+Follow the [build prerequisites](#what-you-need-to-build-from-source) in a clean
+checkout, separate from RDNA4. From the repository root in PowerShell, run
+
+```powershell
+.\win\setup.ps1 -GpuTarget gfx1101
+.\win\build.ps1 -Flavor hip -GpuTargets gfx1101
+```
+
+Setup remembers the target. The RX 7900 XT profile and memory settings below
+were developed for a 20 GB card. Check memory separately for the 16 GB RX 7800 XT.
+
+### RX 7900 source build
+
+Use a separate checkout for a single Radeon RX 7900 (`gfx1100`). The [build prerequisites](#what-you-need-to-build-from-source)
+apply. From the repository root in PowerShell, run
+
+```powershell
+.\win\setup.ps1 -GpuTarget gfx1100
+.\win\build.ps1 -Flavor hip -GpuTargets gfx1100
+```
+
+Setup remembers the target. A fresh setup without a target uses the two RDNA4 chips.
+Keep the HIP build folders separate when changing GPU families. Old kernel DLLs can
+otherwise remain in the discovery path. This build uses `libr3d` and `libgeneric`.
+The RDNA4 model patches and the prebuilt Windows package require RDNA4.
+
+For the Swift IQ8R example below, place the matching
+container in your model folder or pass its path with `-Model`. The optional CPU tail
+uses AVX-512 VNNI or AVX-VNNI. These settings reproduce the contributor's thread selection
+on a 32-thread host. Leave `RADIANCE_CPU_TAIL_CPU0` unset.
+
+```powershell
+$env:RADIANCE_CPU_TAIL = '1'
+$env:RADIANCE_CPU_TAIL_THREADS = '24'
+.\win\serve.cmd .\win\rdna3\swift-iq8r-512k-c4096.yaml
+```
+
+[a935027590](https://github.com/adamczhang/Brilliance/pull/32) reported Qwen4 DFlash2
+text generation on a 20 GB RX 7900 XT using an earlier build. Their
+[RDNA3 follow-up](https://github.com/adamczhang/Brilliance/pull/40) adds attention
+kernels and shares reads of overlapping QSA pages across query rows during prefill.
+The contributor compared individual operators on an RX 7900 XT, then built the published
+2026.12.18-r2 source for `gfx1100` without patches: all four RDNA3 device tests passed and a short
+Qwen4-35B-A3B IQ3R-V4 + DFlash2 generation worked on one card
+([report](https://github.com/adamczhang/Brilliance/pull/40#issuecomment-7860402983)).
+Multi-card operation remains unverified.
+
+A guard for [#44](https://github.com/adamczhang/Brilliance/issues/44)'s first-token collapse with
+Qwen4 IQ3R-S keeps every value slot any query in a sparse QSA row can see, and zeros the unused ones
+before the matrix multiply. Host and device tests pass, and the change builds for `gfx1100`.
+The reporter [confirmed the fix on an RX 7900 XT](https://github.com/adamczhang/Brilliance/issues/44#issuecomment-7874807350).
+The R9700 build does not include `libr3d`.
+
+### What you need to build from source
+
+- **Git.**
+- **Visual Studio Build Tools with the C++ workload:** an MSVC toolset and the Windows SDK 10.0.26100.0.
+  MSVC 14.51 is the tested toolset; without it `setup.ps1` takes the newest 14.x after it and warns.
+- **Everything else is pinned and fetched by [`win\setup.ps1`](../win/setup.ps1)** into `.toolchain\`, each
+  archive checked against the SHA-256 in the script, and recorded in `.toolchain\toolchain.json`:
+
+| `.toolchain\` | Version |
+|---|---|
+| `rocm-venv` | ROCm 10.2.0 (TheRock wheels: ROCm's clang, the SDK, and the `gfx1201` and `gfx1200` device libraries) |
+| `cmake` | CMake 4.4.5 |
+| `ninja` | Ninja 1.13.2 |
+| `ffmpeg` | FFmpeg 8.1.3, Brilliance's LGPL shared build ([win/ffmpeg](../win/ffmpeg/)), pinned by the zip's SHA-256 |
+| `python` | CPython 3.13.18 for the ROCm wheels and checkout launcher |
+| `downloads` | the archives themselves, kept so a reinstall needs no network |
+
+## Building from source
+
+From PowerShell, with the build prerequisites [above](#what-you-need-to-build-from-source):
+
+```powershell
+git clone https://github.com/adamczhang/Brilliance.git
+cd Brilliance
+powershell -NoProfile -ExecutionPolicy Bypass -File win\setup.ps1                     # check the machine; fetch the pinned toolchain
+powershell -NoProfile -ExecutionPolicy Bypass -File win\build.ps1 -Flavor hip -Test   # the GPU build and its tests
+powershell -NoProfile -ExecutionPolicy Bypass -File win\package.ps1                   # build-win\hip -> dist\Brilliance-<version>-<sha>-win64-full.zip
+```
+
+- `setup.ps1 -CheckOnly` reports and changes nothing.
+- `build.ps1 -Flavor host` (the default) builds everything that needs no card; `-Flavor hip` the GPU build;
+  `-Test` runs the test gate.
+- A new GPU build tree compiles a kernel file's two chips side by side, which shortens a full build. A tree
+  you already have keeps its old flags until `build.ps1 -Flavor hip -Reconfigure`, which recompiles every
+  kernel file once.
+- `win\package.ps1` packages a current build as Full by default. Choose `-Edition Server`
+  explicitly for Server or `-Edition Both` for the two editions from the same build.
+  Source builds and Git updates skip the bootstrap. `-BuildDir build-win\host` makes the CPU package.
+
+[Back to Brilliance](../README.md)

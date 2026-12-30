@@ -1,7 +1,11 @@
 # plugin/ernie55: RadianceErnie55
 
 The source pin below describes upstream, not DLL compatibility. Rebuild Windows plugins with
-the matching [Brilliance SDK ABI 2](../../win/PLUGINS.md) on Radiance ABI 53.
+the matching [Brilliance SDK ABI 2](../../win/PLUGINS.md) on Radiance ABI 54.
+
+Radiance 2.14 splits the stock hyper-connection implementation across `r4d_hc_bf16.hip` and
+`r4d_hc_bf16_tiled.hip`. ERNIE builds both with `r4d_hc_bf16_common.h`. Its private int8 GEMM
+launchers flatten the prefill grid for the shared `r4d_gemm_8a8_prefill.h` tile.
 
 Brilliance's port of Code000-211's ERNIE-5.5-Flash work, kept as the fork keeps it so the next release of
 the fork can be taken as a near drop-in (`win/PLUGINS.md`, section 5, "Rules for a new port").
@@ -23,7 +27,7 @@ the fork can be taken as a near drop-in (`win/PLUGINS.md`, section 5, "Rules for
   - PR #16 (`1930fe4e5150`): the 8-byte activation loads in `quant_act_fp8`, shared with
     Radiance PR #1225 in libr4d. Its chained-launch parts are not taken.
 - **Radiance version and ABI:** the fork branches from Radiance 2.9.0's tree (`ec513b3`, the tree of
-  upstream `acd90986`), `RAD_ABI_VERSION` 50, the same as Brilliance.
+  upstream `acd90986`), `RAD_ABI_VERSION` 50 at the original port.
 - **The plugin's own files** last changed upstream in `7bb10b8` (`libr4d_ernie55/CMakeLists.txt`,
   `libr4d_ernie55/r4d_ernie55_rows.cpp`).
 

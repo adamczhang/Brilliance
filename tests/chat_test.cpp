@@ -880,7 +880,9 @@ TEST(a_ladder_template_is_probed_to_take_none_as_a_level) {
     /* What the server then sends: the word as the effort, the switch untouched. */
     auto render = [&](const char* word) {
         server::ChatRenderOptions opt;
-        if (word) server::apply_off_effort(off, word, /*replace=*/false, &opt);
+        if (word)
+            server::apply_off_effort(off, server::probe_off_switch(pt), word, /*replace=*/false,
+                                     &opt);
         CHECK(opt.enable_thinking);
         server::ChatRender r;
         std::string why;
@@ -891,6 +893,81 @@ TEST(a_ladder_template_is_probed_to_take_none_as_a_level) {
     CHECK(render(nullptr).find("Thinking effort level: 0.9") != std::string::npos);
     CHECK(render("none").find("Thinking effort level: 0<") != std::string::npos);
     CHECK(render("minimal").find("Thinking effort level: 0.1") != std::string::npos);
+}
+
+static const char* const kNoThinkJinja =
+    "{%- if not reasoning_effort is defined -%}{%- set reasoning_effort = 'high' -%}"
+    "{%- elif reasoning_effort not in ['no_think', 'high'] -%}"
+    "{{- raise_exception('reasoning_effort error : ' + reasoning_effort + ', should be no_think/high') -}}"
+    "{%- endif -%}"
+    "{%- for m in messages -%}{{- '<' ~ m.role ~ '>' ~ m.content -}}{%- endfor -%}"
+    "{%- if add_generation_prompt -%}"
+    "{%- if reasoning_effort == 'no_think' -%}{{- '<assistant><think></think>' -}}"
+    "{%- else -%}{{- '<assistant><think>' -}}{%- endif -%}{%- endif -%}";
+
+TEST(a_no_think_template_maps_none_and_minimal_to_no_think) {
+    ChatTemplate t;
+    REQUIRE(t.load(kNoThinkJinja, "", "") >= 0);
+    const ProbedTemplate pt(&t);
+    const std::vector<std::string> off = server::probe_off_efforts(pt);
+    REQUIRE_EQ(off.size(), 1u);
+    CHECK_EQ(off[0], std::string("no_think"));
+    const server::OffSwitch sw = server::probe_off_switch(pt);
+
+    auto render = [&](const char* word) {
+        server::ChatRenderOptions opt;
+        if (word) server::apply_off_effort(off, sw, word, /*replace=*/false, &opt);
+        CHECK(opt.enable_thinking);
+        server::ChatRender r;
+        std::string why;
+        CHECK_OK(pt.apply(json::array({ { { "role", "user" }, { "content", "Hello" } } }),
+                          json::array(), opt, &r, &why));
+        return r.prompt;
+    };
+    CHECK(render(nullptr).find("<assistant><think>") != std::string::npos);
+    CHECK(render(nullptr).find("<think></think>") == std::string::npos);
+    CHECK(render("none").find("<think></think>") != std::string::npos);
+    CHECK(render("minimal").find("<think></think>") != std::string::npos);
+    CHECK(render("off").find("<think></think>") != std::string::npos);
+    CHECK(render("no_think").find("<think></think>") != std::string::npos);
+}
+
+/* The levels of Muse Glimmer's template, as it writes them: no word for "off", and
+ * enable_thinking is not read. RAD_TEST_GLIMMER_JINJA names the checkpoint's own to run instead. */
+static const char* kGlimmerLevelsJinja =
+    "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}"
+    "{%- set levels = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+    "{%- if reasoning_effort not in levels -%}"
+    "{{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort) -}}{%- endif -%}"
+    "{{- '<|start|>system<|message|>Reasoning strength: ' ~ levels[reasoning_effort] ~ '.' -}}"
+    "{%- for m in messages -%}{{- '<|start|>' ~ m.role ~ '<|message|>' ~ m.content -}}{%- endfor -%}"
+    "{%- if add_generation_prompt -%}{{- '<|start|>assistant' -}}{%- endif -%}";
+
+TEST(none_is_the_lowest_level_of_a_template_without_an_off_word) {
+    const char* path = std::getenv("RAD_TEST_GLIMMER_JINJA");
+    const std::string src = path ? read_file(path) : std::string(kGlimmerLevelsJinja);
+    if (src.empty()) {
+        ::radtest::skip("no chat template at %s (named by RAD_TEST_GLIMMER_JINJA)", path);
+        return;
+    }
+    ChatTemplate t;
+    REQUIRE(t.load(src, "", "") >= 0);
+    const ProbedTemplate pt(&t);
+    const std::vector<std::string> off = server::probe_off_efforts(pt);
+    CHECK(off.empty());
+    const server::OffSwitch sw = server::probe_off_switch(pt);
+    CHECK(!sw.read);
+    CHECK_EQ(sw.level, std::string("low"));
+    for (const char* word : { "", "none", "minimal", "off" }) {
+        server::ChatRenderOptions opt;
+        if (*word) server::apply_off_effort(off, sw, word, /*replace=*/false, &opt);
+        server::ChatRender r;
+        std::string why;
+        CHECK_OK(pt.apply(json::array({ { { "role", "user" }, { "content", "Hello" } } }),
+                          json::array(), opt, &r, &why));
+        CHECK(r.prompt.find(*word ? "Reasoning strength: 8." : "Reasoning strength: 512.") !=
+              std::string::npos);
+    }
 }
 
 TEST(no_shipped_template_takes_none_as_a_level) {
@@ -1477,6 +1554,40 @@ TEST(a_tool_name_the_template_must_settle_is_left_to_it) {
                          "<assistant><call bash><tool mine>out</tool>"));
 }
 
+/* Inkling's template joins the names of every assistant call with the result's id, so a client that
+ * counts from zero every turn gets a name as often as the id was used. Which prompt that makes is
+ * the template's business, for one tool as for two, and for a call on another role's message. */
+TEST(a_call_id_used_twice_is_left_to_the_template) {
+    const std::string joins =
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'tool' -%}"
+        "{%- set ns = namespace(name=m.get('name') or '') -%}"
+        "{%- if not ns.name -%}{%- for p in messages -%}{%- if p.role == 'assistant' -%}"
+        "{%- for tc in p.get('tool_calls') or [] -%}{%- if tc.id == m.get('tool_call_id') -%}"
+        "{%- set ns.name = ns.name ~ tc.function.name -%}{%- endif -%}{%- endfor -%}"
+        "{%- endif -%}{%- endfor -%}{%- endif -%}"
+        "<tool {{ ns.name }}>{{ m.content }}"
+        "{%- else -%}<{{ m.role }}>{{ m.content }}"
+        "{%- for tc in m.get('tool_calls') or [] -%}<call {{ tc.function.name }}>{%- endfor -%}"
+        "{%- endif -%}"
+        "{%- endfor -%}";
+    json msgs = json::array();
+    msgs.push_back({ { "role", "user" }, { "content", "go" } });
+    tool_turn(&msgs, "call_1", "read");
+    CHECK_EQ(rendered(joins, msgs), std::string("<user>go<assistant><call read><tool read>out"));
+    tool_turn(&msgs, "call_0", "bash");
+    tool_turn(&msgs, "call_0", "bash");
+    CHECK_EQ(rendered(joins, msgs),
+             std::string("<user>go<assistant><call read><tool read>out"
+                         "<assistant><call bash><tool bashbash>out"
+                         "<assistant><call bash><tool bashbash>out"));
+    msgs = json::array();
+    msgs.push_back({ { "role", "user" }, { "content", "go" } });
+    tool_turn(&msgs, "call_0", "bash");
+    msgs[1]["role"] = "user";
+    CHECK_EQ(rendered(joins, msgs), std::string("<user>go<user><call bash><tool >out"));
+}
+
 TEST(a_template_that_prints_a_name_only_when_sent_one_is_given_none) {
     const std::string tmpl =
         "{%- for m in messages -%}<{{ m.role }}{% if m.get('name') %} name={{ m['name'] }}{% endif %}"
@@ -2037,6 +2148,40 @@ TEST(dict_unpacks_kwargs_mapping_and_supports_update) {
     CHECK(ds41_like.caps().probe_error.empty());
 }
 
+/* A float in the request (a tool call the client sends back, a default in a tool definition) must reach
+ * the model as the number it is. The engine wrote it with the stream's six significant digits through
+ * `tojson` (1798051615.123 became 1.79805e+09) and with six decimals through `{{ x }}` (5e-07 became
+ * 0.0). The expected texts are Python's json.dumps() and str(), which the reference templates run on. */
+TEST(floats_in_a_template_keep_their_value) {
+    const std::string args = R"({"lat":-118.2437,"whole":-74.0,"price":1234567.89,"ts":1798051615.123,"tol":5e-07,"sum":0.30000000000000004,"big":1e16,"n":3,"list":[0.1,100.0]})";
+    const json call = { { "id", "c1" }, { "type", "function" },
+                        { "function", { { "name", "f" }, { "arguments", args } } } };
+    const json msgs = json::array({ { { "role", "user" }, { "content", "go" } },
+                                    { { "role", "assistant" }, { "content", "" },
+                                      { "tool_calls", json::array({ call }) } } });
+    auto history = [&](const char* print) {
+        ChatTemplate t;
+        CHECK_OK(t.load(std::string("{%- for m in messages %}{%- if m.tool_calls %}"
+                                    "{%- for c in m.tool_calls %}") + print +
+                        "{%- endfor %}{%- endif %}{%- endfor %}", "", ""));
+        ChatPrompt p;
+        ChatOptions opt;
+        CHECK_OK(t.apply(msgs, json(), opt, &p));
+        return p.prompt;
+    };
+    CHECK_EQ(history("{{- c.function.arguments | tojson -}}"), std::string(R"({"lat": -118.2437, "whole": -74.0, "price": 1234567.89, "ts": 1798051615.123, "tol": 5e-07, "sum": 0.30000000000000004, "big": 1e+16, "n": 3, "list": [0.1, 100.0]})"));
+    /* How the templates that write one argument at a time do it: `{{ v }}`, `~` and `|string`. */
+    CHECK_EQ(history("{%- for k, v in c.function.arguments | items -%}"
+                     "{%- if k not in ['price', 'sum', 'big', 'n', 'list'] -%}"
+                     "{{- k }}={{ v }},{{ v ~ '' }},{{ v | string }};{% endif -%}{%- endfor -%}"),
+             std::string("lat=-118.2437,-118.2437,-118.2437;whole=-74.0,-74.0,-74.0;"
+                         "ts=1798051615.123,1798051615.123,1798051615.123;tol=5e-07,5e-07,5e-07;"));
+
+    CHECK_EQ(render_inline("{% set x = '1e308'|float * 10 %}{{ [x, 0 - x]|tojson }} {{ x|string }}"),
+             std::string("[Infinity, -Infinity] inf"));
+    CHECK_EQ(render_inline("{{ {1.5: 2.0}|tojson }}"), std::string(R"({"1.5": 2.0})"));
+}
+
 /* Inkling 2 Mini's template writes its tool list with `tools | tojson(sort_keys=true, ...)`, which
  * the vendored engine threw "tojson sort_keys=true not implemented" on: the probe swallowed the
  * throw, reported the model without tool support, and tools were off for it. */
@@ -2332,6 +2477,87 @@ TEST(audit24_jinja_dos_crash_and_macro_guards) {
         ChatPrompt p;
         CHECK_OK(t.apply(big, json::array(), opt, &p));
         CHECK_EQ(p.prompt, std::string("40000"));
+    }
+}
+
+TEST(flat_tool_calls_with_blank_arguments_and_alias_reasoning_equivalence) {
+    ChatTemplate t;
+    CHECK_OK(t.load(
+        "{%- for m in messages -%}"
+        "[{{ m.role }}:"
+        "{%- if m.reasoning_content is defined and m.reasoning_content -%}R={{ m.reasoning_content }};{%- endif -%}"
+        "C={{ m.content if m.content is string else (m.content | map(attribute='text') | join('+')) }};"
+        "{%- if m.tool_calls is defined -%}"
+        "{%- for tc in m.tool_calls -%}T={{ tc.function.name }}("
+        "{%- if tc.function.arguments is string -%}{{ tc.function.arguments }}"
+        "{%- else -%}{{ tc.function.arguments | tojson }}{%- endif -%});{%- endfor -%}"
+        "{%- endif -%}]"
+        "{%- endfor -%}",
+        "", ""));
+    ChatOptions opt;
+    opt.add_generation_prompt = false;
+    opt.quiet = true;
+
+    /* Flat replayed tool calls with empty, whitespace, null, or omitted arguments normalize to {}. */
+    {
+        const json msgs = json::array({
+            { { "role", "user" }, { "content", "go" } },
+            { { "role", "assistant" },
+              { "content", "" },
+              { "tool_calls", json::array({
+                  { { "name", "ping" }, { "arguments", "" } },
+                  { { "name", "pong" }, { "arguments", " \t\n " } },
+                  { { "name", "noop" }, { "arguments", nullptr } },
+                  { { "name", "bare" } },
+                  { { "name", "echo" }, { "arguments", "{\"k\":1}" } },
+              }) } },
+        });
+        ChatPrompt p;
+        CHECK_OK(t.apply(msgs, json::array(), opt, &p));
+        CHECK(p.prompt.find("T=ping({});") != std::string::npos);
+        CHECK(p.prompt.find("T=pong({});") != std::string::npos);
+        CHECK(p.prompt.find("T=noop({});") != std::string::npos);
+        CHECK(p.prompt.find("T=bare({});") != std::string::npos);
+        CHECK(p.prompt.find("T=echo({\"k\": 1});") != std::string::npos ||
+              p.prompt.find("T=echo({\"k\":1});") != std::string::npos);
+    }
+
+    /* Clean history vs aliased history (reasoning, thinking, reasoning_details text/summary/encrypted,
+     * content thinking/input_text/output_text parts, and null reasoning_content) render equivalently. */
+    {
+        const json clean = json::array({
+            { { "role", "user" }, { "content", "hi" } },
+            { { "role", "assistant" }, { "reasoning_content", "plan" }, { "content", "ok" } },
+        });
+        ChatPrompt pc;
+        CHECK_OK(t.apply(clean, json::array(), opt, &pc));
+        CHECK_EQ(pc.prompt, std::string("[user:C=hi;][assistant:R=plan;C=ok;]"));
+
+        const json aliased = json::array({
+            { { "role", "user" },
+              { "content", json::array({ { { "type", "input_text" }, { "text", "q1" } } }) } },
+            { { "role", "assistant" },
+              { "reasoning_content", nullptr },
+              { "reasoning", "r1" },
+              { "content", json::array({ { { "type", "output_text" }, { "text", "a1" } } }) } },
+            { { "role", "assistant" },
+              { "reasoning_details", json::array({
+                  { { "type", "reasoning.encrypted" }, { "data", "opaque" } },
+                  { { "type", "reasoning.summary" }, { "summary", "sum" } },
+                  { { "type", "reasoning.text" }, { "text", "r2" } },
+              }) },
+              { "content", "a2" } },
+            { { "role", "assistant" },
+              { "content", json::array({
+                  { { "type", "thinking" }, { "thinking", "r3" } },
+                  { { "type", "text" }, { "text", "a3" } },
+              }) } },
+        });
+        ChatPrompt pa;
+        CHECK_OK(t.apply(aliased, json::array(), opt, &pa));
+        CHECK_EQ(pa.prompt,
+                 std::string("[user:C=q1;][assistant:R=r1;C=a1;]"
+                             "[assistant:R=r2;C=a2;][assistant:R=r3;C=a3;]"));
     }
 }
 

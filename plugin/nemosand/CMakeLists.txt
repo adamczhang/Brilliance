@@ -2,37 +2,26 @@
 # Built in the tree, or on its own against an installed radiance (tests/oot_plugins.sh builds every
 # bundled plugin that way). The architecture is generated from the KTQ bundle's NemoChonk source, so
 # the bundle is read from its place beside this directory either way.
-set(ktq_root "${CMAKE_CURRENT_SOURCE_DIR}/../ktq")
+include("${CMAKE_CURRENT_LIST_DIR}/../ktq/sdk.cmake")
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(nemosand LANGUAGES C CXX)
-  find_package(radiance 53 CONFIG REQUIRED)
+  find_package(radiance 54 CONFIG REQUIRED)
   if(RAD_HIP_FOUND)
     enable_language(HIP)
     rad_hip_rule_fixes()
   endif()
   rad_plugin_defaults()
 endif()
-if(NOT TARGET ktq_arch_common)
-  # On its own: the bundle's two header layers, as plugin/ktq/CMakeLists.txt defines them.
-  find_package(Threads REQUIRED)
-  add_library(ktq_import_headers INTERFACE)
-  target_include_directories(ktq_import_headers INTERFACE
-    ${ktq_root}/common/ktqimport/include
-    ${ktq_root}/common/ktqimport/common)
-  target_link_libraries(ktq_import_headers INTERFACE radiance::abi)
-  add_library(ktq_arch_common INTERFACE)
-  target_include_directories(ktq_arch_common INTERFACE ${ktq_root}/common/ktq_arch)
-  target_link_libraries(ktq_arch_common INTERFACE ktq_import_headers Threads::Threads)
-endif()
-set(ktq "${ktq_root}/plugins/nemochonk_ktq")
+brl_ktq_nemosand_source(graph)
+get_filename_component(ktq "${graph}" DIRECTORY)
 set(generated "${CMAKE_CURRENT_BINARY_DIR}/nemosand.cpp")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  "${ktq}/nemochonk_ktq.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/overlay.py")
+  "${CMAKE_CURRENT_SOURCE_DIR}/overlay.py")
 # Generated beside the real file and copied only when the content differs: every configure runs
 # this, and a rewritten file with the same content would recompile the plugin on every build.
 execute_process(COMMAND python -B "${CMAKE_CURRENT_SOURCE_DIR}/overlay.py"
-  "${ktq}/nemochonk_ktq.cpp" "${generated}.new" COMMAND_ERROR_IS_FATAL ANY)
+  "${graph}" "${generated}.new" COMMAND_ERROR_IS_FATAL ANY)
 file(COPY_FILE "${generated}.new" "${generated}" ONLY_IF_DIFFERENT)
 rad_add_plugin(nemosand architectures SOURCES "${generated}" INCLUDES "${ktq}" LIBS ktq_arch_common)
 if(RAD_HIP_FOUND)

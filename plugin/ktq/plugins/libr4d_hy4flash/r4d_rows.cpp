@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Code000
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Pearcenator and the RadianceTP4-Lab contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 /* Windows ABI 53. Register the five Hy4 operations missing from libr4d.
@@ -38,6 +39,7 @@
 #define NOTUNE                nullptr, 0, nullptr
 
 /* ==================================================================================== schemas */
+/* Every stock op schema below matches Radiance v2.13.0 abi/rad_op_schemas.h verbatim (0 disagree). */
 
 static const RadParamSpec pMnDtype[] = {
     P_INT("M"), P_INT("n"), P_STR("dtype"),
@@ -74,8 +76,9 @@ static const RadOperandSpec oKvStoreStreamed[] = {
     { "v",            RAD_OPD_IN,    0 },
     { "slot_mapping", RAD_OPD_IN,    0 },
     { "kv_cache",     RAD_OPD_INOUT, 0 },
-    { "res",          RAD_OPD_IN,    0 },
+    { "res",          RAD_OPD_INOUT, 0 },
     { "host",         RAD_OPD_INOUT, 0 },
+    { "slot_block",   RAD_OPD_INOUT, 1 },
 };
 
 static const RadParamSpec pHy4QsaSelect[] = {
@@ -98,8 +101,8 @@ static const RadOpSchema kSchemas[] = {
            "dsa_query in INT8 form: normalized Hadamard in f32, symmetric int8 codes at an f32 scale max(amax, 1e-4) / 127 per query head row."),
     SCHEMA("hy4_kv_store", pHy4KvStore, oKvStore,
            "Hy4-flash int8 latent KV store with rope_dim."),
-    SCHEMA("hy4_kv_store_streamed", pHy4KvStore, oKvStoreStreamed,
-           "Hy4-flash streamed int8 latent KV store with rope_dim."),
+    SCHEMA("kv_store_streamed", pHy4KvStore, oKvStoreStreamed,
+           "Streamed KV store with optional rope_dim and slot_block claim."),
     SCHEMA("hy4_qsa_select", pHy4QsaSelect, oQsaSelect,
            "Hy4-flash sparse indexer page select with optional own-block append."),
     SCHEMA("cast_row_topk", pRowTopk, oRowTopk,
@@ -131,6 +134,20 @@ static const RadTunable tTopk[] = {
     { "pt1", kTopkPt1, NELEM(kTopkPt1), 8, "stage-1 partial depth in waves" },
 };
 
+static const int64_t kMlaKvMb[]    = { 0, 1, 2, 4, 8 };
+static const int64_t kMlaKvStage[] = { 0, 1 };
+static const RadTunable tMlaKv[] = {
+    { "mb",    kMlaKvMb,    NELEM(kMlaKvMb),    0, "16-token tiles per kv_b fragment; 0 = by M" },
+    { "stage", kMlaKvStage, NELEM(kMlaKvStage), 0, "expand at four token tiles: 0 = LDS staged, 1 = direct" },
+};
+
+static const int64_t kMlaSinkHg[] = { 0, 1, 2, 4 };
+static const int64_t kMlaSinkKb[] = { 1, 2 };
+static const RadTunable tMlaSink[] = {
+    { "hg", kMlaSinkHg, NELEM(kMlaSinkHg), 0, "sixteen-head groups per workgroup; 0 = auto" },
+    { "kb", kMlaSinkKb, NELEM(kMlaSinkKb), 1, "key buffers in LDS: 1 = <32 KiB 2 WG/CU default, 2 = double-buffered" },
+};
+
 /* ================================================================================= kernel table */
 
 static const RadKernelInfo kKernels[] = {
@@ -150,10 +167,10 @@ static const RadKernelInfo kKernels[] = {
       ROW(cKvStoreI8), NOTUNE,
       nullptr, nullptr, r4d_rad_kv_store_i8, nullptr, nullptr, nullptr,
       r4d_shape_kv_store },
-    { "hy4_kv_store_streamed_i8", "hy4_kv_store_streamed", "attn",
+    { "hy4_kv_store_streamed_i8", "kv_store_streamed", "attn",
       "Hy4-flash streamed int8 latent KV store with rope_dim",
       "kv_dtype i8, head_dim multiple of 4, <= 1024",
-      "bf16 k / v, int8 mirror and ring, i32 slot mapping and residency map",
+      "bf16 k / v, int8 mirror and ring, i32 slot mapping, residency map, and optional slot_block",
       RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
       ROW(cKvStoreStreamedI8), NOTUNE,
       nullptr, nullptr, r4d_rad_kv_store_streamed, nullptr, nullptr, nullptr,
@@ -260,3 +277,8 @@ extern "C" void r4d_cfg_topk(const RadArgs* a, R4dTopkCfg* out) {
     out->nch = TUNE(a, tTopk, "nch");
     out->pt1 = TUNE(a, tTopk, "pt1");
 }
+
+/* Dispatch log globals referenced by common/r4d/r4d_emit.h. */
+const void** r4d_dispatch_log = nullptr;
+int          r4d_dispatch_cap = 0;
+int          r4d_dispatch_n   = 0;

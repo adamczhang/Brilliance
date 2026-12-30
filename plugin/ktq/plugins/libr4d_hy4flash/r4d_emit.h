@@ -65,7 +65,7 @@ inline int r4d_emit(RadStream stream, void (*kernel)(P...), dim3 grid, dim3 bloc
 
 /* `kernel` is named, not passed as a value, so a template instantiation is spelled at the call
  * site exactly as the triple-chevron spelled it. A test may define R4D_EMIT to drive the same
- * sources through a host SIMT emulator, as with R4D_KLAUNCH (r4d_launch.h). */
+ * sources through a host SIMT emulator. */
 #ifndef R4D_EMIT
 #define R4D_EMIT(stream, kernel, grid, block, lds, ...) \
     r4d_emit((stream), (kernel), (grid), (block), (uint32_t)(lds), __VA_ARGS__)

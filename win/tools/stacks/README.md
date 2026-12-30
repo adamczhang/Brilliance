@@ -1,47 +1,110 @@
-# brl-stacks: the stacks of a process that stopped making progress
+# brl-stacks, the stacks of a process that stopped making progress
 
-Use it when a server stops making progress, before you stop it. Windows does not always report a
-stall:
+Capture the stacks **while the server is still running**. Both Full and Server
+include `bin\brl-stacks.exe`. Full also includes the map and Python script that
+turn `radiance.exe` offsets into function names.
 
-- `/health` answers `"status":"stuck"` only after a thread has waited on a card for a minute with
-  nothing completing. Through other stalls it can keep answering `ok`.
-- The process is never ended for a stall (`docs\SUPPORT.md`, "Hang detection").
-- The engine's step watchdog (`W step: nothing has been logged ...`) prints only the step thread's
-  stack.
+Use this when a request stops advancing or shutdown does not finish. On Windows,
+`/health` can still say `ok` during a stall. The stall watch needs a host thread
+waiting on the GPU with no detected progress for 60 seconds before `/health`
+reports HTTP 503 and `"status":"stuck"`. This signal alone leaves the server
+running. The step watchdog shows only the step thread.
 
-`brl-stacks` reads the stack of every thread it can open, from outside the process. A thread it
-cannot open is listed as `thread N: cannot open (error E)`. For a service, which runs as
-LocalSystem, run it from an elevated PowerShell.
+## Find the server process
 
-From the unpacked package's folder, in PowerShell:
+Open PowerShell in the active package folder, either the extracted folder or
+`current` after an update. For a Windows service running as LocalSystem, use
+an elevated PowerShell.
 
-    .\bin\brl-stacks.exe <pid> | Out-File -Encoding utf8 stacks.txt
-    .\runtime\python\python.exe -I libexec\brilliance\resolve-stacks.py stacks.txt bin\radiance.map | Out-File -Encoding utf8 stacks-resolved.txt
+```powershell
+Get-Process -Name radiance | Select-Object Id, StartTime, Path
+```
 
-Use `Out-File -Encoding utf8`: in Windows PowerShell 5.1, `>` writes UTF-16, which
-`resolve-stacks.py` does not read. In `cmd`, `bin\brl-stacks.exe <pid> > stacks.txt` is fine.
-Attach `stacks-resolved.txt` to a bug report.
+Match the process ID (PID) to the one printed by `-Background`. If you use
+one process per card, the startup log lists the rank PIDs. Capture the supervisor
+and each affected rank separately. Check the path and start time before choosing
+a PID, especially if you run several servers.
 
-- **What it does to the process.** Each thread is suspended only while its stack is read, then
-  resumed. Nothing is changed and nothing is ended.
-- **Why the map.** A frame prints as `module+offset`, and as the nearest symbol DbgHelp knows
-  (exports, or a PDB). `radiance.exe` has no PDB, so `resolve-stacks.py` turns its offsets into
-  function names from `radiance.map`.
-  - The build writes `radiance.map` beside `radiance.exe` (`brl_win_host_exports` in
-    `win/cmake/RadWindows.cmake`).
-  - Only a map from the same link matches a running binary.
-- **HIP frames.** `amdhip64_7.dll` frames show the nearest exported name, which for the runtime's
-  internals is only a landmark (`hipEventSynchronize+0x29` is real; `hipProfiler...+0x3677a` is not).
-- **Example.** On Flash-Next at TP2, in a package that hangs instead of re-sending a lost write
-  (`docs\SUPPORT.md`, known issue 1), it showed:
-  - both rank threads in `hipEventSynchronize` under `Ctx::host_join_wait`;
-  - the step thread at the drafter's rank barrier;
-  - every GPU engine of the process idle in Windows' GPU counters (which cannot show every kind of
-    HIP work, so "idle" there is a hint, not proof).
-- **Python.** The ZIP includes Python 3 for `resolve-stacks.py`. The resolver uses only the standard library.
-- **Building it.** It is plain Win32 with no HIP, and is built in every Windows build. To build it
-  alone:
+## Save the stacks in either edition
 
-      .toolchain\rocm-venv\Lib\site-packages\_rocm_sdk_devel\lib\llvm\bin\clang++.exe -O1 -std=c++17 win\tools\stacks\brl-stacks.cpp -o brl-stacks.exe
+Replace `1234` with the PID. Use a different filename for each capture.
 
-  (after `. win\env.ps1`).
+```powershell
+$serverId = 1234
+$raw = Join-Path $env:TEMP "stacks-$serverId.txt"
+.\bin\brl-stacks.exe $serverId | Out-File -Encoding utf8 -FilePath $raw
+Get-Content -Encoding utf8 -LiteralPath $raw
+```
+
+The tool briefly suspends each accessible thread, walks up to 64 frames and
+resumes it before looking up symbols. It leaves the process running. Check the
+final thread count and PID. A `thread N: cannot open (error E)` line or an
+empty thread section indicates an incomplete capture. If the process cannot
+be opened, check the PID and your access rights.
+
+Use `Out-File -Encoding utf8` in Windows PowerShell 5.1. Its `>` operator writes
+UTF-16, which the resolver cannot read. In Command Prompt you can use
+`bin\brl-stacks.exe 1234 > stacks.txt`.
+
+## Resolve function names in Full
+
+Use the map only for `bin\radiance.exe` from the same build. The supervisor
+at `runtime\brt\radiance.exe` has the same filename but different code. Applying
+the map to it can give plausible but wrong function names. Keep the raw capture
+for that supervisor and for any process in Server.
+
+For a matching process in Full, continue in the same PowerShell window.
+
+```powershell
+$resolved = Join-Path $env:TEMP "stacks-$serverId-resolved.txt"
+.\runtime\python\python.exe -I -B libexec\brilliance\resolve-stacks.py $raw bin\radiance.map |
+    Out-File -Encoding utf8 -FilePath $resolved
+Get-Content -Encoding utf8 -LiteralPath $resolved
+```
+
+The raw frames show `module+offset` and the nearest symbol Windows can find.
+Brilliance ships `radiance.exe` without a PDB. The resolver uses `radiance.map`
+to name those frames and leaves frames from other modules alone. For
+`amdhip64_7.dll`, a distant export such as `hipProfiler...+0x3677a` gives little
+information about the actual HIP call.
+
+For example, an earlier Flash-Next run with two cards stalled after a lost
+write. Both ranks waited in `hipEventSynchronize` under `Ctx::host_join_wait`
+and the step thread waited at the drafter's rank barrier. Windows showed idle
+GPU engines. Those counters can miss HIP work, so include the stacks and logs.
+
+## Stop and report the stall
+
+For a background server, use the original server PID for Ctrl-Break. If you
+captured a rank last, set `$serverId` back to the supervisor PID first.
+
+```powershell
+.\runtime\python\python.exe -I -B engine\manage.py stop -ProcessId $serverId
+```
+
+For Desktop or a Windows service, use its normal stop control. If shutdown
+stalls, leave the process alone. Never force a GPU process to end. Save your
+work and restart Windows if it stays stuck.
+
+Review the text before attaching it to a
+[bug report](https://github.com/adamczhang/Brilliance/issues/new?template=bug_report.yml).
+Thread names and loaded modules can reveal private details. Share the resolved
+capture if available, otherwise the raw text. Include the package version,
+profile, affected ranks, last log messages and what stopped progressing.
+
+## Build the tool from source
+
+Windows builds include `brl-stacks`. The tool uses Win32 without HIP. To build
+just the executable from the repository root with the configured toolchain,
+run these commands.
+
+```powershell
+. .\win\env.ps1
+& "$env:HIP_CLANG_PATH\clang++.exe" -O1 -std=c++17 win\tools\stacks\brl-stacks.cpp -o brl-stacks.exe
+```
+
+The regular build creates the map when it links `radiance.exe`
+(`brl_win_host_exports` in `win/cmake/RadWindows.cmake`). The resolver uses only
+the Python standard library.
+
+Back to Troubleshooting · Open `docs\TROUBLESHOOTING.md` offline or [read Troubleshooting online](https://github.com/adamczhang/Brilliance/blob/main/win/TROUBLESHOOTING.md).

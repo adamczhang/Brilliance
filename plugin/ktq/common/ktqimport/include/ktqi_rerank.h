@@ -33,7 +33,8 @@
  *         to bit 6 -- the cone of element j of ktq_had128's in-place butterfly.
  *
  *   params    M (rows, a range), R (candidates a row), N (n_vocab rows of this rank's head), K (n_embd), rate (ktqi's
- *             canonical text), codebook (mad), vocab_off (optional, 0)
+ *             canonical text), codebook (mad), vocab_off (optional, 0), own_off (optional, vocab_off),
+ *             own_n (optional, N; owned global rows [own_off, own_off + own_n) within [vocab_off, vocab_off + N))
  *   operands  x (in bf16 | f16 [M, K]), record / suh / svh (weights: ktqi_dense's planes and positions, its stored
  *             form), idx_in (in i32 [M, R]), idx (out i32 [M, R]), val (out f32 [M, R]), pairs (out, optional,
  *             f32 [M, R, 2]). idx may be idx_in (in place) and val may be any f32 plane of [M, R].

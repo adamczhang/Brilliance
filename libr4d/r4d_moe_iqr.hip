@@ -693,7 +693,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
         [[maybe_unused]] i2v bn[(XO || LateActivation) ? 1 : 8];
         float xsv_q[2];
         [[maybe_unused]] float xsv_n = 0.0f;
-        if constexpr (!XO && !LateActivation) {
+        if constexpr (!XO) {
             if (kph < c.nkb) bload(0u, kph, bq[0], xsv_q[0]);
         }
         for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
@@ -701,7 +701,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS, uint32_t bx, uin
                 nxt = D::fetch(c, rt, kb + KW, lane, true);
                 if constexpr (!XO && !LateActivation) bload(0u, kb + KW, bn, xsv_n);
             }
-            if constexpr (XO || LateActivation) bload(0u, kb, bq[0], xsv_q[0]);
+            if constexpr (XO) bload(0u, kb, bq[0], xsv_q[0]);
             uint32_t w[16];
             D::rows_mad(cur, mad_A, mad_Bc, w);
             Stage8 a8[2];

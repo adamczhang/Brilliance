@@ -34,12 +34,13 @@ else()
     message(FATAL_ERROR "glm: HIP_SOURCES need `enable_language(HIP)` in this project (set "
                         "-DRAD_WITH_HIP=ON, or enable it after project()).")
   endif()
+  string(JOIN "," GLM_BUILD_TARGET ${GLM_GPU_TARGETS})
   rad_add_plugin(glm kernels SOURCES ${GLM_COMMON}
                  HIP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/glm.hip ${CMAKE_CURRENT_SOURCE_DIR}/glm_mla.hip
                  GPU_TARGETS ${GLM_GPU_TARGETS})
-  # the target the plugin declares to the loader is the one it was built for (gfx1200 or gfx1201), as spechub does
-  string(JOIN "," GLM_BUILD_TARGET ${GLM_GPU_TARGETS})
-  target_compile_definitions(glm PRIVATE RAD_GLM_WITH_DEVICE=1 RAD_GLM_BUILD_TARGET="${GLM_BUILD_TARGET}")
+  target_compile_definitions(glm PRIVATE
+    RAD_GLM_WITH_DEVICE=1
+    RAD_GLM_BUILD_TARGET="${GLM_BUILD_TARGET}")
 endif()
 
 # The host reference rounds as the device does: no FMA contraction.

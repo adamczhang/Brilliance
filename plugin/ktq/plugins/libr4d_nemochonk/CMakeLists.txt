@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# Brilliance Windows port of radiance-ktq ktq-2.13.0-r0.7.7. Build independently with
-# the installed ABI 53 SDK or as a subdirectory of plugin/ktq.
+# Brilliance Windows port of radiance-ktq ktq-2.14.0-r0.7.15. Build independently with
+# the installed ABI 54 SDK or as a subdirectory of plugin/ktq.
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(libr4d_nemochonk LANGUAGES CXX)
-  find_package(radiance 53 CONFIG REQUIRED)
+  find_package(radiance 54 CONFIG REQUIRED)
   rad_plugin_defaults()
   option(KTQ_BUILD_TESTS "Build NemoChonk DLL and device correctness tests" OFF)
   if(KTQ_BUILD_TESTS)
@@ -57,6 +57,11 @@ target_compile_definitions(libr4d_nemochonk PRIVATE KTQ_NEMO_BUILD_TARGET="${KTQ
 set_target_properties(libr4d_nemochonk PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
 
 if(KTQ_BUILD_TESTS)
+  add_executable(r4d_gdp_scratch_test tests/r4d_gdp_scratch_test.cpp)
+  target_include_directories(r4d_gdp_scratch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME r4d_gdp_scratch_test COMMAND r4d_gdp_scratch_test)
+  set_tests_properties(r4d_gdp_scratch_test PROPERTIES LABELS "host;unit;fast")
+
   add_executable(libr4d_nemochonk_claim_test tests/libr4d_nemochonk_claim_test.cpp)
   add_executable(libr4d_nemochonk_gpu_test tests/libr4d_nemochonk_gpu_test.hip)
   set_source_files_properties(tests/libr4d_nemochonk_gpu_test.hip PROPERTIES LANGUAGE HIP)

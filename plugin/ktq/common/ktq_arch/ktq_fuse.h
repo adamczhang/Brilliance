@@ -15,7 +15,7 @@
  *            to 8 tokens a sequence (its window is a register preload).
  *   qk       the attention prologue at decode heights (<= 64 rows, no media rows): q / k norms, the rotary of q and k
  *            and kv_store as one qk_norm_rope_gate_kv_store, reading a cos / sin table one rope_table fills a step.
- *            As qwen35_fp8 serves it (rad_linear.h: asserted byte-equal to the unfused chain in r4d_selftest).
+ *            As qwen35_ktq serves it (rad_linear.h: asserted byte-equal to the unfused chain in r4d_selftest).
  *   gate     the attention output gate, sigmoid of the gate then its product with the attention output: one act_mul
  *            (act sigmoid), bf16(bf16(sigmoid(g)) * attn) as the pair stores it (libr4d's sigmoid_bf16 and act_mul_bf16
  *            evaluate the same expression). Where AQ's site takes the product (prefill, the mad decode band) the
@@ -61,10 +61,10 @@ inline bool ktq_fuse_env_on(const char* env, int which) {
 }
 
 /* qk: the fused prologue's row band, shared by the attention blocks, the rope table's fill and the step deciding
- * whether to fill it (qwen35_fp8's qk_fuse_rows: at a prefill chunk the separate kernels already fill the device) */
+ * whether to fill it (qwen35_ktq's qk_fuse_rows: at a prefill chunk the separate kernels already fill the device) */
 inline int64_t ktq_qk_rows(const rad::arch::Geom& g) { return g.max_tok < 64 ? g.max_tok : 64; }
 /* the rope table's height: a row for every position a step can name, speculative rounds past max_ctx included
- * (qwen35_fp8's rope_table_rows) */
+ * (qwen35_ktq's rope_table_rows) */
 inline int64_t ktq_rope_rows(const rad::arch::Geom& g) { return g.max_ctx + (g.max_spec > 0 ? (int64_t)g.max_spec : 0) + 1; }
 
 /* add_rmsnorm over the residual stream x with the block output h as the addend, writing the normed output to
@@ -110,7 +110,7 @@ inline rad_op decl_ar_rmsnorm(RadBuilder* b, const rad::arch::Geom& g, rad_weigh
 }
 
 /* A block's input norm. `pend`: the previous block left its residual add (x += h) to this one -- folded into
- * add_rmsnorm when declared and the norm is not AQ's (KtqAq::takes: the A8 rows or the decode band's xb), into AQ's
+ * add_rmsnorm when declared and the norm is not AQ's (KtqAq::takes: the int8, f16, or xb bands), into AQ's
  * site when the form it takes has the add (KtqAq::res_at, ktqi version 5), else issued alone first. Returns the AQ site
  * that served the norm (KtqAq::issue), null when the bf16 norm was written to h. */
 inline const KtqAq* issue_in_norm(RadCtx* c, int64_t T, bool pend, rad_op op_add, rad_op op_addnorm, rad_op op_norm,
@@ -121,6 +121,40 @@ inline const KtqAq* issue_in_norm(RadCtx* c, int64_t T, bool pend, rad_op op_add
         pend = false;
     }
     if (const KtqAq* s = aq.issue(c, T, pend)) return s;
+    if (pend) RAD_ISSUE_N(c, op_addnorm, T, brows(x, T), brows(h, T), RAD_W(w_norm), brows(h, T));
+    else      RAD_ISSUE_N(c, op_norm, T, brows(x, T), RAD_W(w_norm), brows(h, T));
+    return nullptr;
+}
+
+/* Extended input norm helper with optional shared multi-plane ktqi_nt_prep fallback (`prep`):
+ * uses KtqAq when aq.takes(T), else KtqNtPrep (with fused add_rmsnorm when prep.res_at(T) is true),
+ * else standalone add_rmsnorm / rmsnorm into h. */
+inline const KtqAq* issue_in_norm_prep(RadCtx* c, int64_t T, bool pend, rad_op op_add, rad_op op_addnorm,
+                                       rad_op op_norm, const KtqAq& aq, const KtqNtPrep& prep,
+                                       rad_buf x, rad_buf h, rad_weight w_norm,
+                                       const KtqNtPrep** out_prep) {
+    using rad::arch::brows;
+    if (out_prep) *out_prep = nullptr;
+    if (aq.takes(T)) {
+        if (pend && !aq.res_at(T)) {
+            RAD_ISSUE_N(c, op_add, T, brows(x, T), brows(h, T), brows(x, T));
+            pend = false;
+        }
+        return aq.issue(c, T, pend);
+    }
+    if (prep.takes(T)) {
+        if (pend && !prep.res_at(T)) {
+            RAD_ISSUE_N(c, op_add, T, brows(x, T), brows(h, T), brows(x, T));
+            pend = false;
+        }
+        const KtqNtPrep* p = prep.issue(c, T, pend);
+        if (out_prep) *out_prep = p;
+        return nullptr;
+    }
+    if (pend && !op_addnorm) {
+        RAD_ISSUE_N(c, op_add, T, brows(x, T), brows(h, T), brows(x, T));
+        pend = false;
+    }
     if (pend) RAD_ISSUE_N(c, op_addnorm, T, brows(x, T), brows(h, T), RAD_W(w_norm), brows(h, T));
     else      RAD_ISSUE_N(c, op_norm, T, brows(x, T), RAD_W(w_norm), brows(h, T));
     return nullptr;

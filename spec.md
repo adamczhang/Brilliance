@@ -371,7 +371,7 @@ are optional:
 ```c
 const char* rad_arch_id(void);
 const char* rad_arch_quant(void);     /* the other half of the selection key; "" if unquantised */
-int  rad_arch_claims(const RadArchClaim** out); /* multi-claim table (replaces single id/quant) */
+const RadArchClaim* rad_arch_claims(int* n_out); /* multi-claim table (replaces single id/quant) */
 int  rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);
 const RadChatFormat* rad_arch_chat_format(const RadModelMeta* meta);       /* §12 */
 int  rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx);
@@ -928,7 +928,8 @@ Only an identity-layout weight can be mapped from the container, since the mappi
 canonical planes (§4.2); the file tier has the same rule (§4.3).
 
 `embedding-placement: ram` puts the token embedding in pinned host memory beside the host pool,
-read over the link in place. `vision-tower-placement: ram` pins the encoder towers outside every
+read over the link in place. Eligible tall image GEMMs may use idle device scratch.
+`vision-tower-placement: ram` pins the encoder towers outside every
 pool, once a process for each distinct content (`core/mem/tower_share.h`): every rank and every
 model of the process whose towers hold the same bytes reads one allocation, which every card maps.
 A rank's towers make up to two allocations, the weights every rank holds whole and this rank's
@@ -1876,7 +1877,9 @@ It does not give bit-exactness. The fp8 GEMM's split-K finisher sums in index or
 repeats, but the split count is chosen from `M`, so a row computed at `M = 1` and at `M = 8` can
 differ in the last bits. A speculative decode can therefore diverge from a non-speculative one on a
 near-tie, and a request at a different batch position can take a different reduction order. Nothing
-pins it (§19.7). Under `prefix-resume: exact` a prefix hit is held to the cold run's chunks
+pins it (§19.7). Prompt lookup alone verifies a proposal only when it pays, and `deterministic: true`
+prices its rows at a fixed cost (`spec-ngram-cost`) instead of the measured one, so that a repeated
+run issues the same `M`. Under `prefix-resume: exact` a prefix hit is held to the cold run's chunks
 (§7.3), so on an idle server it repeats the cold run's output.
 
 ---

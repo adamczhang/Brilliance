@@ -1,0 +1,27 @@
+# Brilliance profile: Inkling 2 Mini IQR-V4, 14 GiB cap, pinned overflow, fixed placement.
+# Based on inkling2-mini-iqr-v4-1card-16g.yaml.
+# All routed experts must fit in VRAM or the pinned pool. A tight budget can prevent loading.
+# Fixed placement disables live expert promotion and cache loans.
+# brilliance-fetch: StillDeadcode/inkling-2-mini-iq4r-v4 e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e inkling-2-mini-iq4r-v4.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-memory-mib: 14336
+models:
+  inkling2-mini:
+    model: D:/models/hf/StillDeadcode/inkling-2-mini-iq4r-v4/inkling-2-mini-iq4r-v4.rad
+    tp: 1
+    max-num-seqs: 2
+    placement: expert_tiered
+    host-pool-mib: 6144
+    weights-disk-tier: false
+    expert-ram-mib: 0
+    deterministic: true
+    max-model-len: 32768
+    kv-cache-dtype: i8
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    draft-hybrid: off
+    checkpoint-draft-window: true
+    chat-template-kwargs: {"reasoning_effort": "none"}

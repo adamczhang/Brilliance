@@ -1,0 +1,29 @@
+# Brilliance profile: Muse Glimmer 1.5 30B, INT4 QAD IQ4R V4 with DFlash2 and vision.
+# magiccodingman converted Meta's INT4 QAD model and assistant to Radiance.
+# One 32 GiB card, one request at a time and up to 32,768 tokens of context.
+#   .\serve.ps1 muse-glimmer-1.5-30b-qad-iq4r-1card -Bus 3
+# 18.97 GiB (20,371,193,856 bytes). SHA-256 0a5bdb87b6f94a9201601771944881784944a1f34eb1fbec763eb66fad3a4e45
+# Apache 2.0 and Meta's Muse Glimmer Usage Policy apply. See TERMS-OF-USE.md
+# before serving others. You must prevent uses prohibited by the policy.
+# brilliance-fetch: magiccodingman/Muse-Glimmer-1.5-30B-INT4-QAD-IQR-V4 c35045ed934d625d2cd12712ba92fff1dea16952 Muse-Glimmer-1.5-30B-INT4-QAD-IQ4R-V4-DFlash2-Vision.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+models:
+  muse-glimmer-1.5:
+    model: D:/models/hf/magiccodingman/Muse-Glimmer-1.5-30B-INT4-QAD-IQR-V4/Muse-Glimmer-1.5-30B-INT4-QAD-IQ4R-V4-DFlash2-Vision.rad
+    tp: 1
+    max-num-seqs: 1
+    max-model-len: 32768
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: 7
+    prefix-cache-mib: 4096
+    checkpoint-slots: 8
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64
+    reasoning-effort: high
+    reasoning-effort-map: max=xhigh
+    default-max-tokens: 16384
+    max-tokens-cap: 16384

@@ -25,11 +25,14 @@ namespace {
 template <class Chain, int Waves>
 __global__ __launch_bounds__(32 * Waves)
 void verify_had_rows(const uint16_t* __restrict__ x, uint8_t* __restrict__ q,
-                     float* __restrict__ s, uint32_t nkb, uint32_t x_ld,
+                     float* __restrict__ s, uint32_t M, uint32_t nkb, uint32_t x_ld,
                      uint32_t q_ld, uint32_t s_ld) {
     if constexpr (Chain::on) r4d_chain_wait_vec();
-    const uint32_t row = blockIdx.x, lane = threadIdx.x & 31u;
-    const uint32_t kb  = blockIdx.y * (uint32_t)Waves + (threadIdx.x >> 5u);
+    const uint32_t lin = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const uint32_t by  = lin / M;
+    const uint32_t row = lin - by * M;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t kb  = by * (uint32_t)Waves + (threadIdx.x >> 5u);
     if (kb < nkb) {
         const uint32_t c0 = kb * 128u + lane * 4u;
         const uint2 p = *(const uint2*)(x + (size_t)row * x_ld + c0);
@@ -81,11 +84,14 @@ __device__ __forceinline__ void verify_fwht128_8(float (&v)[8], int lane) {
 template <class Chain, int Waves>
 __global__ __launch_bounds__(32 * Waves)
 void verify_had_rows_g256(const uint16_t* __restrict__ x, uint8_t* __restrict__ q,
-                          float* __restrict__ s, uint32_t nkb, uint32_t x_ld,
+                          float* __restrict__ s, uint32_t M, uint32_t nkb, uint32_t x_ld,
                           uint32_t q_ld, uint32_t s_ld) {
     if constexpr (Chain::on) r4d_chain_wait_vec();
-    const uint32_t row = blockIdx.x, lane = threadIdx.x & 31u;
-    const uint32_t kb  = blockIdx.y * (uint32_t)Waves + (threadIdx.x >> 5u);
+    const uint32_t lin = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const uint32_t by  = lin / M;
+    const uint32_t row = lin - by * M;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t kb  = by * (uint32_t)Waves + (threadIdx.x >> 5u);
     if (kb < nkb) {
         const uint32_t c0 = kb * 256u + lane * 8u;
         const uint16_t* const xp = x + (size_t)row * x_ld + c0;
@@ -124,24 +130,27 @@ template <int Waves, bool G256>
 int verify_had_send(bool ch, const RadTensor* x, const RadTensor* q, const RadTensor* sc,
                     uint32_t M, uint32_t nkb, uint32_t xp, uint32_t qp, uint32_t sp,
                     RadStream stream) {
-    const dim3 grid(M, (nkb + (uint32_t)Waves - 1u) / (uint32_t)Waves);
+    const uint32_t gy = (nkb + (uint32_t)Waves - 1u) / (uint32_t)Waves;
+    const long long gtot = (long long)M * (long long)gy;
+    if (gtot < 1 || gtot > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+    const dim3 grid((uint32_t)gtot);
     const dim3 block(32u * (uint32_t)Waves);
     if constexpr (G256) {
         if (ch)
             return R4D_EMIT(stream, (verify_had_rows_g256<r4dchain, Waves>), grid, block, 0,
                             (const uint16_t*)x->data, (uint8_t*)q->data, (float*)sc->data,
-                            nkb, xp, qp, sp);
+                            M, nkb, xp, qp, sp);
         return R4D_EMIT(stream, (verify_had_rows_g256<R4dUnchained, Waves>), grid, block, 0,
                         (const uint16_t*)x->data, (uint8_t*)q->data, (float*)sc->data,
-                        nkb, xp, qp, sp);
+                        M, nkb, xp, qp, sp);
     } else {
         if (ch)
             return R4D_EMIT(stream, (verify_had_rows<r4dchain, Waves>), grid, block, 0,
                             (const uint16_t*)x->data, (uint8_t*)q->data, (float*)sc->data,
-                            nkb, xp, qp, sp);
+                            M, nkb, xp, qp, sp);
         return R4D_EMIT(stream, (verify_had_rows<R4dUnchained, Waves>), grid, block, 0,
                         (const uint16_t*)x->data, (uint8_t*)q->data, (float*)sc->data,
-                        nkb, xp, qp, sp);
+                        M, nkb, xp, qp, sp);
     }
 }
 

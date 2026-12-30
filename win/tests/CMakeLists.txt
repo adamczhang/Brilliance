@@ -282,6 +282,11 @@ if(RAD_PYTHON3)
   add_test(NAME sandbox_profile_test
            COMMAND ${RAD_PYTHON3} -I ${CMAKE_SOURCE_DIR}/win/tools/sandbox_profile.py check)
   set_tests_properties(sandbox_profile_test PROPERTIES LABELS unit TIMEOUT 60)
+  foreach(check IN ITEMS affected_test build_cli_test)
+    add_test(NAME ${check}
+             COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/${check}.py)
+    set_tests_properties(${check} PROPERTIES LABELS unit TIMEOUT 60)
+  endforeach()
   add_test(NAME docs_check_known_issues_test
            COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/docs_check_known_issues_test.py ${CMAKE_SOURCE_DIR})
   set_tests_properties(docs_check_known_issues_test PROPERTIES LABELS unit TIMEOUT 60)
@@ -363,27 +368,14 @@ if(RAD_PYTHON3)
   add_test(NAME pipe_proxy_test
            COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/pipe_proxy_test.py)
   set_tests_properties(pipe_proxy_test PROPERTIES LABELS unit TIMEOUT 60)
-  foreach(test goose_memory_test goose_tutorial_test goose_native_mcp_test goose_cron_test goose_native_scheduler_test goose_schedule_cancel_test)
-    add_test(NAME ${test} COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/${test}.py)
-    set_tests_properties(${test} PROPERTIES LABELS unit TIMEOUT 120)
-  endforeach()
-  # Mock ACP sessions and a single-use Windows launch grant, without DSH.
-  add_test(NAME goose_computer_use_test COMMAND ${RAD_PYTHON3} -B ${CMAKE_CURRENT_SOURCE_DIR}/goose_computer_use_test.py)
-  set_tests_properties(goose_computer_use_test PROPERTIES LABELS unit TIMEOUT 120)
-
-  # The Desktop Dashboard, host only (no radiance, no network): package.ps1's Dashboard file list covers
-  # every module it imports and every asset its page loads; Discover's Hub filter, caps, cache and fit
-  # hints against recorded Hub answers (its browser arm runs only with BRILLIANCE_COMPOSER_TEST_CHROME);
-  # profile fit hints, load progress and plain-language load failures, and the new-user help in the page
-  # (fit badges, the first-run card, glossary terms, Help; browser arm also needs the variable).
-  # Profile and settings selection: fit hints for capped and unsized profiles, one profile per shared
-  # file, pipeline profiles, the GPU count, remembered load settings, Goose's default model.
-  # BetterBench: held scheduler admission, the direct path, results, and benchmark_cli's summary.json
-  # (stream updates and optional legacy client hardware) against a fake package.
-  # Renamed repositories in Local files, the download plan, companions and Discover (dashboard_repo_alias_test).
-  foreach(test dashboard_package_files_test dashboard_discover_test dashboard_qol_test
+  # Local model management, proof-backed registry, µPi sessions and package boundaries.
+  foreach(test upi_chat_test extra_chat_test verified_models_test
+               dashboard_package_files_test dashboard_profile_fit_test dashboard_qol_test
                dashboard_profile_settings_test dashboard_benchmarks_test dashboard_model_plugins_test
-               dashboard_repo_alias_test dashboard_swa_kv_bf16_test)
+               dashboard_repo_alias_test dashboard_swa_kv_bf16_test dashboard_ktq_packs_test
+               components_test model_catalog_test plugin_families_test profile_cli_test profile_index_test
+               update_verify_test update_feed_test serve_processes_test serve_decisions_test
+               model_files_test support_test engine_settings_test)
     add_test(NAME ${test} COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/${test}.py)
     set_tests_properties(${test} PROPERTIES LABELS unit TIMEOUT 120
       ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
@@ -399,7 +391,7 @@ if(RAD_PYTHON3)
     ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
   # Desktop density over the checkout's own profiles: a title and family label for every profile, and in
   # the page (browser arm with BRILLIANCE_COMPOSER_TEST_CHROME) family groups, the pipeline command, short
-  # buttons, the scan line, glossary marks and History's titles and load-and-continue.
+  # buttons, the scan line, glossary marks and navigation to Chat.
   add_test(NAME dashboard_density_test COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/dashboard_density_test.py)
   set_tests_properties(dashboard_density_test PROPERTIES LABELS unit TIMEOUT 120
     ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
@@ -409,6 +401,15 @@ if(RAD_PYTHON3)
   add_test(NAME desktop_dashboard_test COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/dashboard_test.py)
   set_tests_properties(desktop_dashboard_test PROPERTIES LABELS unit TIMEOUT 180
     ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+  # Stand-alone KTQ package port regression: vendored PPC mailbox headers must stay byte-identical to
+  # libr4d's, and on HIP gfx12 both KTQ kernels must export rad_ppc_open_gates (static PE check).
+  set(_ktq_bundle_args "${CMAKE_SOURCE_DIR}")
+  if(RAD_HIP_FOUND AND TARGET libr4d_nemochonk AND TARGET libr4d_museglimmer)
+    list(APPEND _ktq_bundle_args --dll "$<TARGET_FILE:libr4d_nemochonk>"
+                                 --dll "$<TARGET_FILE:libr4d_museglimmer>")
+  endif()
+  add_test(NAME ktq_bundle_test COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/ktq_bundle_test.py ${_ktq_bundle_args})
+  set_tests_properties(ktq_bundle_test PROPERTIES LABELS unit TIMEOUT 120)
 endif()
 
 # serve.ps1 -Update and the launch notice (win\libexec\update.ps1) against fake releases served from
@@ -418,8 +419,38 @@ endif()
 # no network; junctions only unlinked.
 add_test(NAME update_test
          COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
-                 -File "${CMAKE_CURRENT_SOURCE_DIR}/update_test.ps1")
-set_tests_properties(update_test PROPERTIES LABELS unit TIMEOUT 300
+                 -File "${CMAKE_CURRENT_SOURCE_DIR}/update_test.ps1" -Part Upgrade)
+add_test(NAME update_repair_test
+         COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                 -File "${CMAKE_CURRENT_SOURCE_DIR}/update_test.ps1" -Part Repair)
+# Repeated PowerShell launches can exhaust the timeout under parallel suite load.
+set_tests_properties(update_test update_repair_test PROPERTIES LABELS unit TIMEOUT 300
+  RUN_SERIAL TRUE
+  ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+# The independent whole-app Updater.exe and the Desktop's local-install engine selector (stdlib tests).
+set(_updater_dir "${CMAKE_BINARY_DIR}/updater-test")
+set(_updater_src "${CMAKE_SOURCE_DIR}/win/updater")
+add_custom_command(OUTPUT "${_updater_dir}/Updater.exe"
+  COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+          -File "${_updater_src}/build.ps1" -OutDir "${_updater_dir}"
+          -Toolchain "${CMAKE_SOURCE_DIR}/.toolchain/toolchain.json"
+  DEPENDS "${_updater_src}/build.ps1" "${_updater_src}/updater.cpp" "${_updater_src}/updater.manifest"
+          "${CMAKE_SOURCE_DIR}/win/launcher-build.ps1"
+          "${CMAKE_SOURCE_DIR}/.toolchain/toolchain.json"
+  VERBATIM)
+add_custom_target(updater_test_binary ALL DEPENDS "${_updater_dir}/Updater.exe")
+add_test(NAME updater_test COMMAND ${RAD_PYTHON3} -I -B "${_updater_src}/tests/updater_test.py"
+         --exe "${_updater_dir}/Updater.exe")
+set_tests_properties(updater_test PROPERTIES LABELS unit TIMEOUT 120
+  ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+# Distinguish these from the upstream shell test and PowerShell compatibility suites.
+add_test(NAME hfget_management_test COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/hfget_test.py)
+add_test(NAME service_management_test COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/serve_service_test.py)
+add_test(NAME update_management_test COMMAND ${RAD_PYTHON3} -I -B "${_updater_src}/tests/update_test.py")
+set_tests_properties(hfget_management_test service_management_test update_management_test PROPERTIES LABELS unit TIMEOUT 120
+  ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+add_test(NAME desktop_engine_test COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_SOURCE_DIR}/win/app/tests/desktop_engine_test.py)
+set_tests_properties(desktop_engine_test PROPERTIES LABELS unit TIMEOUT 120
   ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
 # user\settings.json and serve.ps1 -Setup (win\libexec\settings.ps1): -NoPrompt, a console's answers,
 # -Show, switch > environment > settings.json > default at a start and in -Install -WhatIf, a key file
@@ -449,7 +480,7 @@ add_test(NAME rdna4_validate_test
 set_tests_properties(rdna4_validate_test PROPERTIES LABELS unit TIMEOUT 120)
 
 # bin\rad-export.cmd in an unpacked package runs the rad-convert beside it with bin\ off PATH, and
-# returns rad-export's exit status. A stub rad-convert; no conversion. Skipped (77) with no Python.
+# tests bundled Python, checkout and LoRA selection with a stub converter. Skip (77) without fixture Python.
 add_test(NAME rad_export_cmd_test
          COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
                  -File "${CMAKE_CURRENT_SOURCE_DIR}/rad_export_cmd_test.ps1")
@@ -812,7 +843,17 @@ if(WIN32 AND RAD_HIP_FOUND)
                         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 
-include("${CMAKE_SOURCE_DIR}/win/brt/ppc_host.cmake")
+if(TARGET brt_ppc_host)
+  add_executable(brt_ppc_fixture EXCLUDE_FROM_ALL "brt_ppc_fixture.cpp")
+  target_compile_features(brt_ppc_fixture PRIVATE cxx_std_20)
+  get_target_property(_host_dir brt_ppc_host RUNTIME_OUTPUT_DIRECTORY)
+  set_target_properties(brt_ppc_fixture PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_host_dir}")
+  add_custom_target(brt_ppc_host_regression
+    COMMAND python -B "${CMAKE_CURRENT_SOURCE_DIR}/brt_ppc_host_test.py"
+            "$<TARGET_FILE:brt_ppc_host>" "$<TARGET_FILE:brt_ppc_fixture>"
+    DEPENDS brt_ppc_host brt_ppc_fixture
+    VERBATIM)
+endif()
 
 # How every Windows executable meets the runtime host's private selector (BRT W1): the table
 # win/brt/entry-classes.tsv against the build's executables, which the inventory reads -- their

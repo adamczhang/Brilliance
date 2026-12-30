@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <numeric>
+#include <optional>
 
 #if defined(_WIN32)
 /* Brilliance: the H.264 encoders the round trip may use, the video writer's (mm/mp4.h). */
@@ -26,7 +27,6 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
-#include <libavutil/imgutils.h>
 #include <libavutil/intreadwrite.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
@@ -219,8 +219,8 @@ int decode_video(const uint8_t*, size_t, SampleFn, const void*, int64_t, Video*,
                  std::string* why, MediaLease*, const VideoLimits*) {
     return no_decoder(why);
 }
-int decode_restoration_clip(const uint8_t*, size_t, int, int, int64_t, std::vector<Frame>*,
-                            int*, int*, std::string* why, std::shared_ptr<AacTrack>*) { return no_decoder(why); }
+int open_restoration_clip(std::vector<uint8_t>, int, int, int64_t, std::unique_ptr<FrameSource>*,
+                          int*, int*, std::string* why, std::shared_ptr<AacTrack>*) { return no_decoder(why); }
 int h264_roundtrip(const Frame&, int32_t, Frame*, std::string* why) { return no_decoder(why); }
 bool h264_roundtrip_available() { return false; }
 int decode_audio(const uint8_t*, size_t, int32_t, int64_t, std::vector<float>*,
@@ -249,11 +249,11 @@ namespace {
  * concat script, an image-sequence pattern) would let a request make the server open a path of
  * its choosing. The empty protocol whitelist also stops these from opening anything. */
 constexpr const char* kFormats =
-    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,flv,ogg,gif,apng,image2pipe,png_pipe,"
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,ogg,gif,apng,image2pipe,png_pipe,"
     "jpeg_pipe,jpegls_pipe,jpegxl_pipe,webp_pipe,bmp_pipe,tiff_pipe,qoi_pipe,pgm_pipe,ppm_pipe,"
     "pbm_pipe,pam_pipe,gif_pipe,avif,heif";
 
-/* Image-only subset (no mpegts, avi, flv, ogg, matroska, webm): keeps valid JPEGs with
+/* Image-only subset (no mpegts, avi, ogg, matroska, webm): keeps valid JPEGs with
  * incidental 0x47 bytes at 188-byte intervals from being misprobed as MPEG-TS. */
 constexpr const char* kImageFormats =
     "mov,mp4,m4a,3gp,3g2,mj2,gif,apng,image2pipe,png_pipe,jpeg_pipe,jpegls_pipe,jpegxl_pipe,"
@@ -369,6 +369,36 @@ std::string averr(int e) {
     return b;
 }
 
+/* Open a demuxer over an in-memory buffer with format whitelist and empty protocol whitelist. */
+int open_mem_format(MemIO* io, AVIOContext** avio, AVFormatContext** fmt, const uint8_t* data,
+                    size_t n, const char* formats, const AVInputFormat* hint, const char* bad_msg,
+                    std::string* why) {
+    io->p = data;
+    io->n = n;
+    io->at = 0;
+    constexpr int kBuf = 64 * 1024;
+    uint8_t* buf = static_cast<uint8_t*>(av_malloc(kBuf));
+    if (!buf) { *why = "out of memory"; return RAD_E_NOMEM; }
+    *avio = avio_alloc_context(buf, kBuf, 0, io, mem_read, nullptr, mem_seek);
+    if (!*avio) { av_free(buf); *why = "out of memory"; return RAD_E_NOMEM; }
+    *fmt = avformat_alloc_context();
+    if (!*fmt) { *why = "out of memory"; return RAD_E_NOMEM; }
+    (*fmt)->pb = *avio;
+    (*fmt)->flags |= AVFMT_FLAG_CUSTOM_IO;
+    (*fmt)->max_streams = 64;
+    AVDictionary* opts = nullptr;
+    av_dict_set(&opts, "format_whitelist", formats, 0);
+    av_dict_set(&opts, "protocol_whitelist", "", 0);
+    const int e = avformat_open_input(fmt, nullptr, hint, &opts);
+    av_dict_free(&opts);
+    if (e < 0) {
+        *fmt = nullptr;   /* freed by a failed open */
+        *why = std::string(bad_msg) + " (" + averr(e) + ")";
+        return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+
 /* One opened input over a memory buffer: the demuxer, its best video stream and a decoder for it.
  * Every libav object is released in the destructor, so an early return anywhere leaks nothing. */
 struct Input {
@@ -400,47 +430,43 @@ struct Input {
         /* Brilliance: no JPEG XL decoder in this FFmpeg (media.h). */
         if (is_jpeg_xl(data, n)) { *why = kJpegXlRefusal; return RAD_E_UNSUPPORTED; }
 #endif
-        io.p = data; io.n = n; io.at = 0;
-        constexpr int kBuf = 64 * 1024;
-        uint8_t* buf = static_cast<uint8_t*>(av_malloc(kBuf));
-        if (!buf) { *why = "out of memory"; return RAD_E_NOMEM; }
-        avio = avio_alloc_context(buf, kBuf, 0, &io, mem_read, nullptr, mem_seek);
-        if (!avio) { av_free(buf); *why = "out of memory"; return RAD_E_NOMEM; }
-        fmt = avformat_alloc_context();
-        if (!fmt) { *why = "out of memory"; return RAD_E_NOMEM; }
-        fmt->pb = avio;
-        fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
-        AVDictionary* opts = nullptr;
-        av_dict_set(&opts, "format_whitelist", image_only ? kImageFormats : kFormats, 0);
-        av_dict_set(&opts, "protocol_whitelist", "", 0);
         const AVInputFormat* hint = image_only ? jpeg_format_hint(data, n) : nullptr;
-        int e = avformat_open_input(&fmt, nullptr, hint, &opts);
-        av_dict_free(&opts);
-        if (e < 0) {
-            fmt = nullptr;   /* freed by a failed open */
-            *why = "not a recognised image or video format (" + averr(e) + ")";
-            return RAD_E_INVAL;
-        }
+        RAD_TRY(open_mem_format(&io, &avio, &fmt, data, n, image_only ? kImageFormats : kFormats,
+                                hint, "not a recognised image or video format", why));
+        int e = 0;
         still = want_decoder && still_size(fmt->iformat, data, n, &still_w, &still_h);
         if (!still) {
             const int64_t probe_cost = media_probe_cost(max_pixels);
             if (held->bytes() < probe_cost) RAD_TRY(media_budget().resize(held, probe_cost, why));
+            /* Header-based containers must declare streams up front; lock max_streams to the
+             * header count so probing cannot dynamically add uncapped streams. Headerless
+             * containers (AVFMTCTX_NOHEADER, e.g., late-PMT MPEG-TS) discover streams during
+             * avformat_find_stream_info under the 64-stream ceiling set in open_mem_format. */
+            const bool no_header = (fmt->ctx_flags & AVFMTCTX_NOHEADER) != 0;
+            if (!no_header) {
+                if (fmt->nb_streams == 0) {
+                    *why = "the media declares no streams in its header";
+                    return RAD_E_INVAL;
+                }
+                fmt->max_streams = (int)fmt->nb_streams;
+            }
             /* Bound the internal decoder avformat_find_stream_info opens so decompression bombs
              * in non-PNG/JPEG formats (APNG, GIF, WebP, TIFF, MP4, WebM) cannot allocate GiBs
              * before max_pixels is enforced, and keep probing single-threaded (avoiding
              * FF_THREAD_FRAME teardown races on short or fuzzed streams). */
-            std::vector<AVDictionary*> sopts;
-            if (fmt->nb_streams > 0) {
-                sopts.assign(fmt->nb_streams, nullptr);
-                const std::string mp = max_pixels > 0 ? std::to_string(max_pixels) : std::string();
-                for (unsigned i = 0; i < fmt->nb_streams; ++i) {
-                    if (!mp.empty()) av_dict_set(&sopts[i], "max_pixels", mp.c_str(), 0);
-                    av_dict_set(&sopts[i], "threads", "1", 0);
-                }
+            std::vector<AVDictionary*> sopts(fmt->nb_streams, nullptr);
+            const std::string mp = max_pixels > 0 ? std::to_string(max_pixels) : std::string();
+            for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+                if (!mp.empty()) av_dict_set(&sopts[i], "max_pixels", mp.c_str(), 0);
+                av_dict_set(&sopts[i], "threads", "1", 0);
             }
             e = avformat_find_stream_info(fmt, sopts.empty() ? nullptr : sopts.data());
             for (AVDictionary* d : sopts) av_dict_free(&d);
             if (e < 0) { *why = "could not read the stream headers (" + averr(e) + ")"; return RAD_E_INVAL; }
+            if (fmt->nb_streams == 0) {
+                *why = "the media holds no streams";
+                return RAD_E_INVAL;
+            }
         }
         const AVCodec* codec = nullptr;
         stream = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
@@ -465,6 +491,22 @@ struct Input {
     }
 };
 
+/* Reusable colour-conversion state across video frames: caches the SwsContext, colorspace setup,
+ * and padded FFmpeg-owned destination AVFrame (av_frame_get_buffer pads every line and tail for
+ * swscale SIMD stores). */
+struct SwsScratch {
+    SwsContext*   sws = nullptr;
+    AVFrame*      dst = nullptr;
+    int           w = 0, h = 0;
+    AVPixelFormat src = AV_PIX_FMT_NONE, dst_fmt = AV_PIX_FMT_NONE;
+    int           cs = -1, src_full = -1;
+
+    ~SwsScratch() {
+        av_frame_free(&dst);
+        sws_freeContext(sws);
+    }
+};
+
 /* One decoded frame to packed `fmt` (RGB24 or RGBA, `ch` bytes a pixel) at its own size, rows
  * tight. The YUV coefficients and range are the frame's own, so a BT.709 video and a full-range
  * JPEG keep the colours they were encoded with.
@@ -473,62 +515,97 @@ struct Input {
  * (`to_ndarray(format="rgb24")`), which converts with plain SWS_BILINEAR. The flags decide chroma
  * upsampling, which can differ by up to 70 levels at a sharp colour edge; with these flags every
  * patch lands within one level of the reference. */
-int to_packed(const AVFrame* f, SwsContext** sws, AVPixelFormat fmt, size_t ch,
+int to_packed(const AVFrame* f, SwsScratch* sc, AVPixelFormat fmt, size_t ch,
               std::vector<uint8_t>* out, std::string* why) {
     const AVPixelFormat src = (AVPixelFormat)f->format;
-    *sws = sws_getCachedContext(*sws, f->width, f->height, src, f->width, f->height, fmt,
-                                SWS_BILINEAR, nullptr, nullptr, nullptr);
-    if (!*sws) { *why = "no colour conversion from this pixel format"; return RAD_E_UNSUPPORTED; }
+    const size_t row = (size_t)f->width * ch;
+    const int64_t abs_ls = f->linesize[0] < 0 ? -(int64_t)f->linesize[0] : (int64_t)f->linesize[0];
+    /* Same packed RGB/RGBA format needs no swscale pass; copy rows directly (ptrdiff_t stride
+     * preserves negative-linesize bottom-up frames). */
+    if (src == fmt && f->data[0] && f->width > 0 && f->height > 0 && abs_ls >= (int64_t)row) {
+        out->resize(row * (size_t)f->height);
+        for (int y = 0; y < f->height; ++y)
+            std::memcpy(out->data() + (size_t)y * row,
+                        f->data[0] + (ptrdiff_t)y * f->linesize[0], row);
+        return RAD_OK;
+    }
+    const bool changed = !sc->sws || sc->w != f->width || sc->h != f->height ||
+                         sc->src != src || sc->dst_fmt != fmt;
+    if (changed) {
+        sc->sws = sws_getCachedContext(sc->sws, f->width, f->height, src, f->width, f->height, fmt,
+                                       SWS_BILINEAR, nullptr, nullptr, nullptr);
+        if (!sc->sws) {
+            sc->w = sc->h = 0;
+            sc->src = sc->dst_fmt = AV_PIX_FMT_NONE;
+            sc->cs = sc->src_full = -1;
+            *why = "no colour conversion from this pixel format";
+            return RAD_E_UNSUPPORTED;
+        }
+        sc->w = f->width;
+        sc->h = f->height;
+        sc->src = src;
+        sc->dst_fmt = fmt;
+        sc->cs = -1;
+        sc->src_full = -1;
+    }
     int cs = f->colorspace;
     if (cs == AVCOL_SPC_UNSPECIFIED || cs == AVCOL_SPC_RGB) cs = AVCOL_SPC_BT470BG;
     const int src_full = f->color_range == AVCOL_RANGE_JPEG ||
                          src == AV_PIX_FMT_YUVJ420P || src == AV_PIX_FMT_YUVJ422P ||
                          src == AV_PIX_FMT_YUVJ444P || src == AV_PIX_FMT_YUVJ440P;
-    sws_setColorspaceDetails(*sws, sws_getCoefficients(cs), src_full,
-                             sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
+    if (sc->cs != cs || sc->src_full != src_full) {
+        sws_setColorspaceDetails(sc->sws, sws_getCoefficients(cs), src_full,
+                                 sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
+        sc->cs = cs;
+        sc->src_full = src_full;
+    }
     /* Convert into an FFmpeg-allocated frame, then copy the rows out. The scaler's SIMD paths
      * store whole vectors and overrun a tight row (a 4:2:0 or 4:2:2 picture 1788 wide writes
      * 12 bytes past 1788 x 3), which corrupts the heap in a buffer of exactly w x h x 3.
      * av_frame_get_buffer pads every line and the end as the scaler expects. */
-    AVFrame* dst = av_frame_alloc();
-    if (!dst) { *why = "out of memory"; return RAD_E_NOMEM; }
-    dst->format = fmt;
-    dst->width = f->width;
-    dst->height = f->height;
-    if (av_frame_get_buffer(dst, 0) < 0) {
-        av_frame_free(&dst);
-        *why = "out of memory";
-        return RAD_E_NOMEM;
+    if (!sc->dst || sc->dst->width != f->width || sc->dst->height != f->height ||
+        sc->dst->format != fmt) {
+        av_frame_free(&sc->dst);
+        sc->dst = av_frame_alloc();
+        if (!sc->dst) { *why = "out of memory"; return RAD_E_NOMEM; }
+        sc->dst->format = fmt;
+        sc->dst->width = f->width;
+        sc->dst->height = f->height;
+        if (av_frame_get_buffer(sc->dst, 0) < 0) {
+            av_frame_free(&sc->dst);
+            *why = "out of memory";
+            return RAD_E_NOMEM;
+        }
     }
-    const int e = sws_scale(*sws, f->data, f->linesize, 0, f->height, dst->data, dst->linesize);
+    const int e = sws_scale(sc->sws, f->data, f->linesize, 0, f->height,
+                            sc->dst->data, sc->dst->linesize);
     if (e != f->height) {
-        av_frame_free(&dst);
         *why = "colour conversion failed";
         return RAD_E_INVAL;
     }
-    const size_t row = (size_t)f->width * ch;
     out->resize(row * (size_t)f->height);
     for (int y = 0; y < f->height; ++y)
-        std::memcpy(out->data() + (size_t)y * row, dst->data[0] + (ptrdiff_t)y * dst->linesize[0],
-                    row);
-    av_frame_free(&dst);
+        std::memcpy(out->data() + (size_t)y * row,
+                    sc->dst->data[0] + (ptrdiff_t)y * sc->dst->linesize[0], row);
     return RAD_OK;
 }
 
-int to_rgb(const AVFrame* f, SwsContext** sws, Frame* out, std::string* why) {
+int to_rgb(const AVFrame* f, SwsScratch* sc, Frame* out, std::string* why) {
     out->w = f->width;
     out->h = f->height;
-    return to_packed(f, sws, AV_PIX_FMT_RGB24, 3, &out->rgb, why);
+    return to_packed(f, sc, AV_PIX_FMT_RGB24, 3, &out->rgb, why);
 }
 
 /* As to_rgb, to packed RGBA, for a picture whose alpha is kept. */
-int to_rgba(const AVFrame* f, SwsContext** sws, FrameRGBA* out, std::string* why) {
+int to_rgba(const AVFrame* f, SwsScratch* sc, FrameRGBA* out, std::string* why) {
     out->w = f->width;
     out->h = f->height;
-    return to_packed(f, sws, AV_PIX_FMT_RGBA, 4, &out->rgba, why);
+    return to_packed(f, sc, AV_PIX_FMT_RGBA, 4, &out->rgba, why);
 }
 
 constexpr int kMaxAacPackets = 4096;
+constexpr int64_t kMaxVideoPackets = 2000000;
+constexpr int64_t kMaxDecodedFrames = 500000;
 
 int keep_aac_packet(AacTrack& track, AVPacket* pkt, std::string* why) {
     constexpr size_t max_bytes = 8 * 1024 * 1024;
@@ -539,26 +616,42 @@ int keep_aac_packet(AacTrack& track, AVPacket* pkt, std::string* why) {
     }
     const bool first = track.packets.empty();
     const auto expected = first ? pkt->pts : track.packets.back()->pts + track.packets.back()->duration;
+    bool has_skip_sd = false;
+    uint32_t sd_skip = 0, sd_discard = 0;
+    for (int i = 0; i < pkt->side_data_elems; ++i) {
+        const auto& sd = pkt->side_data[i];
+        if (sd.type != AV_PKT_DATA_SKIP_SAMPLES || sd.size != 10 || has_skip_sd) {
+            *why = "unsupported AAC packet side data or edit";
+            return RAD_E_INVAL;
+        }
+        has_skip_sd = true;
+        sd_skip = AV_RL32(sd.data);
+        sd_discard = AV_RL32(sd.data + 4);
+    }
     if ((first && expected != 0 && expected != -1024) || pkt->pts != expected || pkt->dts != expected ||
-        pkt->duration < 1 || pkt->duration > 1024 || expected > track.samples - pkt->duration ||
-        (pkt->duration != 1024 && expected + pkt->duration != track.samples) ||
+        pkt->duration < 1 || pkt->duration > 1024 ||
         (pkt->flags & AV_PKT_FLAG_CORRUPT) || ((pkt->flags & AV_PKT_FLAG_DISCARD) && expected >= 0)) {
         *why = "AAC requires contiguous sample timestamps with standard priming and end trim";
         return RAD_E_INVAL;
     }
-    for (int i = 0; i < pkt->side_data_elems; ++i) {
-        const auto& sd = pkt->side_data[i];
-        if (sd.type != AV_PKT_DATA_SKIP_SAMPLES || sd.size != 10 ||
-            AV_RL32(sd.data) != uint32_t(expected < 0 ? -expected : 0) ||
-            AV_RL32(sd.data + 4) != uint32_t(1024 - pkt->duration)) {
-            *why = "unsupported AAC packet side data or edit";
-            return RAD_E_INVAL;
-        }
+    const int64_t kept = (pkt->duration == 1024 && has_skip_sd && sd_discard > 0 && sd_discard < 1024 &&
+                          expected > track.samples - 1024)
+                             ? (1024 - int64_t(sd_discard))
+                             : pkt->duration;
+    if (kept < 1 || kept > 1024 || expected > track.samples - kept ||
+        (kept != 1024 && expected + kept != track.samples)) {
+        *why = "AAC requires contiguous sample timestamps with standard priming and end trim";
+        return RAD_E_INVAL;
+    }
+    if (has_skip_sd && (sd_skip != uint32_t(expected < 0 ? -expected : 0) || sd_discard != uint32_t(1024 - kept))) {
+        *why = "unsupported AAC packet side data or edit";
+        return RAD_E_INVAL;
     }
     auto* saved = av_packet_alloc();
     if (!saved) return RAD_E_NOMEM;
     track.bytes += pkt->size;
     av_packet_move_ref(saved, pkt);
+    saved->duration = kept;
     track.packets.push_back(saved);
     return RAD_OK;
 }
@@ -586,17 +679,21 @@ int decode_frames(Input& in, Keep&& keep, std::string* why, VideoWork* work,
         return RAD_E_NOMEM;
     }
     int64_t idx = 0;
+    int64_t pkts = 0;
     int st = RAD_OK;
     bool done = false, flushing = false;
     bool pending_pkt = false;
+    bool pending_flush = false;
     while (!done && st >= 0) {
         if (!flushing) {
             int r = 0;
-            if (!pending_pkt) r = av_read_frame(in.fmt, pkt);
-            if (!pending_pkt && r >= 0 && (st = work->packet(why)) < 0) break;
-            if (!pending_pkt && r == AVERROR_EOF) {
+            if (!pending_pkt && !pending_flush) r = av_read_frame(in.fmt, pkt);
+            if (pending_flush || (!pending_pkt && r == AVERROR_EOF)) {
                 const int s = avcodec_send_packet(in.dec, nullptr);
-                if (s != AVERROR(EAGAIN)) {
+                if (s == AVERROR(EAGAIN)) {
+                    pending_flush = true;
+                } else {
+                    pending_flush = false;
                     flushing = true;
                     if (s < 0 && s != AVERROR_EOF) {
                         *why = "decoding failed (" + averr(s) + ")";
@@ -609,14 +706,27 @@ int decode_frames(Input& in, Keep&& keep, std::string* why, VideoWork* work,
                 st = RAD_E_INVAL;
                 break;
             } else {
+                if (!pending_pkt && (st = work->packet(why)) < 0) break;
+                if (!pending_pkt && ++pkts > kMaxVideoPackets) {
+                    av_packet_unref(pkt);
+                    *why = "the media exceeds the server's packet limit";
+                    st = RAD_E_INVAL;
+                    break;
+                }
                 if (!pending_pkt && pkt->stream_index != in.stream) {
-                    if (audio) st = keep_aac_packet(*audio, pkt, why);
+                    if (audio && pkt->stream_index == audio->index)
+                        st = keep_aac_packet(*audio, pkt, why);
                     av_packet_unref(pkt);
                     continue;
                 }
                 if (!pending_pkt && pkt->size == 0) {
                     av_packet_unref(pkt);
                     if (!last->buf[0]) continue;
+                    if (idx >= kMaxDecodedFrames) {
+                        *why = "the media exceeds the server's frame limit";
+                        st = RAD_E_INVAL;
+                        break;
+                    }
                     const int k = keep(idx++, last);
                     if (k < 0) { st = k; break; }
                     if (k > 0) done = true;
@@ -637,15 +747,27 @@ int decode_frames(Input& in, Keep&& keep, std::string* why, VideoWork* work,
                 }
             }
         }
+        int64_t drained = 0;
         for (;;) {
             const int r = avcodec_receive_frame(in.dec, frm);
             if (r == AVERROR(EAGAIN)) {
                 if (flushing) done = true;
+                else if ((pending_pkt || pending_flush) && drained == 0) {
+                    *why = "decoding stalled on malformed input";
+                    st = RAD_E_INVAL;
+                }
                 break;
             }
             if (r == AVERROR_EOF) { done = true; break; }
             if (r < 0) {
                 *why = "decoding failed (" + averr(r) + ")";
+                st = RAD_E_INVAL;
+                break;
+            }
+            ++drained;
+            if (idx >= kMaxDecodedFrames) {
+                av_frame_unref(frm);
+                *why = "the media exceeds the server's frame limit";
                 st = RAD_E_INVAL;
                 break;
             }
@@ -673,6 +795,7 @@ int decode_image_impl(const uint8_t* data, size_t n, int64_t max_pixels, Out* ou
                       std::string* why, MediaLease* lease, ConvertFn&& convert) {
     std::string w;
     if (!why) why = &w;
+    if (!out) { *why = "null output buffer"; return RAD_E_INVAL; }
     if (!data || n == 0) { *why = "empty"; return RAD_E_INVAL; }
     MediaLease held;   /* Brilliance: released last, after every decoder object below */
     RAD_TRY(media_budget().acquire(kOpenCost, kImageSlots, &held, why));
@@ -694,7 +817,7 @@ int decode_image_impl(const uint8_t* data, size_t n, int64_t max_pixels, Out* ou
     int64_t charged = media_image_cost(hw, hh);
     RAD_TRY(media_budget().resize(&held, charged, why));
     VideoWork work;
-    SwsContext* sws = nullptr;
+    SwsScratch sws;
     bool got = false;
     const int s = decode_frames(in, [&](int64_t, const AVFrame* f) -> int {
         /* Re-check the decoded frame against the cap: the bitstream, not the header, decides
@@ -710,7 +833,6 @@ int decode_image_impl(const uint8_t* data, size_t n, int64_t max_pixels, Out* ou
         got = true;
         return 1;
     }, why, &work);
-    sws_freeContext(sws);
     if (s < 0) return s;
     if (!got) { *why = "the image decoded to no frame"; return RAD_E_INVAL; }
     if (lease) *lease = std::move(held);
@@ -799,26 +921,33 @@ int encode_image(const uint8_t* px, int32_t w, int32_t h, int32_t ch, const std:
         if (av_frame_get_buffer(fr, 0) < 0) { fail("out of memory", RAD_E_NOMEM); break; }
         const AVPixelFormat src = ch == 4 ? AV_PIX_FMT_RGBA : ch == 1 ? AV_PIX_FMT_GRAY8
                                                                         : AV_PIX_FMT_RGB24;
-        sws = sws_getContext(w, h, src, w, h, pf, SWS_BILINEAR | SWS_ACCURATE_RND, nullptr,
-                             nullptr, nullptr);
-        if (!sws) { fail("no colour conversion to the encoder's format", RAD_E_UNSUPPORTED); break; }
-        if (format == "jpeg")
-            sws_setColorspaceDetails(sws, sws_getCoefficients(SWS_CS_DEFAULT), 1,
-                                     sws_getCoefficients(SWS_CS_ITU601), 1, 0, 1 << 16, 1 << 16);
-        AVFrame* sfr = av_frame_alloc();
-        if (!sfr) { fail("out of memory", RAD_E_NOMEM); break; }
-        sfr->format = src;
-        sfr->width = w;
-        sfr->height = h;
-        if (av_frame_get_buffer(sfr, 0) < 0) { av_frame_free(&sfr); fail("out of memory", RAD_E_NOMEM); break; }
         const size_t row_bytes = (size_t)w * (size_t)ch;
-        for (int y = 0; y < h; ++y)
-            std::memcpy(sfr->data[0] + (size_t)y * (size_t)sfr->linesize[0], px + (size_t)y * row_bytes, row_bytes);
-        const int scaled = sws_scale(sws, sfr->data, sfr->linesize, 0, h, fr->data, fr->linesize);
-        av_frame_free(&sfr);
-        if (scaled != h) {
-            fail("colour conversion failed", RAD_E_INVAL);
-            break;
+        if (src == pf) {
+            for (int y = 0; y < h; ++y)
+                std::memcpy(fr->data[0] + (ptrdiff_t)y * fr->linesize[0],
+                            px + (size_t)y * row_bytes, row_bytes);
+        } else {
+            sws = sws_getContext(w, h, src, w, h, pf, SWS_BILINEAR | SWS_ACCURATE_RND, nullptr,
+                                 nullptr, nullptr);
+            if (!sws) { fail("no colour conversion to the encoder's format", RAD_E_UNSUPPORTED); break; }
+            if (format == "jpeg")
+                sws_setColorspaceDetails(sws, sws_getCoefficients(SWS_CS_DEFAULT), 1,
+                                         sws_getCoefficients(SWS_CS_ITU601), 1, 0, 1 << 16, 1 << 16);
+            AVFrame* sfr = av_frame_alloc();
+            if (!sfr) { fail("out of memory", RAD_E_NOMEM); break; }
+            sfr->format = src;
+            sfr->width = w;
+            sfr->height = h;
+            if (av_frame_get_buffer(sfr, 0) < 0) { av_frame_free(&sfr); fail("out of memory", RAD_E_NOMEM); break; }
+            for (int y = 0; y < h; ++y)
+                std::memcpy(sfr->data[0] + (ptrdiff_t)y * sfr->linesize[0],
+                            px + (size_t)y * row_bytes, row_bytes);
+            const int scaled = sws_scale(sws, sfr->data, sfr->linesize, 0, h, fr->data, fr->linesize);
+            av_frame_free(&sfr);
+            if (scaled != h) {
+                fail("colour conversion failed", RAD_E_INVAL);
+                break;
+            }
         }
         fr->pts = 0;
         r = avcodec_send_frame(cx, fr);
@@ -846,6 +975,7 @@ int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* use
                  const VideoLimits* limits) {
     std::string w;
     if (!why) why = &w;
+    if (!out || !sample) { *why = "null output buffer or frame sampler"; return RAD_E_INVAL; }
     if (!data || n == 0) { *why = "empty"; return RAD_E_INVAL; }
     /* Brilliance: the share of the media budget this decode holds (media_budget.h) and the work it
      * may do (video_work.h), across both passes below. */
@@ -875,6 +1005,10 @@ int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* use
             while (s >= 0 && av_read_frame(probe.fmt, pkt) >= 0) {
                 s = work.packet(why);
                 if (s >= 0 && pkt->stream_index == probe.stream) s = work.counted(++c, why);
+                if (s >= 0 && (work.packets() > kMaxVideoPackets || c > kMaxDecodedFrames)) {
+                    *why = "the video exceeds the server's packet or frame limit";
+                    s = RAD_E_INVAL;
+                }
                 av_packet_unref(pkt);
             }
             av_packet_free(&pkt);
@@ -921,7 +1055,7 @@ int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* use
 
     Input in;
     RAD_TRY(in.open(data, n, true, why, max_pixels, &held));
-    SwsContext* sws = nullptr;
+    SwsScratch sws;
     const int s = decode_frames(in, [&](int64_t i, const AVFrame* f) -> int {
         if (f->width <= 0 || f->height <= 0 || f->width > kMaxSourceSide ||
             f->height > kMaxSourceSide || (int64_t)f->width * f->height > max_pixels) {
@@ -933,21 +1067,112 @@ int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* use
         return kept.take(i, f->width, f->height,
                          [&](Frame* to, std::string* y) { return to_rgb(f, &sws, to, y); }, why);
     }, why, &work);
-    sws_freeContext(sws);
     if (s < 0) return s;
     RAD_TRY(kept.finish(why));
     if (lease) *lease = std::move(held);
     return RAD_OK;
 }
 
-int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int max_side,
-                            int64_t decoder_pixel_limit, std::vector<Frame>* frames,
-                            int* fps_num, int* fps_den, std::string* why, std::shared_ptr<AacTrack>* audio) {
+namespace {
+
+/* The frames of a clip open_restoration_clip has checked. */
+class ClipReader final : public FrameSource {
+public:
+    ClipReader(std::vector<uint8_t> data, int64_t max_pixels, MediaLease held)
+        : held_(std::move(held)), data_(std::move(data)), max_pixels_(max_pixels) {}
+    ~ClipReader() override {
+        av_packet_free(&pkt_);
+        av_frame_free(&frame_);
+        av_frame_free(&last_);
+    }
+    int rewind(std::string* why) override {
+        std::string w_buf;
+        if (!why) why = &w_buf;
+        if (!pkt_) pkt_ = av_packet_alloc();
+        if (!frame_) frame_ = av_frame_alloc();
+        if (!last_) last_ = av_frame_alloc();
+        if (!pkt_ || !frame_ || !last_) { *why = "out of memory"; return RAD_E_NOMEM; }
+        av_frame_unref(last_);
+        work_ = VideoWork{};
+        return in_.emplace().open(data_.data(), data_.size(), true, why, max_pixels_, &held_);
+    }
+    int next(Frame* out, std::string* why) override {
+        std::string w_buf;
+        if (!why) why = &w_buf;
+        for (;;) {
+            int r = avcodec_receive_frame(in_->dec, frame_);
+            if (r >= 0) {
+                av_frame_unref(last_);
+                if (av_frame_ref(last_, frame_) < 0) {
+                    av_frame_unref(frame_);
+                    *why = "out of memory";
+                    return RAD_E_NOMEM;
+                }
+                const int status = convert(frame_, out, why);
+                av_frame_unref(frame_);
+                return status;
+            }
+            if (r == AVERROR(EAGAIN)) {
+                /* An empty packet repeats the last decoded frame (matching decode_frames). */
+                for (;;) {
+                    av_packet_unref(pkt_);
+                    r = av_read_frame(in_->fmt, pkt_);
+                    if (r < 0) break;
+                    RAD_TRY(work_.packet(why));
+                    if (pkt_->stream_index != in_->stream) continue;
+                    if (pkt_->size == 0) {
+                        av_packet_unref(pkt_);
+                        if (!last_->buf[0]) continue;
+                        return convert(last_, out, why);
+                    }
+                    break;
+                }
+                if (r >= 0 || r == AVERROR_EOF) r = avcodec_send_packet(in_->dec, r < 0 ? nullptr : pkt_);
+                av_packet_unref(pkt_);
+                if (r >= 0) continue;
+            }
+            *why = "decoding failed (" + averr(r) + ")";
+            return RAD_E_INVAL;
+        }
+    }
+
+private:
+    int convert(const AVFrame* frame, Frame* out, std::string* why) {
+        if (frame->width != width || frame->height != height) {
+            *why = "restoration clip changed dimensions on replay";
+            return RAD_E_SHAPE;
+        }
+        RAD_TRY(work_.frame(width, height, why));
+        return to_rgb(frame, &sws_, out, why);
+    }
+    MediaLease           held_;  // Release after the decoder and conversion scratch.
+    VideoWork            work_;
+    std::vector<uint8_t> data_;
+    int64_t              max_pixels_;
+    std::optional<Input> in_;
+    AVPacket*            pkt_ = nullptr;
+    AVFrame*             frame_ = nullptr;
+    AVFrame*             last_ = nullptr;
+    SwsScratch           sws_;
+};
+
+}  /* namespace */
+
+int open_restoration_clip(std::vector<uint8_t> data, int max_frames, int max_side,
+                          int64_t decoder_pixel_limit, std::unique_ptr<FrameSource>* clip,
+                          int* fps_num, int* fps_den, std::string* why, std::shared_ptr<AacTrack>* audio) {
+    std::string w_buf;
+    if (!why) why = &w_buf;
+    if (data.empty() || !clip || !fps_num || !fps_den || max_frames <= 0 || max_side <= 0) {
+        *why = "empty or invalid restoration clip arguments";
+        return RAD_E_INVAL;
+    }
     MediaLease held;   /* Brilliance: media_budget.h */
     RAD_TRY(media_budget().acquire(kOpenCost, kVideoSlots, &held, why));
     VideoWork work;
-    Input in;
-    RAD_TRY(in.open(data, n, true, why, decoder_pixel_limit, &held));
+    std::optional<Input> probe;
+    Input& in = probe.emplace();
+    RAD_TRY(in.open(data.data(), data.size(), true, why, decoder_pixel_limit, &held));
     std::shared_ptr<AacTrack> track;
     if (in.fmt->nb_streams > 1) {
         if (!audio || in.fmt->nb_streams != 2) {
@@ -963,11 +1188,12 @@ int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int m
 #endif
         if (cp->codec_type != AVMEDIA_TYPE_AUDIO || cp->codec_id != AV_CODEC_ID_AAC || cp->profile != lc ||
             cp->codec_tag != MKTAG('m', 'p', '4', 'a') || cp->extradata_size < 2 || cp->extradata_size > 64 ||
-            (cp->extradata[0] >> 3) != 2 || (cp->extradata[1] & 4) || (cp->sample_rate != 48000 && cp->sample_rate != 44100) ||
+            (cp->extradata[0] >> 3) != 2 || (cp->extradata[1] & 4) ||
+            (cp->sample_rate != 48000 && cp->sample_rate != 44100 && cp->sample_rate != 32000) ||
             (cp->ch_layout.nb_channels != 1 && cp->ch_layout.nb_channels != 2) ||
             av_cmp_q(stream->time_base, {1, cp->sample_rate}) || stream->start_time != 0 ||
             stream->duration <= 0 || stream->nb_frames < 1 || stream->nb_frames > kMaxAacPackets) {
-            *why = "audio requires a bounded zero-based mono or stereo AAC-LC track at 44.1 or 48 kHz";
+            *why = "audio requires a bounded zero-based mono or stereo AAC-LC track at 32, 44.1 or 48 kHz";
             return RAD_E_INVAL;
         }
         track = std::make_shared<AacTrack>();
@@ -984,7 +1210,8 @@ int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int m
         *why = "source dimensions or frame count exceed the restoration model limit";
         return RAD_E_SHAPE;
     }
-    int64_t charged = media_video_cost(st->nb_frames > 0 ? st->nb_frames : max_frames, w, h);
+    // The streaming reader keeps one RGB output and the decoder's reference surfaces.
+    const int64_t charged = std::max(media_video_cost(1, w, h), media_probe_cost(decoder_pixel_limit));
     RAD_TRY(media_budget().resize(&held, charged, why));
     const auto rate = st->avg_frame_rate, tb = st->time_base;
     if (rate.num <= 0 || rate.den <= 0 || tb.num <= 0 || tb.den <= 0) {
@@ -1011,8 +1238,7 @@ int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int m
         *why = "display transforms are unsupported for video upscaling";
         return RAD_E_INVAL;
     }
-    SwsContext* sws = nullptr;
-    std::vector<Frame> decoded;
+    int decoded = 0;
     int64_t end = 0;
     bool last_duration_known = false;
     const int status = decode_frames(in, [&](int64_t i, const AVFrame* f) -> int {
@@ -1020,7 +1246,7 @@ int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int m
             *why = "video exceeds the frame limit or changes dimensions";
             return RAD_E_SHAPE;
         }
-        RAD_TRY(media_cover(&held, &charged, media_video_cost(i + 1, w, h), why));
+        RAD_TRY(work.frame(w, h, why));
         const int64_t next = av_rescale_q(i + 1, period, tb);
 #if LIBAVUTIL_VERSION_MAJOR >= 58
         const auto duration = f->duration;
@@ -1045,11 +1271,11 @@ int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int m
         }
         end = next;
         last_duration_known = duration > 0;
-        return to_rgb(f, &sws, &decoded.emplace_back(), why);
+        ++decoded;
+        return RAD_OK;
     }, why, &work, track.get());
-    sws_freeContext(sws);
     if (status < 0) return status;
-    if (decoded.empty() || (st->nb_frames > 0 && size_t(st->nb_frames) != decoded.size()) ||
+    if (!decoded || (st->nb_frames > 0 && st->nb_frames != decoded) ||
         (st->duration != AV_NOPTS_VALUE ? st->duration != end : !last_duration_known)) {
         *why = "source frame count or duration does not match a complete constant-rate clip";
         return RAD_E_INVAL;
@@ -1063,7 +1289,13 @@ int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int m
     if (audio) *audio = std::move(track);
     *fps_num = rate.num;
     *fps_den = rate.den;
-    *frames = std::move(decoded);
+    probe.reset();
+    auto reader = std::make_unique<ClipReader>(std::move(data), decoder_pixel_limit, std::move(held));
+    RAD_TRY(reader->rewind(why));
+    reader->width = w;
+    reader->height = h;
+    reader->frames = decoded;
+    *clip = std::move(reader);
     return RAD_OK;
 }
 
@@ -1094,44 +1326,43 @@ struct AudioIn {
     }
 
     int open(const uint8_t* data, size_t n, std::string* why) {
-        io.p = data; io.n = n; io.at = 0;
-        constexpr int kBuf = 64 * 1024;
-        uint8_t* buf = static_cast<uint8_t*>(av_malloc(kBuf));
-        if (!buf) { *why = "out of memory"; return RAD_E_NOMEM; }
-        avio = avio_alloc_context(buf, kBuf, 0, &io, mem_read, nullptr, mem_seek);
-        if (!avio) { av_free(buf); *why = "out of memory"; return RAD_E_NOMEM; }
-        fmt = avformat_alloc_context();
-        if (!fmt) { *why = "out of memory"; return RAD_E_NOMEM; }
-        fmt->pb = avio;
-        fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
-        AVDictionary* opts = nullptr;
-        av_dict_set(&opts, "format_whitelist", kAudioFormats, 0);
-        av_dict_set(&opts, "protocol_whitelist", "", 0);
-        int e = avformat_open_input(&fmt, nullptr, nullptr, &opts);
-        av_dict_free(&opts);
-        if (e < 0) {
-            fmt = nullptr;
-            *why = "not a recognised audio format (" + averr(e) + ")";
-            return RAD_E_INVAL;
+        RAD_TRY(open_mem_format(&io, &avio, &fmt, data, n, kAudioFormats, nullptr,
+                                "not a recognised audio format", why));
+        int e = 0;
+        const bool no_header = (fmt->ctx_flags & AVFMTCTX_NOHEADER) != 0;
+        if (!no_header) {
+            if (fmt->nb_streams == 0) {
+                *why = "the audio media declares no streams in its header";
+                return RAD_E_INVAL;
+            }
+            fmt->max_streams = (int)fmt->nb_streams;
         }
         /* Discard non-audio tracks and keep stream probing single-threaded with a minimal pixel
          * cap so a multimedia container (MP4/MKV/WebM) carrying a huge or fuzzed video track
          * cannot trigger an OOM bomb or FF_THREAD_FRAME teardown deadlock on audio endpoints. */
-        std::vector<AVDictionary*> sopts;
-        if (fmt->nb_streams > 0) {
-            sopts.assign(fmt->nb_streams, nullptr);
-            for (unsigned i = 0; i < fmt->nb_streams; ++i) {
-                if (!fmt->streams[i]->codecpar ||
-                    fmt->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
-                    fmt->streams[i]->discard = AVDISCARD_ALL;
-                    av_dict_set(&sopts[i], "max_pixels", "1", 0);
-                }
-                av_dict_set(&sopts[i], "threads", "1", 0);
+        std::vector<AVDictionary*> sopts(fmt->nb_streams, nullptr);
+        for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+            if (!fmt->streams[i]->codecpar ||
+                fmt->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
+                fmt->streams[i]->discard = AVDISCARD_ALL;
+                av_dict_set(&sopts[i], "max_pixels", "1", 0);
             }
+            av_dict_set(&sopts[i], "threads", "1", 0);
         }
         e = avformat_find_stream_info(fmt, sopts.empty() ? nullptr : sopts.data());
         for (AVDictionary* d : sopts) av_dict_free(&d);
         if (e < 0) { *why = "could not read the stream headers (" + averr(e) + ")"; return RAD_E_INVAL; }
+        if (fmt->nb_streams == 0) {
+            *why = "the audio media holds no streams";
+            return RAD_E_INVAL;
+        }
+        if (no_header) {
+            for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+                if (!fmt->streams[i]->codecpar ||
+                    fmt->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
+                    fmt->streams[i]->discard = AVDISCARD_ALL;
+            }
+        }
         const AVCodec* codec = nullptr;
         stream = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
         if (stream < 0 || !codec) { *why = "no sound in it: the media holds no audio stream"; return RAD_E_INVAL; }
@@ -1152,8 +1383,13 @@ int decode_audio(const uint8_t* data, size_t n, int32_t rate, int64_t max_sample
                  std::vector<float>* out, std::string* why, int32_t out_channels) {
     std::string w;
     if (!why) why = &w;
+    if (!out) { *why = "null output buffer"; return RAD_E_INVAL; }
     out->clear();
-    if (rate <= 0 || max_samples <= 0) { *why = "no sample rate or length to decode to"; return RAD_E_INVAL; }
+    if (!data || n == 0) { *why = "empty"; return RAD_E_INVAL; }
+    if (rate <= 0 || max_samples <= 0 || out_channels <= 0 || out_channels > 64) {
+        *why = "no sample rate, channel count, or length to decode to";
+        return RAD_E_INVAL;
+    }
     MediaLease held;   /* Brilliance: media_budget.h */
     RAD_TRY(media_budget().acquire(kOpenCost, kAudioSlots, &held, why));
     VideoWork work;
@@ -1193,7 +1429,9 @@ int decode_audio(const uint8_t* data, size_t n, int32_t rate, int64_t max_sample
     int e = swr_alloc_set_opts2(&in.swr, &layout, AV_SAMPLE_FMT_FLT, rate, &layout,
                                 (AVSampleFormat)dec->sample_fmt, dec->sample_rate, 0, nullptr);
     av_channel_layout_uninit(&layout);
-    if (e < 0 || !in.swr || swr_init(in.swr) < 0) {
+    if (e >= 0 && !in.swr) e = AVERROR(ENOMEM);
+    if (e >= 0) e = swr_init(in.swr);
+    if (e < 0) {
         *why = "no resampler for this audio (" + averr(e) + ")";
         return RAD_E_UNSUPPORTED;
     }
@@ -1245,14 +1483,26 @@ int decode_audio(const uint8_t* data, size_t n, int32_t rate, int64_t max_sample
         *why = "out of memory";
         return RAD_E_NOMEM;
     }
+    constexpr int64_t kMaxAudioPackets = 2000000;
+    constexpr int64_t kMaxZeroSampleFrames = 4096;
     int st = RAD_OK;
+    int64_t pkts = 0, zero_frames = 0;
     bool done = false, pending_pkt = false;
     while (!done && frames() < max_samples) {
         if (!pending_pkt) {
             e = av_read_frame(in.fmt, pkt);
-            if (e < 0) {
+            if (e == AVERROR_EOF) {
                 avcodec_send_packet(dec, nullptr);   /* drain */
                 done = true;
+            } else if (e < 0) {
+                *why = "demuxing failed (" + averr(e) + ")";
+                st = RAD_E_INVAL;
+                break;
+            } else if (++pkts > kMaxAudioPackets) {
+                av_packet_unref(pkt);
+                *why = "the audio media exceeds the server's packet limit";
+                st = RAD_E_INVAL;
+                break;
             } else if ((st = work.packet(why)) < 0) {
                 break;
             }
@@ -1272,7 +1522,9 @@ int decode_audio(const uint8_t* data, size_t n, int32_t rate, int64_t max_sample
                 if (e < 0) { *why = "the audio would not decode (" + averr(e) + ")"; st = RAD_E_INVAL; break; }
             }
         }
+        int64_t drained = 0;
         while ((e = avcodec_receive_frame(dec, f)) >= 0) {
+            ++drained;
             const int f_ch = f->ch_layout.nb_channels > 0 ? f->ch_layout.nb_channels : 1;
             if (f->format != dec->sample_fmt || f_ch != channels ||
                 (f->sample_rate > 0 && f->sample_rate != dec->sample_rate)) {
@@ -1281,6 +1533,16 @@ int decode_audio(const uint8_t* data, size_t n, int32_t rate, int64_t max_sample
                 av_frame_unref(f);
                 break;
             }
+            if (f->nb_samples <= 0) {
+                av_frame_unref(f);
+                if (++zero_frames > kMaxZeroSampleFrames) {
+                    *why = "the audio stream produced too many empty frames";
+                    st = RAD_E_INVAL;
+                    break;
+                }
+                continue;
+            }
+            zero_frames = 0;
             if ((st = take(const_cast<const uint8_t**>(f->extended_data), f->nb_samples)) < 0) {
                 av_frame_unref(f);
                 break;
@@ -1288,6 +1550,11 @@ int decode_audio(const uint8_t* data, size_t n, int32_t rate, int64_t max_sample
             av_frame_unref(f);
         }
         if (st < 0) break;
+        if (e == AVERROR(EAGAIN) && pending_pkt && drained == 0) {
+            *why = "audio decoding stalled on malformed input";
+            st = RAD_E_INVAL;
+            break;
+        }
         if (e != AVERROR(EAGAIN) && e != AVERROR_EOF) { *why = "the audio would not decode (" + averr(e) + ")"; st = RAD_E_INVAL; break; }
     }
     /* Flush what the resampler still holds. */
@@ -1548,9 +1815,8 @@ int h264_roundtrip(const Frame& in, int32_t crf, Frame* out, std::string* why) {
         if (st == RAD_OK) avcodec_send_packet(dc, nullptr);
         while (st == RAD_OK && (e = avcodec_receive_frame(dc, dec)) >= 0) {
             if (!got) {
-                SwsContext* back = nullptr;
+                SwsScratch back;
                 st = to_rgb(dec, &back, out, why);
-                sws_freeContext(back);
                 got = st == RAD_OK;
                 if (got && (out->w != W || out->h != H)) {
                     if (out->w < W || out->h < H) {

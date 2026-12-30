@@ -14,6 +14,10 @@
 
 #include "rad_core.h"
 #include "diag/diag.h"
+#if defined(_WIN32)
+#include "fleet/config.h"
+#include "os/provider_home.h"
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -188,6 +192,7 @@ TEST(allow_host_repeats_and_refuses_the_empty_name) {
 /* --keep-token repeats, and an empty one is refused: it names no token. */
 TEST(keep_token_repeats_and_refuses_the_empty_token) {
     CHECK_EQ(parse_fresh({ "--keep-token", "" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--grammar-mask-mib", "0" }), RAD_E_INVAL);
     Config c;
     CHECK_EQ(parse({ "--keep-token", "<td>", "--keep-token", "</td>" }, &c), 0);
     REQUIRE(c.keep_tokens.size() == 2);
@@ -804,7 +809,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--radiance-home", { "/h1:/h2" } }, { "--kernels", { "libref" } },
         { "--tp", { "2" } }, { "--tp-wire", { "wht6" } }, { "--tp-wire-min-kb", { "64" } },
         { "--shard-trunk", { "on" } }, { "--shard-attn", { "on" } },
-        { "--tp-attn-split", { "rows" } }, { "--weight-prefetch", { "off" } },
+        { "--tp-attn-split", { "rows" } }, { "--prefill-staging", { "off" } },
+        { "--weight-prefetch", { "off" } },
         { "--link-probe", { "off" } }, { "--host-pool-noncoherent", { "off" } },
         { "--p2p", { "off" } }, { "--max-num-batched-tokens", { "512" } },
         { "--busy-prefill-chunk", { "256" } }, { "--prefill-interleave", { "2" } },
@@ -825,7 +831,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--kv-host-tokens", { "1048576" } },
         { "--host-pool-mib", { "1024" } }, { "--ppc-pin-limit-gib", { "100" } }, { "--expert-ram-mib", { "1024" } }, { "--host-headroom-mib", { "2048" } },
         { "--embedding-placement", { "vram" } },
-        { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
+        { "--vision-tower-placement", { "disk", "--placement", "expert_tiered" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
         { "--prefix-cache-ttl-stop", { "true", "--prefix-cache-save", "/c.pcs" } },
@@ -848,9 +854,10 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--checkpoint-staging-slots", { "4" } },
         { "--checkpoint-policy", { "tip-only" } },
         { "--checkpoint-dtype", { "bf16" } },
-        { "--prefix-resume", { "nearest" } },
+        { "--prefix-resume", { "nearest" } }, { "--reply-snapshot", { "on" } },
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
         { "--spec-ngram-min", { "1" } }, { "--spec-ngram-max", { "6" } },
+        { "--spec-ngram-cost", { "10", "--spec-ngram", "4" } },
         { "--draft-window", { "fixed" } }, { "--draft-short-from", { "4" } },
         { "--draft-max-lanes", { "2" } }, { "--draft-min-accept", { "2.1" } },
         { "--draft-depth0", { "on" } }, { "--draft-probe", { "32" } },
@@ -876,7 +883,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--allow-host", { "box" } },
         { "--operator-key-env", { "RAD_KEY_ENV_INVENTORY" } },
         { "--cors-origin", { "https://app.example" } },
-        { "--keep-token", { "<td>" } },
+        { "--keep-token", { "<td>" } }, { "--grammar-mask-mib", { "128" } },
         { "--trusted-proxy", { "127.0.0.0/8" } },
         { "--served-model-name", { "m" } }, { "--mm-max-patches", { "1024" } },
         { "--terms-file", { "/t/terms.md" } },
@@ -921,6 +928,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--document-max-pages", { "10" } },
         { "--document-max-mib", { "8" } }, { "--document-page-tokens", { "512" } },
         { "--document-timeout", { "5" } }, { "--document-cache-mib", { "0" } },
+        { "--expert-history", { "on" } },
         { "--expert-stats", { "/s/experts.json" } },
         { "--expert-profile", { "/p.json" } }, { "--expert-pin-top", { "0.2" } },
         { "--expert-split", { "104,88,104,88" } }, { "--weight-sidecar", { "/s.rad" } }, { "--draft-model", { "/d.rad" } },
@@ -936,6 +944,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--calib-layers", { "0:32", "--calib-corpus", "/c.jsonl", "--calib-dir", "/d" } },
         { "--image-gen-max-pixels", { "1048576" } },
         { "--image-gen-max-refs", { "2" } },
+        { "--video-gen-max-frames", { "207" } },
+        { "--video-gen-max-steps", { "24" } },
         { "--lora", { "a=/adapters/a" } },
         { "--lora-dir", { "/" } },
         { "--max-loras", { "2", "--lora-target-modules", "q_proj" } },
@@ -1748,6 +1758,46 @@ TEST(the_checkpoint_policy_is_one_of_the_three_that_exist) {
     CHECK_EQ(d.checkpoint_policy, std::string("geometric-backoff"));
 }
 
+/* --expert-history is a Preview feature, off by default; `on` must be explicit, only on and off
+ * are legal, and the reported value matches the field an operator expects. */
+TEST(expert_history_is_preview_off_by_default_and_takes_explicit_on_or_off) {
+    LogGuard lg;
+    auto row = [](const Config& c) {
+        for (const diag::ConfigRow& r : diag::config_rows(c))
+            if (r.flag == "--expert-history") return r;
+        return diag::ConfigRow{};
+    };
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK(!d.expert_history);
+    CHECK_EQ(row(d).value, std::string("off"));
+    CHECK_EQ(row(d).source, std::string("default"));
+
+    Config c;
+    CHECK_EQ(parse({ "--expert-history", "on" }, &c), RAD_OK);
+    CHECK(c.expert_history);
+    CHECK_EQ(row(c).value, std::string("on"));
+    CHECK_EQ(row(c).source, std::string("command line"));
+    CHECK_EQ(parse({ "--expert-history", "off" }, &c), RAD_OK);
+    CHECK(!c.expert_history);
+    CHECK_EQ(row(c).value, std::string("off"));
+    CHECK_EQ(row(c).source, std::string("command line"));
+
+    const std::string help = stderr_of([] { config_usage("radiance"); });
+    CHECK(has(help, "--expert-history"));
+    CHECK(has(help, "Preview"));
+    CHECK(has(help, "off by default"));
+
+    for (const char* bad : { "true", "false", "1", "auto", "" }) {
+        Config bad_c;
+        const std::string log = stderr_of([&] {
+            CHECK_EQ(parse({ "--expert-history", bad }, &bad_c), (int)RAD_E_INVAL);
+        });
+        CHECK(has(log, "--expert-history"));
+    }
+    CHECK(parse_fresh({ "--expert-history" }) < 0);
+}
+
 /* --expert-stats is off until it names a file, and needs one. */
 TEST(expert_stats_is_off_until_it_names_a_file) {
     LogGuard lg;
@@ -2222,12 +2272,16 @@ TEST(spec_ngram_sets_the_window_and_refuses_another) {
         CHECK_EQ(parse({ "--spec-ngram-min", "5", "--spec-ngram-max", "3" }, &f), RAD_E_INVAL);
         CHECK_EQ(parse({ "--spec-ngram-max", "16" }, &f), RAD_E_INVAL);
         CHECK_EQ(parse({ "--spec-ngram", "65" }, &f), RAD_E_INVAL);
+        CHECK_EQ(parse({ "--spec-ngram-cost", "401" }, &f), RAD_E_INVAL);
     }
     Config g;
     CHECK_EQ(parse({ "--spec-ngram-min", "1", "--spec-ngram-max", "8" }, &g), RAD_OK);
     CHECK_EQ(g.spec_ngram_min, 1);
     CHECK_EQ(g.spec_ngram_max, 8);
     CHECK_EQ(g.n_spec, -1);              /* the range alone changes no window */
+    CHECK_EQ(g.spec_ngram_cost, 0);      /* measured unless given */
+    CHECK_EQ(parse({ "--spec-ngram-cost", "10" }, &g), RAD_OK);
+    CHECK_EQ(g.spec_ngram_cost, 10);
 }
 
 /* --gpu-headroom is an alias for --gpu-headroom-mib; both set the same field. */
@@ -2362,6 +2416,100 @@ TEST(the_environment_supplies_what_the_line_left_unsaid) {
     if (old_home) setenv("RADIANCE_HOME", save_home.c_str(), 1); else unsetenv("RADIANCE_HOME");
     if (old_kern) setenv("RADIANCE_KERNELS", save_kern.c_str(), 1); else unsetenv("RADIANCE_KERNELS");
 }
+
+#if defined(_WIN32)
+TEST(packaged_homes_prepend_only_the_requested_provider) {
+    radtest::TempDir dir("homes");
+    REQUIRE(dir.ok());
+    const auto stock = os::full_path(dir / "share/radiance");
+    const auto ktq = stock + "-ktq";
+    REQUIRE(std::filesystem::create_directories(stock));
+    CHECK_EQ(os::discover_home(dir.path), stock);
+    REQUIRE(std::filesystem::create_directory(dir / "radiance_home"));
+    CHECK_EQ(os::discover_home(dir.path), os::full_path(dir / "radiance_home"));
+    REQUIRE(std::filesystem::create_directory(dir / "share/brilliance"));
+    CHECK_EQ(os::discover_home(dir.path), os::full_path(dir / "share/brilliance"));
+    CHECK_EQ(os::provider_home(stock, {}, os::Provider::Ktq), stock);
+    REQUIRE(std::filesystem::create_directories(dir / "libexec/brilliance"));
+    FILE* catalog = _wfopen(os::widen(dir / "libexec/brilliance/package.tsv").c_str(), L"wb");
+    REQUIRE(catalog != nullptr);
+    std::fputs("project\tinstall_home\tkind\nktq\tradiance-ktq\tarchitectures\n", catalog);
+    REQUIRE(std::fclose(catalog) == 0);
+    CHECK_EQ(os::discover_home(dir.path), stock);
+    REQUIRE(std::filesystem::remove(dir / "libexec/brilliance/package.tsv"));
+    REQUIRE(std::filesystem::create_directory(ktq));
+    CHECK_EQ(os::discover_home(dir.path), stock);
+    CHECK_EQ(os::provider_home(stock, {}), stock);
+    CHECK_EQ(os::provider_home(stock, {"libr4d", "nano_r4d", "libref"}), stock);
+    CHECK_EQ(os::provider_home(stock, {"ktqi_extra"}), stock);
+    CHECK_EQ(os::provider_home(stock, {}, os::Provider::Ktq), ktq + ";" + stock);
+    for (const char* name : {"ktqi", "sand_mem", "libr4d_heph", "libr4d_bailing",
+                             "r4d_nemochonk", "libr4d_museglimmer", "dir\\libr4d_hy4flash.DLL"})
+        CHECK_EQ(os::provider_home(stock, {name, "libref"}), ktq + ";" + stock);
+    for (const auto& home : {dir / "radiance_home", dir / "share/brilliance", ktq + ";" + stock})
+        CHECK_EQ(os::provider_home(home, {"ktqi"}), home);
+}
+
+TEST(a_lazy_fleet_shares_one_packaged_home_before_any_model_opens) {
+    radtest::TempDir dir("fleet_homes");
+    REQUIRE(dir.ok());
+    const auto stock = os::full_path(dir / "share/radiance");
+    REQUIRE(std::filesystem::create_directories(stock));
+    std::vector<fleet::ModelEntry> models(2);
+    for (auto& model : models) model.cfg.radiance_home = stock;
+    os::select_fleet_home(models);
+    for (const auto& model : models) CHECK_EQ(model.cfg.radiance_home, stock);
+    REQUIRE(std::filesystem::create_directory(stock + "-ktq"));
+    for (auto& model : models) model.cfg.given["--radiance-home"] = "environment (RADIANCE_HOME)";
+    os::select_fleet_home(models);
+    for (const auto& model : models) CHECK_EQ(model.cfg.radiance_home, stock);
+    for (auto& model : models) {
+        model.cfg.given.clear();
+        model.cfg.kernel_hierarchy = {"libref"};
+    }
+    os::select_fleet_home(models);
+    for (const auto& model : models) CHECK_EQ(model.cfg.radiance_home, stock);
+    for (auto& model : models) model.cfg.kernel_hierarchy.clear();
+    os::select_fleet_home(models);
+    for (const auto& model : models) {
+        CHECK_EQ(model.cfg.radiance_home, stock + "-ktq;" + stock);
+        CHECK(model.cfg.kernel_hierarchy.empty());
+    }
+    models.resize(1);
+    models.front().cfg.radiance_home = stock;
+    os::select_fleet_home(models);
+    CHECK_EQ(models.front().cfg.radiance_home, stock);
+}
+
+TEST(packaged_provider_uses_container_identity_and_not_just_the_architecture) {
+    using os::Provider;
+    struct Model {
+        struct Header { const char* arch_id; const char* quant; } h;
+        struct Encoding { const char* scheme; } enc;
+        const Header& header() const { return h; }
+        const char* str(const char* s) const { return s; }
+        int64_t encoding_count() const { return 1; }
+        const Encoding& encoding_at(int64_t) const { return enc; }
+    };
+    auto provider = [](const char* arch, const char* quant, const char* scheme = "plain") {
+        return os::container_provider(Model{{arch, quant}, {scheme}});
+    };
+    CHECK(provider("qwen4exp", "gguf_ftype_15") == Provider::Stock);
+    for (const char* arch : {"qwen4exp", "gemma4", "mistral3"}) {
+        CHECK(provider(arch, "ktq") == Provider::Ktq);
+        CHECK(provider(arch, "exl3") == Provider::Ktq);
+        CHECK(provider(arch, "bf16") == Provider::Stock);
+    }
+    CHECK(provider("bailinghybrid", "exl3") == Provider::Ktq);
+    CHECK(provider("hyv4flash", "", "ktq_eblock") == Provider::Ktq);
+    CHECK(provider("hyv4flash", "", "exl3i") == Provider::Ktq);
+    CHECK(provider("mistrallarge5", "", "heph.d1/mxfp4/e2s2048") == Provider::Ktq);
+    CHECK(provider("qwen4exp", "", "ktqi") == Provider::Ktq);
+    CHECK(provider("qwen4exp", "") == Provider::Stock);
+    CHECK(provider("other", "", "ktqi") == Provider::Stock);
+    CHECK(provider("qwen4exp", "fp8", "ktqi") == Provider::Stock);
+}
+#endif
 
 TEST(the_download_dir_is_taken_and_left_empty_until_given) {
     /* Empty means the XDG cache, which hf_model.cpp resolves only when --model is a repo id, so a
@@ -2510,6 +2658,89 @@ TEST(grammar_mask_limit_config_flag) {
     CHECK_EQ(parse_fresh({ "--grammar-mask-limit", "63" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--grammar-mask-limit", "257" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--grammar-mask-limit", "lots" }), RAD_E_INVAL);
+}
+
+TEST(dry_run_is_side_effect_free_and_checks_api_key_env_conflicts) {
+    LogGuard lg;
+    log_set_level(Log::Info);
+
+    const char* saved_home = std::getenv("RADIANCE_HOME");
+    const char* saved_kern = std::getenv("RADIANCE_KERNELS");
+    const std::string sh = saved_home ? saved_home : "";
+    const std::string sk = saved_kern ? saved_kern : "";
+    setenv("RADIANCE_HOME", "/tmp/rad_test_env_home", 1);
+    setenv("RADIANCE_KERNELS", "ref", 1);
+
+    {
+        Config c;
+        Argv a({ "--model", "/m/x.rad", "-vv", "--api-key-env", "RAD_TEST_UNSET_SECRET_KEY" });
+        unsetenv("RAD_TEST_UNSET_SECRET_KEY");
+        CHECK_EQ(config_parse(a.argc(), a.argv.data(), &c, /*dry_run=*/true), RAD_OK);
+        /* Dry-run must not mutate process-wide log level or require secret env lookup, while
+         * keeping read-only RADIANCE_HOME / RADIANCE_KERNELS parity with startup resolution. */
+        CHECK_EQ((int)log_level(), (int)Log::Info);
+        CHECK(c.api_key.empty());
+        CHECK_EQ(c.radiance_home, std::string("/tmp/rad_test_env_home"));
+        REQUIRE_EQ(c.kernel_hierarchy.size(), (size_t)1);
+        CHECK_EQ(c.kernel_hierarchy[0], std::string("ref"));
+    }
+    {
+        /* A failing non-dry-run parse with -vv must not leave global log level at Trace. */
+        Config c;
+        Argv a({ "--model", "/m/x.rad", "-vv", "--not-a-real-flag" });
+        CHECK_EQ(config_parse(a.argc(), a.argv.data(), &c, /*dry_run=*/false), RAD_E_INVAL);
+        CHECK_EQ((int)log_level(), (int)Log::Info);
+    }
+    {
+        /* Dry-run must still reject --keyless-remote-access combined with --api-key-env. */
+        Config c;
+        Argv a({ "--model", "/m/x.rad", "--api-key-env", "MY_KEY",
+                 "--i-understand-the-risks-and-want-keyless-remote-access" });
+        CHECK_EQ(config_parse(a.argc(), a.argv.data(), &c, /*dry_run=*/true), RAD_E_INVAL);
+    }
+
+    if (saved_home) setenv("RADIANCE_HOME", sh.c_str(), 1);
+    else unsetenv("RADIANCE_HOME");
+    if (saved_kern) setenv("RADIANCE_KERNELS", sk.c_str(), 1);
+    else unsetenv("RADIANCE_KERNELS");
+}
+
+TEST(draft_verify_block_does_not_enable_traversal_and_max_seqs_is_bounded) {
+    {
+        Config c;
+        CHECK_EQ(parse({ "--draft-verify", "block" }, &c), RAD_OK);
+        CHECK(c.draft_verify_block);
+        CHECK(!c.draft_verify_traversal);
+        CHECK(c.draft_coupling);
+    }
+    {
+        /* Programmatic draft_verify_block without --draft-verify in given must not set traversal. */
+        Config c;
+        c.draft_verify_block = true;
+        CHECK_EQ(parse({}, &c), RAD_OK);
+        CHECK(c.draft_verify_block);
+        CHECK(!c.draft_verify_traversal);
+    }
+    {
+        /* --max-num-seqs past 1<<20 is refused so max_seqs * 8 cannot overflow int64_t. */
+        Config c;
+        CHECK_EQ(parse({ "--max-num-seqs", "2000000" }, &c), RAD_E_INVAL);
+    }
+    {
+        /* --chat-template-kwargs @FILE larger than 1 MiB is rejected. */
+        const std::string dir = radtest::make_tmp_dir("cfg_kwargs");
+        const std::string big = dir + "/big.json";
+        if (FILE* f = std::fopen(big.c_str(), "wb")) {
+            std::string payload(1024 * 1024 + 64, ' ');
+            payload[0] = '{';
+            payload.back() = '}';
+            std::fwrite(payload.data(), 1, payload.size(), f);
+            std::fclose(f);
+        }
+        const std::string arg = "@" + big;
+        Config c;
+        CHECK_EQ(parse({ "--chat-template-kwargs", arg.c_str() }, &c), RAD_E_INVAL);
+    }
 }
 
 RAD_TEST_MAIN()

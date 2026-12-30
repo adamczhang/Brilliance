@@ -1,0 +1,24 @@
+# Brilliance profile: Nemotron 3.5 Bolt E4B, EXL3 6.0 bpw on one Radeon AI PRO R9700.
+# Four requests, up to 65,536 tokens each, with BF16 KV and seven fixed DFlash drafts.
+# The vision tower uses host RAM. Thinking is off by default.
+#   .\serve.ps1 nemotron-3.5-bolt-e4b-exl3-6.0bpw-1card -Bus 3
+# 8.33 GiB (8,942,616,576 bytes). SHA-256 8cede0c7ade933f4674fe33690987746e7f7c2270783cd392c72eed387475028
+# brilliance-fetch: keptn/nemotron-3.5-bolt-e4b-exl3 1007820b4a4b2842905cf66fb5945b253cb47e2b nemotron-3.5-bolt-e4b-exl3-6.0bpw.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+models:
+  nemotron-3.5-bolt-e4b-exl3-6.0bpw:
+    model: D:/models/hf/keptn/nemotron-3.5-bolt-e4b-exl3/nemotron-3.5-bolt-e4b-exl3-6.0bpw.rad
+    tp: 1
+    max-model-len: 65536
+    max-num-seqs: 4
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 7
+    draft-window: fixed
+    mm-max-patches: 2520
+    vision-tower-placement: ram
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64
+    chat-template-kwargs: {"enable_thinking": false}

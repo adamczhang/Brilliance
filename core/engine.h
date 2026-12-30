@@ -82,6 +82,8 @@ namespace brl::brt::ppc_consume { struct Adapter; }
 #endif
 
 namespace rad {
+
+struct ExpertHistory;   /* place/expert_history.h: automatic persistent expert history */
 namespace ds41vision { class Cache; }
 
 /* While on, the sweeps' pinned staging is kept for the next sweep, for a process that restores
@@ -240,6 +242,8 @@ public:
     /* The engine's owner id for the device layer (engine_owner): every thread it starts files its
      * allocations under it. */
     int  owner() const { return owner_; }
+    /* Device bytes of parked all-reduce scratch per card (0 when none are parked). */
+    std::map<int, int64_t> parked_ar_bytes() const;
 
     /* ---- flex (docs/MULTIMODEL.md §6). What the cache and the expert slab hold on each card
      * beyond the claim, and giving it back: the step loop recalls the slab's loan first, then
@@ -745,7 +749,10 @@ private:
     /* A hold on the weights holding `key`: at once when they do, after `swap` when no request
      * holds them, else RAD_E_FULL (the caller retries in its turn). */
     int merge_gate(const std::string& key, const std::function<int(std::string*)>& swap,
-                   std::shared_ptr<void>* hold, std::string* err);
+                   std::shared_ptr<void>* hold, std::string* err,
+                   const std::function<int(std::string*)>& validate = {});
+    int gen_adapters_current(const std::vector<LoraUse>& uses,
+                             const std::vector<uint64_t>& versions, std::string* err) const;
     /* Put the pristine bytes back into every weight a merge changed. Under merge_->mu. */
     int merge_restore(std::string* err);
     /* Compose `ss` exactly and add it into the weights (restored first), from the plan cache
@@ -1310,6 +1317,9 @@ private:
     int64_t                       fleet_margin_ = 0;   /* a follower's: the leader's broker's host_margin() */
     std::unique_lock<std::mutex>* bringup_lk_ = nullptr;   /* start()'s, while it runs */
     const int                     owner_;
+    long long (*ar_park_fn_)(long long) = nullptr;
+    long long (*ar_parked_bytes_fn_)(long long, int) = nullptr;
+    int       (*ar_restore_fn_)(long long) = nullptr;
     std::atomic<bool>             parked_{false};
     /* The step loop's rest for a park: the fleet sets hold_req_, the loop answers with hold_ack_
      * once it is idle with nothing in flight and waits there until hold_req_ clears. */
@@ -1463,6 +1473,7 @@ private:
     std::mutex                    build_mu_;
     std::condition_variable       build_cv_;
     bool                          build_ready_  = false;
+    int                           fwd_done_     = 0;
     int                           build_status_ = RAD_OK;
 
     /* Scratch for the checkpoint copies: one sequence's state slots, reused so the step path
@@ -1535,6 +1546,8 @@ private:
         int32_t  group = -1;
     };
     std::vector<StreamRead> stream_prev_;   /* what metrics have already been charged */
+    /* Groups that went past-ring on non-final chunks whose probe was deferred until a synced step. */
+    uint32_t                stream_pending_past_ring_ = 0;
     /* Pinned landing area for the copies: [n_kv_groups][16] i32, grown on first use. */
     int32_t*                stream_ctl_p_ = nullptr;
     size_t                  stream_ctl_n_ = 0;
@@ -1576,6 +1589,9 @@ private:
         void* p = nullptr;
         int64_t bytes = 0;
         void* reserve(int64_t want);
+        /* Frees now. Not move-assigned: the destructor suppresses the implicit move, so
+         * `x = PinnedBytes{}` would copy the fields and leak the old allocation. */
+        void reset();
         ~PinnedBytes();
     };
     PinnedBytes enc_readback_;
@@ -1698,6 +1714,7 @@ private:
     /* --draft-coupling (engine_draft.cpp). The head declares `mtp_couple_draws` and
      * `mtp_couple_state`; the engine stages one draw per drafting row before the serial passes and
      * reads the states back once, then binds each to the verify row it will be coupled at. */
+    int      plan_draft_coupling();
     bool     mtp_couple_ = false;
     rad_buf  couple_state_buf_ = 0;                    /* rank 0's state plane */
     std::vector<rad_buf> couple_draws_rank_;           /* the draws plane, by rank */
@@ -1906,6 +1923,9 @@ private:
     bool ckpt_inside_ = false;
     std::vector<std::vector<int64_t>> ck_stage_off_, ck_stage_lb_;
     int  ckpt_stage_open();
+    /* --reply-snapshot: switch it on where it can work, and issue the copies that are due. */
+    void reply_snapshot_open();
+    int  save_replies(bool* issued);
     /* Before a step: a step with a checkpoint inside it arms every rank's Ctx
      * (Ctx::set_ckpt_snap); every other step disarms them. */
     int  ckpt_stage_arm(const RadBatch* b, const StepPlan& plan);  // PP2XTP2: hugypufy
@@ -1963,6 +1983,9 @@ private:
     bool flush_copies();
     /* --prefix-cache-save: what a saved cache must match to be loaded, the load before the step
      * loop starts, and the save after it stopped (PrefixCache::save). */
+    /* The stat+sidecar portion of prefix_file_identity(): shared by all ranks of a job and by
+     * process-per-card and one-process serving (no TP rank, process count or KV geometry). */
+    std::string prefix_file_base() const;
     std::string prefix_file_identity() const;
     void prefix_file_load();
     void prefix_file_save();
@@ -2185,7 +2208,18 @@ private:
     /* --expert-stats: the map and the file, opened before the rank threads start; closed after they
      * stop, crediting what the ring still holds once the streams are drained. */
     int  xstats_open();
-    void xstats_close();
+    void xstats_close(bool clean);
+    /* Automatic persistent expert history (place/expert_history.h). Memory-only tally for
+     * offloaded dynamic MoE, merged from job-specific parts once on clean close; its learned
+     * profile is used only as PlannerInput for initial dynamic tiered residency, never for
+     * declaration, pin-top, split, capacity or admission. */
+    bool expert_history_eligible() const;
+    int  expert_history_init();
+    void expert_history_validate();
+    void expert_history_save();
+    std::unique_ptr<ExpertHistory> history_;
+    bool history_active_ = false;
+    std::vector<RadFileProfile> learned_expert_profile_;
     /* --profile-ops during the run, every RADIANCE_PROFILE_EVERY steps. */
     void profile_tick(Rank& r, int step);
     void rank_loop(int rank);

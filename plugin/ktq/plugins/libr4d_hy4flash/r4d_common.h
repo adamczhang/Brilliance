@@ -8,6 +8,16 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 
+typedef short v8s __attribute__((ext_vector_type(8)));
+typedef float v8f __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ float r4d_pick(bool c, float x, float y) { return c ? x : y; }
+
+__device__ __forceinline__ v8s load_tr_b128(const void* p) {
+    return __builtin_amdgcn_global_load_tr_b128_v8i16(
+        (__attribute__((address_space(1))) v8s*)const_cast<void*>(p));
+}
+
 // f32 -> bf16, round-to-nearest-even, in software: gfx1201 has no v_cvt_pk_bf16_f32.
 __device__ __forceinline__ uint16_t f32_to_bf16(float f) {
     uint32_t u = __builtin_bit_cast(uint32_t, f);
@@ -17,6 +27,12 @@ __device__ __forceinline__ uint16_t f32_to_bf16(float f) {
 // And back: a shift, since every bf16 is exactly a float.
 __device__ __forceinline__ float bf16_to_f32(uint16_t h) {
     return __builtin_bit_cast(float, (uint32_t)h << 16);
+}
+
+// f32 -> bf16 rounded to nearest even, as the high half of a word whose low half is not zero.
+__device__ __forceinline__ uint32_t bf16_hi_rne(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return u + 0x7fffu + ((u >> 16) & 1u);
 }
 
 // Rounds as (__hip_bfloat16)f does: a NaN stays NaN, quieted; everything else rounds to nearest
@@ -30,6 +46,16 @@ __device__ __forceinline__ uint32_t bf16_hi_rne_nan(float f) {
 // Two such words as one bf16 pair, `lo`'s high half in the low half: one byte permute.
 __device__ __forceinline__ uint32_t bf16_pack_hi(uint32_t lo, uint32_t hi) {
     return __builtin_amdgcn_perm(hi, lo, 0x07060302u);
+}
+
+// Two floats as a bf16 pair (`lo` in the low half), rounded as f32_to_bf16 rounds.
+__device__ __forceinline__ uint32_t bf16x2_rne(float lo, float hi) {
+    return bf16_pack_hi(bf16_hi_rne(lo), bf16_hi_rne(hi));
+}
+
+// Two floats as a bf16 pair, rounded as (__hip_bfloat16) rounds.
+__device__ __forceinline__ uint32_t bf16x2_rne_nan(float lo, float hi) {
+    return bf16_pack_hi(bf16_hi_rne_nan(lo), bf16_hi_rne_nan(hi));
 }
 
 // A bf16 pair word's two values as floats: a shift and a mask, no conversion.
@@ -145,6 +171,27 @@ __device__ __forceinline__ float r4d_lanes_sumsq(const T* row, uint32_t n, F f) 
     }
     for (; i < n; i += kR4dSumLanes) { const float v = f(row[i]); ss += v * v; }
     return ss;
+}
+
+// Padding / cliff helpers and streamed KV slot claim.
+
+// Streamed KV store claim: claim the block's identity slot on its first row.
+__device__ __forceinline__ bool r4d_kv_stream_first(const int32_t* __restrict__ slot,
+                                                    uint32_t tok, int32_t s, uint32_t off) {
+    return off == 0u || (tok >= off && slot[tok - off] == s - (int32_t)off);
+}
+
+__device__ __forceinline__ int32_t r4d_kv_stream_claim(int32_t* __restrict__ res,
+                                                       int32_t* __restrict__ slot_block,
+                                                       uint32_t blk, uint32_t slots, int32_t rs,
+                                                       bool first) {
+    if (!slot_block || !first || (rs >= 0 && (uint32_t)rs < slots) || blk >= slots) return rs;
+    const int32_t own = atomicCAS(&slot_block[blk], -1, (int32_t)blk);
+    if (own != -1 && own != (int32_t)blk) return rs;
+    const int32_t r = atomicCAS(&res[blk], -1, (int32_t)blk);
+    if (r == -1 || r == (int32_t)blk) return (int32_t)blk;
+    if (own == -1) atomicCAS(&slot_block[blk], (int32_t)blk, -1);
+    return r;
 }
 
 // Pad row grids out of the R9700 (64 CUs x 2 SIMDs x 16 = 2048 waves) full-card residency cliff.

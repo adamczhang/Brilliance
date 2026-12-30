@@ -20,8 +20,8 @@ $win = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $serve = Join-Path $win 'serve.ps1'
 $hfget = Join-Path $win 'libexec\hfget.ps1'
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
-$py = Get-Command python.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $py) { Write-Host 'fetch_launch_test: no python.exe for the stand-in hub; skipped'; exit 77 }
+. (Join-Path $PSScriptRoot 'serve_fixture.ps1')
+try { $py = Get-ServePython } catch { Write-Host 'fetch_launch_test: no python.exe for the stand-in hub; skipped'; exit 77 }
 $script:failed = 0
 $script:checks = 0
 function Check([bool]$ok, [string]$what) {
@@ -36,6 +36,7 @@ $hubProc = $null
 $saved = @{}
 foreach ($k in @('HF_ENDPOINT', 'HF_TOKEN', 'BRILLIANCE_HF_CACHE', 'HIP_VISIBLE_DEVICES', 'BRILLIANCE_SERVE_TEST_DEVICES', 'BRILLIANCE_MODEL_DRAFT',
                 'BRILLIANCE_FETCH_STATE', 'BRILLIANCE_FETCH_GATE', 'BRILLIANCE_DESKTOP_FETCH_PLAN')) { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
+$env:HF_TOKEN = $null
 $env:BRILLIANCE_FETCH_STATE = $null
 $env:BRILLIANCE_FETCH_GATE = $null
 $env:BRILLIANCE_DESKTOP_FETCH_PLAN = $null
@@ -46,7 +47,7 @@ function Start-Hub([int]$drop = 0, [string]$token = '', [string]$commit = '', [d
   if ($token) { $hubArgs += @('--token', $token) }
   if ($commit) { $hubArgs += @('--commit', $commit) }
   if ($chunkDelay) { $hubArgs += @('--chunk-delay', $chunkDelay.ToString([Globalization.CultureInfo]::InvariantCulture)) }
-  $script:hubProc = Start-Process -FilePath $py.Source -WindowStyle Hidden -PassThru -ArgumentList $hubArgs
+  $script:hubProc = Start-Process -FilePath $py -WindowStyle Hidden -PassThru -ArgumentList $hubArgs
   # Up to 60 s for the hub's port file (a Python start beside other work can take seconds); it is
   # usually there at once, and the loop ends then.
   for ($i = 0; $i -lt 600 -and -not (Test-Path -LiteralPath (Join-Path $tmp 'port')); $i++) { Start-Sleep -Milliseconds 100 }
@@ -81,6 +82,10 @@ function Capture-Bytes([string]$script, [string[]]$argsToPass) {
 }
 
 try {
+  # Issue 67 covers large ETAs and worker cleanup in the shared implementation.
+  & $py -I -B (Join-Path $PSScriptRoot 'hfget_test.py')
+  Check ($LASTEXITCODE -eq 0) 'shared hfget offline checks'
+
   # The hub's repos: one container (1 MiB), and a ladder of two beside a README.
   $rng = New-Object Random 11
   foreach ($f in @(@('brl-test\one\m.rad', 1048576), @('brl-test\multi\small.rad', 65536), @('brl-test\multi\big.rad', 131072), @('brl-test\multi\README.md', 100))) {
@@ -135,7 +140,7 @@ try {
   Check ($len -gt 0 -and $len -lt 1048576 -and -not (Test-Path -LiteralPath (Join-Path $cut '.hfget-manifest-m.rad'))) "a partial file and no manifest ($len bytes)"
   $rs = Ranges 'm.rad'
   Check ($rs -eq '-,bytes=524288-,bytes=786432-,bytes=917504-,bytes=983040-,bytes=1015808-' -and $len -eq 1032192) "each try in the run resumed where the one before stopped ($len bytes):`n$rs"
-  Check ((Has $r.Out 'm.rad: curl exit 18 at byte 524288 of 1048576; try 2 of 6 resumes there') -and (Has $r.Out 'try 6 of 6')) "each new try is announced with its byte:`n$($r.Out)"
+  Check ((Has $r.Out 'm.rad: short response at byte 524288 of 1048576; try 2 of 6 resumes there') -and (Has $r.Out 'try 6 of 6')) "each new try is announced with its byte:`n$($r.Out)"
   $r = Run $hfget @('brl-test/one', $cut, 'main', 'm.rad')
   Check ($r.Rc -eq 0 -and (Has $r.Out "to resume at byte $len") -and (Has $r.Out "resuming at $len of 1048576")) "the next run resumes:`n$($r.Out)"
   Check ((HubLog) -match "resolve/$commit/m.rad bytes=$len-") "it asked for the rest only (Range bytes=$len-)"
@@ -208,11 +213,7 @@ try {
   Check ($r.Rc -eq 0 -and (Test-Path -LiteralPath (Join-Path $md 'small.rad')) -and -not (Test-Path -LiteralPath (Join-Path $md 'big.rad'))) "the chosen one alone is fetched:`n$($r.Out)"
 
   # ======================================================================= a gated repo, HF_TOKEN
-  # The hub answers only with the token. curl reads it from a config on its stdin (-K -), never its
-  # command line, and rejects a config a byte-order mark precedes. Under a console in code page
-  # 65001, Windows PowerShell's Process.Start writes one into the pipe unless hfget makes the
-  # console's input encoding plain first (0.4.0 also reached a private field by reflection for it,
-  # which antivirus heuristics flag: issue #7).
+  # The Hub sees the header even when the caller's console uses a UTF-8 BOM.
   $tok = 'hf_brlTestToken0123456789'
   Stop-Hub; Start-Hub 0 $tok
   $env:HF_TOKEN = $null
@@ -222,7 +223,7 @@ try {
   $env:HF_TOKEN = $tok
   $r = Run $hfget @('brl-test/one', $gd, 'main', 'm.rad')
   Check ($r.Rc -eq 0 -and (Sha (Join-Path $gd 'm.rad')) -eq (Sha $src)) "a gated repo with HF_TOKEN: fetched and verified:`n$($r.Out)"
-  Check ((HubLog) -match "GET /brl-test/one/resolve/$commit/m.rad - ok" -and -not ((HubLog) -match ' bad')) "curl sent the token (from its stdin config):`n$(HubLog)"
+  Check ((HubLog) -match "GET /brl-test/one/resolve/$commit/m.rad - ok" -and -not ((HubLog) -match ' bad')) "the fetcher sent the token in the header:`n$(HubLog)"
   $keepEnc = [Console]::InputEncoding
   $bom = $false
   try { [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($true); $bom = $true } catch { }
@@ -230,10 +231,10 @@ try {
     try {
       $gd65001 = Join-Path $tmp 'dest gated 65001'
       $r = Run $hfget @('brl-test/one', $gd65001, 'main', 'm.rad')
-      Check ($r.Rc -eq 0 -and (Sha (Join-Path $gd65001 'm.rad')) -eq (Sha $src) -and -not ((HubLog) -match ' bad')) "a gated repo under code page 65001: no byte-order mark reaches curl:`n$($r.Out)"
+      Check ($r.Rc -eq 0 -and (Sha (Join-Path $gd65001 'm.rad')) -eq (Sha $src) -and -not ((HubLog) -match ' bad')) "a gated repo under code page 65001: the header is unchanged:`n$($r.Out)"
     } finally { [Console]::InputEncoding = $keepEnc }
   } else { Write-Host '  (no console to set code page 65001 on: that case is skipped)' }
-  # Radiance 2.12.1's hfget.sh hardening, in its Windows twin: a token that would end curl's config line,
+  # Radiance 2.12.1's hfget.sh hardening, in its Windows twin: an invalid token,
   # and a repo or revision that is not the hub's own characters, are refused before the hub is asked.
   $env:HF_TOKEN = $tok + '"'
   $r = Run $hfget @('brl-test/one', (Join-Path $tmp 'dest refused'), 'main', 'm.rad')

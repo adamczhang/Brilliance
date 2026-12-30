@@ -31,6 +31,7 @@ enum {
     KTQI_PIN_A8_FUSE_OFF,      /* 1: the A8 path's two passes (wdec8, then the GEMM) instead of the fused GEMM */
     KTQI_PIN_DEC_PREP,         /* 1: the decode form rotates in each workgroup (GSCR) always, 2: over the rows rotated once always */
     KTQI_PIN_INT8_VERIFY,      /* 1: INT8 VERIFY on (nt.c: int8 rows at KTQI_AQ_I8V_MIN_ROWS .. KTQI_KS_MAX_ROWS rows), 2: off, whatever the declaration's int8_verify says */
+    KTQI_PIN_T2_BM,            /* 0: auto, 64: force T2 BM=64, 128: force T2 BM=128 */
     KTQI_PIN_N
 };
 

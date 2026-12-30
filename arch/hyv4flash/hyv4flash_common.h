@@ -400,10 +400,16 @@ inline CodeForm code_form(RadBuilder* b, const char* wn) {
     return f;
 }
 
-/* A trunk linear: LinearQ at the encoding its weight is stored in (a plain bf16 GEMM, or the
- * int8 forms above over the rank's scratch pair), with LinearQ's declare and step. */
+/* Block fp8: E4M3 codes under one bf16 (or f32) scale a 128x128 block, unrotated. */
+inline bool linear_is_fp8_block(const RadEncoding& e) {
+    const char* r = linear_retired(e);
+    return r && std::strcmp(r, "block fp8") == 0;
+}
+
+/* A trunk linear uses the weight's native BF16, INT8 or block FP8 encoding. */
 struct Lin : LinearQ {
     bool block_fp8 = false;   /* Hy4.1 attention and draft projections */
+    int64_t own_rows = 0;   /* persistent codes for out-of-order draft projections */
     bool token_fp8 = false;   /* shared scale across a whole draft input row */
     QuantAct fp8_quant{};
     rad_buf q8 = 0, s8 = 0;
@@ -465,19 +471,27 @@ struct Lin : LinearQ {
         Geom gl = g;
         gl.w_bf16 = plain;
         fed = false;
+        const bool native_block = known && linear_is_fp8_block(e);
+        if (block_fp8 && !native_block) {
+            fprintf(stderr, "radiance: hyv4flash: expected block FP8 for '%s'\n", wn);
+            return RAD_E_DTYPE;
+        }
+        block_fp8 = native_block;
         if (block_fp8) {
-            const auto expected = rad_enc_affine(RAD_F8E4M3, RAD_BF16, RAD_SCALE_GROUP,
-                                                  RAD_SCALE_GROUP);
-            if (!known || !rad_enc_equal(&e, &expected)) {
-                fprintf(stderr, "radiance: hyv4flash: Hy4.1 requires E4M3 with BF16 scales "
-                                "per 128x128 block for '%s'\n", wn);
-                return RAD_E_DTYPE;
-            }
             Codes* c = codes_of(b);
             if (!c) return RAD_E_INVAL;
             gl.native_fp = true;
             ActQ input{};
-            RAD_ARCH_TRY(c->fp8_input(gl, n_in, a.x, input));
+            if (own_rows > 0) {
+                input.x = a.x;
+                input.group = RAD_SCALE_GROUP;
+                input.q = decl_b(b, nm.f("%s.act_q", base), RAD_F8E4M3, { own_rows, n_in }, RAD_BUF_PERSIST);
+                input.s = decl_b(b, nm.f("%s.act_s", base), RAD_F32,
+                                 { own_rows, scale_groups(n_in) }, RAD_BUF_PERSIST);
+                if (!input.q || !input.s) return RAD_E_INVAL;
+            } else {
+                RAD_ARCH_TRY(c->fp8_input(gl, n_in, a.x, input));
+            }
             if (token_fp8) {
                 fp8_quant.a = input;
                 fp8_quant.n = n_in;
@@ -506,7 +520,12 @@ struct Lin : LinearQ {
             wenc = e;
             Codes* c = codes_of(b);
             if (!c) return RAD_E_INVAL;
-            if (fed_codes && fed_codes->q8 && fed_codes->s8 && fed_codes->g8 == form.g8 &&
+            if (a.q8 && a.s8) {
+                q8 = a.q8;
+                s8 = a.s8;
+                g8 = a.g8;
+                fed = a.q8_fed;
+            } else if (fed_codes && fed_codes->q8 && fed_codes->s8 && fed_codes->g8 == form.g8 &&
                 fed_codes->q8_rot == form.rot) {
                 q8 = fed_codes->q8;
                 s8 = fed_codes->s8;

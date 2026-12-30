@@ -1,0 +1,17 @@
+# Brilliance profile: Nemotron 3.5 Embed 1B BF16 on one Radeon AI PRO R9700.
+# Use /v1/embeddings for query and document vectors. Up to four sequences
+# share a batch of 8,192 tokens. The per-input limit is 8,192 tokens.
+#   .\serve.ps1 nemotron-3.5-embed-1b-bf16-1card -Bus 3
+# 2.90 GiB (3,115,814,912 bytes). SHA-256 3d666cf0bcf3fa38968d8682c240be9703fef10ea7731759562ef7e3e704c458
+# brilliance-fetch: nuvoid/radiance-nemotron-3.5-embed-1b-bf16 258e3772e50d3a79adf72911777bf7d88489b4ef nemotron-3.5-embed-1b-bf16.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+models:
+  nemotron-3.5-embed-1b-bf16:
+    model: D:/models/hf/nuvoid/radiance-nemotron-3.5-embed-1b-bf16/nemotron-3.5-embed-1b-bf16.rad
+    tp: 1
+    max-model-len: 8192
+    max-num-seqs: 4
+    max-num-batched-tokens: 8192
+    num-speculative-tokens: 0

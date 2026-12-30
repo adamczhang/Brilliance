@@ -21,7 +21,7 @@
  *   plane 1    record  u32 TABLE [rows/16 x (cols/16) m/2]
  *                                              the trellis: table row t = weight rows [16 t, 16 t + 16), its cols/16
  *                                              tiles in k order, each 8 K = m/2 little-endian u32 words, one
- *                                              MSB-first ring (common/ktqi_decode.h); a stacked gate_up's up rows
+ *                                              MSB-first ring (common/ktqimport/common/ktqi_decode.h); a stacked gate_up's up rows
  *                                              follow its gate rows
  *   plane 2    suh     f16 TILED [0 x 1]      input scales
  *   plane 3    svh     f16 TILED [1 x 0]      output scales
@@ -87,7 +87,7 @@ static inline int64_t ktqi_row_words(int64_t cols, int m) { return cols / 16 * (
 static inline int ktqi_encoding_make(int m, int cb, int stacked, int64_t rows, int64_t cols, RadEncoding* out) {
     char t[RAD_ENC_STR], r[16];
     const char* cbn = ktqi_codebook_name(cb);
-    if (!out || !cbn || !ktqi_rate_ok(m) || rows <= 0 || cols <= 0 || rows % 16 || cols % 16) return RAD_E_INVAL;
+    if (!out || !cbn || !ktqi_cb_rate_ok(cb, m) || rows <= 0 || cols <= 0 || rows % 16 || cols % 16) return RAD_E_INVAL;
     if (cols / 16 > INT64_MAX / (m / 2)) return RAD_E_INVAL;
     rad_enc_clear(out);
     rad_enc_copy_str(out->scheme, KTQI_SCHEME);

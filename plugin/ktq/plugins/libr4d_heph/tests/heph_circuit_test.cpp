@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Hero422
+// Modified for Brilliance on Windows (LLP64: `long` is int64_t).
 /* heph_circuit_test.cpp -- the kernels' decoder (heph_circuit.h) on the host against the reference decoder (heph_record.h): random labels at every rate and ring, nibbles and E4M3 bytes. */
 #include "heph_circuit.h"
 
@@ -10,11 +11,11 @@ static uint64_t rs = 88172645463325252ull;
 static uint32_t rnd() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (uint32_t)(rs >> 16); }
 static float e4m3(uint8_t b) { const int e = b >> 3 & 15, m = b & 7; const float v = e ? std::ldexp(1 + m / 8.f, e - 7) : std::ldexp(m / 8.f, -6); return b >> 7 ? -v : v; }
 
-template <int R4> static long rate() {
+template <int R4> static int64_t rate() {
     using namespace heph;
     static const float V[8] = { 0, .5f, 1, 1.5f, 2, 3, 4, 6 };
     const int rows = 256, cols = 768;
-    long bad = 0;
+    int64_t bad = 0;
     std::vector<uint8_t> lab(rows * cols), ref(rows * cols / 2);
     std::vector<uint32_t> w(rows * heph_row_words(cols, R4));
     const HephCode* c = heph_code_of(R4);
@@ -37,11 +38,11 @@ template <int R4> static long rate() {
         }
         if (!c) break;
     }
-    printf("K %-5g %ld wrong\n", R4 / 4.0, bad);
+    printf("K %-5g %lld wrong\n", R4 / 4.0, bad);
     return bad;
 }
 int main() {
-    const long bad = rate<8>() | rate<9>() | rate<10>() | rate<11>() | rate<12>() | rate<13>() | rate<14>() | rate<15>() | rate<16>();
+    const int64_t bad = rate<8>() | rate<9>() | rate<10>() | rate<11>() | rate<12>() | rate<13>() | rate<14>() | rate<15>() | rate<16>();
     puts(bad ? "FAIL" : "PASS");
     return bad != 0;
 }

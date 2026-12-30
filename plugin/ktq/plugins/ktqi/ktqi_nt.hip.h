@@ -24,6 +24,8 @@
 #include "ktqi_pin.h"
 #include "ktqi_chain.hip.h"
 #include "ktqi_a8q.hip.h"
+#include "ktqi_abi.h"
+#include "ktqi_a8_dev.h"
 #ifndef KTQI_A8_ROW_BYTES
 #define KTQI_A8_ROW_BYTES(K) (((int64_t)(K) + 4 * ((int64_t)(K) / 128) + 255) / 256 * 256)   /* ktqi_moe_dev.h's */
 #endif
@@ -159,7 +161,8 @@ static __host__ __device__ constexpr int ktqi_nt_i8_lds_bytes(int mt, int npw, b
 // DOT (the decode form at one row, T == 1): each tile's sums by four v_dot2_f32_f16 a lane (its eight k against row 0's)
 // instead of a WMMA whose other 15 rows are padding; after the K loop the lane pair (h 0 / 1) adds and row 0's 16 columns
 // move into the WMMA accumulator layout for the epilogue. Sums in another order than the WMMA's.
-template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false, bool DOT = false, bool PL = false>
+template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false, bool DOT = false, bool PL = false,
+          bool ALDS1 = false>
 static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const Planes& w, int cb,
                                                [[maybe_unused]] int by, [[maybe_unused]] int bz,
                                                int rc, int r1, float* lds, int m, int ksn = 1,
@@ -167,7 +170,9 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
                                                int cnt = 0) {
   constexpr int NW = R::NW;
   const int WORDS = R::words(m);
-  constexpr int PF = MT == 1 ? KTQI_DEC_PF : KTQR4D_NT_PF;
+  static_assert(!ALDS1 || (PREP && MT == 1 && RG == 1 && !DOT),
+                "ALDS1 stages 16-row decode/verify tiles on PREP && MT == 1 && !DOT");
+  constexpr int PF = (MT == 1 && !ALDS1) ? KTQI_DEC_PF : (ALDS1 ? 4 : KTQR4D_NT_PF);
   const int SK = p.sk;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
@@ -250,9 +255,9 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
   [[maybe_unused]] float dacc[NPW];                     /* DOT: this lane's column (n = lane % 16) over its k half */
 #pragma unroll
   for (int j = 0; j < NPW; j++) dacc[j] = 0.f;
-  // DQ (mad, KTQI_DEC_Q): WMMAs take exact fp16 grid indices q and scale sums once by step after the K loop
-  // (ktqi_fin16q), skipping per-weight fp16 multiply across all nt_pass forms (decode, verify slab, and BM=128).
-  constexpr bool DQ = KTQI_DEC_Q && R::CBV == KTQI_DEV_CB_MAD;
+  // DQ (KTQI_DEC_Q): WMMAs take unscaled values (mad: grid q; cub: w = a^3 + a) and scale sums once by
+  // ktqi_dq_step<CB>() after the K loop, skipping per-weight fp16 multiply across all nt_pass forms.
+  constexpr bool DQ = KTQI_DEC_Q;
 
   // The K loop: the buffer form with KTQR4D_NT_PF stages; K = 4 takes three words a run, every other K four.
   [[maybe_unused]] const __amdgpu_buffer_rsrc_t wrs =
@@ -335,7 +340,7 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
     }                                                                                \
   } while (0)
 
-  if constexpr (PREP && MT > 1 && KTQR4D_NT_ALDS) {
+  if constexpr (PREP && (MT > 1 || ALDS1) && KTQR4D_NT_ALDS) {
     constexpr bool kFragLds = (MT == 8 && RG == 1);
     constexpr int KC = kFragLds ? 2 : KTQR4D_NT_KC;
     constexpr int AP = 16 * KC + 8;
@@ -494,7 +499,7 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
     }
   }
   if constexpr (DQ) {
-    const float step = (float)__builtin_bit_cast(_Float16, (unsigned short)KTQI_I8_STEP);
+    const float step = ktqi_dq_step<R::CBV>();
 #pragma unroll
     for (int t = 0; t < MT; t++)
 #pragma unroll
@@ -539,13 +544,15 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
         acc[t][j] = s;
       }
   }
+  v8h svp[epi_opw<NPW, 1>()][1];
+  svh_early<NPW, 1>(w, col_local, lane, cb, svp);
 #pragma unroll
   for (int t = 0; t < MT; t++) {
     if (SK > 1) splitk_reduce<NPW>(acc[t], lds, col_local, ksplit, SK, lane);
     const int row_t = rc + KTQ_BLOCK * (MT * rg + t) + nl;
     const bool in_t = KTQ_BLOCK * (MT * rg + t) + nl < r1 - rc;
-    epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC, false, (MT > 1)>(p, w, acc[t], col_local, ksplit, lane, cb, row_t,
-                                                        in_t, true, lds + rg * 4096, nullptr, r16);   // 16 KB a group
+    epilogue_block<NPW, 1, true, false, KTQR4D_NT_EPIC, false, (MT > 1)>(p, w, acc[t], col_local, ksplit, lane, cb, row_t,
+                                                        in_t, true, lds + rg * 4096, svp, r16);   // 16 KB a group
   }
 }
 
@@ -554,7 +561,7 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
 // fastest, to share a column block's weights): 2k prefill 2454 -> 3590 ms, ffn_down (K 17408, a 37 MB
 // activation) 4.4 -> 8.1 ms a call.
 template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false, bool DOT = false, class CH = R4dUnchained,
-          bool PL = false>
+          bool PL = false, bool ALDS1 = false>
 __global__ void __launch_bounds__(KTQR4D_NT_LB)
 #if KTQR4D_NT_WPE > 0
 KTQR4D_NT_WPE_ATTR
@@ -578,7 +585,7 @@ ktqi_gemm_nt_kernel(KtqiGemm q) {
   const uint32_t rc = by * (uint32_t)(KTQ_BLOCK * MT * RG);
   if (cb < ncb && rc < (uint32_t)p.T) {
     const Planes w = planes_of(p, 0);   // the one weight
-    nt_pass<R, NPW, MT, PREP, RG, KS, DOT, PL>(
+    nt_pass<R, NPW, MT, PREP, RG, KS, DOT, PL, ALDS1>(
         p, w, (int)cb, (int)by, (int)bz, (int)rc, min((int)rc + KTQ_BLOCK * MT * RG, (int)p.T), lds, q.m,
         q.ksn, q.part, q.kctr, q.r16, q.cnt);
   }
@@ -952,11 +959,12 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
           for (int e = 0; e < 8; e++) out[t][0][e] = fmaf(-kRbBiasF, corr[t], out[t][0][e]);
     }
   }
+  const float ws = (R::CBV == KTQI_DEV_CB_CUB) ? KTQI_CUB_A8_WS : KTQI_A8_WS;
 #pragma unroll
   for (int t = 0; t < MT; t++)
     if (t * 16 < nrows)
 #pragma unroll
-      for (int j = 0; j < NPW; j++) out[t][j] *= KTQI_A8_WS;
+      for (int j = 0; j < NPW; j++) out[t][j] *= ws;
 
   if constexpr (KS) {   // nt_pass's (absolute rows, a counter a column block and workgroup row)
     const int T = p.T;
@@ -1128,7 +1136,7 @@ __global__ void __launch_bounds__(256) ktqi_nt_prep_kernel(Ktqr4dDenseGemm p) {
 
 // Single-read multi-suh f16 input rotation (ktqi_nt_prep): reads x [M, K] once per (row, 128-K block)
 // and writes up to 6 rotated f16 planes [M, planes * K] with wave-ballot SSUH deduplication.
-// Uses a wave-strided grid loop so chained launches can cap blocks to fit v2.11 chain_room().
+// Uses a wave-strided grid loop so chained launches can cap blocks when RADIANCE_CHAIN_UNBOUNDED=0 or KTQI_PREP_CHAIN_BLOCKS is set.
 template <int PLANES>
 static __device__ __forceinline__ void ktqi_nt_prep_multi_body(const KtqiPrepArgs& a) {
   const int lane = (int)threadIdx.x % WAVE32;
@@ -1203,6 +1211,40 @@ static const void* ktqi_prep_multi_fn(int planes) {
 
 extern "C" int ktqi_launch_nt_prep(const KtqiPrepArgs* a, void* stream) {
   if (!a || a->M < 1 || a->K < 128 || (a->K % 128) != 0 || a->planes < 1 || a->planes > 6) return RAD_E_SHAPE;
+  if (a->pre != KTQI_AQ_PRE_NONE) {
+    KtqiAqArgs aq{};
+    aq.x = a->x;
+    for (int i = 0; i < KTQI_AQ_MAX_PLANES; ++i) aq.s[i] = a->s[i];
+    aq.out = (uint8_t*)a->out;
+    aq.x2 = a->x2;
+    aq.g = a->g;
+    aq.h = a->h;
+    aq.x_pitch = a->x_pitch;
+    aq.out_ld = a->out_pitch * 2;
+    aq.x2_pitch = a->x2_pitch;
+    aq.h_pitch = a->h_pitch;
+    aq.eps = a->eps;
+    aq.wadd = a->wadd;
+    aq.limit = a->limit;
+    aq.post_eps = a->post_eps;
+    aq.M = a->M;
+    aq.K = a->K;
+    aq.planes = a->planes;
+    aq.x_bf16 = a->x_bf16;
+    aq.pre = a->pre;
+    aq.g_f32 = a->g_f32;
+    aq.form = KTQI_AQ_FORM_F16;
+    aq.chain = a->chain;
+    aq.res = a->res;
+    aq.xo = a->xo;
+    aq.res_pitch = a->res_pitch;
+    aq.xo_pitch = a->xo_pitch;
+    aq.gp = a->gp;
+    aq.scl = a->scl;
+    aq.gp_f32 = a->gp_f32;
+    aq.scl_f32 = a->scl_f32;
+    return ktqi_aq_actq(&aq, stream);
+  }
   const long long tasks = (long long)a->M * (a->K / 128);
   if (tasks <= 0 || tasks > 0x3FFFFFFFLL) return RAD_E_SHAPE;
   const bool use_chain = a->chain != 0 && a->M <= KTQI_CHAIN_MAX_M;
@@ -1278,16 +1320,15 @@ __global__ void __launch_bounds__(256) ktqi_wdec_kernel(KtqiGemm q) {
 }
 
 #ifdef KTQI_NT_SHARED_IMPL
-template <int CB>   // as ktqi_nt_prep_kernel: one instance in the shared TU
-__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6)))
-ktqi_gemm_t2_kernel(KtqiGemm q, int t2_group) {
+template <int MT>
+static __device__ __forceinline__ void ktqi_gemm_t2_body(KtqiGemm q, int t2_group, float* lds) {
   const Ktqr4dDenseGemm& p = q.g;
-  extern __shared__ float lds[];
   const Planes w = planes_of(p, 0);
-  constexpr int MT = T2_MT, NPW = T2_NPW, WN = T2_WN, KC = T2_KC, BM = T2_BM, BN = T2_BN, NTH = 256;
-  constexpr int RT = BM / 16, ASLAB = RT * KC * WAVE32 * 8;   // halfs, [RT][KC][32] v8h (4 KiB per buffer)
-  constexpr int NLA = BM * KC * 2 / NTH;                      // 1 v4u load/thread
+  constexpr int NPW = T2_NPW, WN = T2_WN, KC = T2_KC, BM = 16 * MT * T2_WM, BN = T2_BN, NTH = 256;
+  constexpr int RT = BM / 16, ASLAB = RT * KC * WAVE32 * 8;   // halfs, [RT][KC][32] v8h (4 KiB/buf at BM=64, 8 KiB/buf at BM=128)
+  constexpr int NLA = BM * KC * 2 / NTH;                      // 1 (BM=64) or 2 (BM=128) v4u loads/thread
   static_assert(BM * KC * 2 % NTH == 0, "every thread loads the same number of activation chunks");
+  static_assert(2 * ASLAB * (int)sizeof(_Float16) <= 32768, "activation double buffer fits inside 32 KiB dynamic LDS");
   const int M = p.T, n0 = p.n_expert, NC = p.top_k, ntc = NC / 16;
   const int nmb = (M + BM - 1) / BM, nnb = NC / BN, lin = (int)blockIdx.x;
   if (lin >= nmb * nnb) return;   // cliff-padded grid tail exits before touching memory
@@ -1361,6 +1402,7 @@ ktqi_gemm_t2_kernel(KtqiGemm q, int t2_group) {
     lds_barrier();
   }
   // Epilogue: each 128-column block of the workgroup (waves wn 0..1 and 2..3) rotated per row group (4 * 8 KiB = 32 KiB).
+  // MT passes recycle the 32 KiB dynamic LDS via epilogue_block's barrier while keeping exact per-16-row WMMA order.
   const int nl = lane & 15;
 #pragma unroll
   for (int t = 0; t < MT; t++) {
@@ -1368,6 +1410,20 @@ ktqi_gemm_t2_kernel(KtqiGemm q, int t2_group) {
     epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC>(p, w, acc[t], wn % 2, 0, lane, col0 / 128 + wn / 2, row, row < M, true,
                                                          lds + (wm * 2 + wn / 2) * 2048, nullptr, q.r16);
   }
+}
+
+template <int CB>   // as ktqi_nt_prep_kernel: one instance in the shared TU
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6)))
+ktqi_gemm_t2_kernel(KtqiGemm q, int t2_group) {
+  extern __shared__ float lds[];
+  ktqi_gemm_t2_body<T2_MT>(q, t2_group, lds);
+}
+
+template <int CB>   // BM = 128, BN = 256 (MT = 4, 64 FLOP/byte on decoded p.raw)
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6)))
+ktqi_gemm_t2_bm128_kernel(KtqiGemm q, int t2_group) {
+  extern __shared__ float lds[];
+  ktqi_gemm_t2_body<4>(q, t2_group, lds);
 }
 #endif
 template <class R>
@@ -1405,17 +1461,19 @@ extern "C" int ktqi_nt_prep_go(const Ktqr4dDenseGemm* p, unsigned blocks, int ch
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
-extern "C" int ktqi_t2_gemm_go(const KtqiGemm* q, unsigned grid, int t2_group, void* stream) {
+extern "C" int ktqi_t2_gemm_go(const KtqiGemm* q, unsigned grid, int t2_group, int bm, void* stream) {
   KtqiGemm arg;
   std::memcpy(&arg, q, sizeof arg);
   void* qargs[] = {&arg, &t2_group};
-  return hipLaunchKernel((const void*)ktqi_gemm_t2_kernel<KTQI_DEV_CB_MAD>, dim3(grid), dim3(256), qargs, (size_t)32768,
+  const void* fn = bm == 128 ? (const void*)ktqi_gemm_t2_bm128_kernel<KTQI_DEV_CB_MAD>
+                             : (const void*)ktqi_gemm_t2_kernel<KTQI_DEV_CB_MAD>;
+  return hipLaunchKernel(fn, dim3(grid), dim3(256), qargs, (size_t)32768,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 #else
 extern "C" unsigned* ktqi_kctr_for_shared(void* stream, const void* key);
 extern "C" int ktqi_nt_prep_go(const Ktqr4dDenseGemm* p, unsigned blocks, int chain, void* stream);
-extern "C" int ktqi_t2_gemm_go(const KtqiGemm* q, unsigned grid, int t2_group, void* stream);
+extern "C" int ktqi_t2_gemm_go(const KtqiGemm* q, unsigned grid, int t2_group, int bm, void* stream);
 #endif
 static inline unsigned* ktqi_kctr_for(void* stream, const void* key) {
   return ktqi_kctr_for_shared(stream, key);
@@ -1426,7 +1484,7 @@ static inline unsigned* ktqi_kctr_for(void* stream, const void* key) {
 #endif
 
 template <class R, class CH, bool PL>
-static const void* nt_fn_pl(int npw, int mt, bool ks, bool dot, bool pre) {
+static const void* nt_fn_pl(int npw, int mt, bool ks, bool dot, bool pre, bool alds1 = false) {
   if (mt == 8 && npw == 1 && !dot && KTQR4D_NT_MT == 4 && KTQR4D_NT_RG == 1) {
     return ks ? (const void*)ktqi_gemm_nt_kernel<R, 1, 8, true, 1, true, false, CH, PL>
               : (const void*)ktqi_gemm_nt_kernel<R, 1, 8, true, 1, false, false, CH, PL>;
@@ -1451,6 +1509,9 @@ static const void* nt_fn_pl(int npw, int mt, bool ks, bool dot, bool pre) {
     if (dot)
       return ks ? (const void*)ktqi_gemm_nt_kernel<R, 2, 1, true, 1, true, true, CH, PL>
                 : (const void*)ktqi_gemm_nt_kernel<R, 2, 1, true, 1, false, true, CH, PL>;
+    if (alds1)
+      return ks ? (const void*)ktqi_gemm_nt_kernel<R, 2, 1, true, 1, true, false, CH, PL, true>
+                : (const void*)ktqi_gemm_nt_kernel<R, 2, 1, true, 1, false, false, CH, PL, true>;
     return ks ? (const void*)ktqi_gemm_nt_kernel<R, 2, 1, true, 1, true, false, CH, PL>
               : (const void*)ktqi_gemm_nt_kernel<R, 2, 1, true, 1, false, false, CH, PL>;
   }
@@ -1476,11 +1537,11 @@ static const void* nt_fn_pl(int npw, int mt, bool ks, bool dot, bool pre) {
 }
 
 template <class R, class CH>
-static const void* nt_fn_ch(int npw, int mt, bool ks, bool dot, bool pre, bool pl) {
-  if constexpr (R::FRAC) {
-    if (pl) return nt_fn_pl<R, CH, true>(npw, mt, ks, dot, pre);
+static const void* nt_fn_ch(int npw, int mt, bool ks, bool dot, bool pre, bool pl, bool alds1) {
+  if constexpr (R::FRAC || R::CBV == KTQI_DEV_CB_CUB) {
+    if (pl) return nt_fn_pl<R, CH, true>(npw, mt, ks, dot, pre, alds1);
   }
-  return nt_fn_pl<R, CH, false>(npw, mt, ks, dot, pre);
+  return nt_fn_pl<R, CH, false>(npw, mt, ks, dot, pre, alds1);
 }
 
 template <class R, class CH>
@@ -1498,20 +1559,31 @@ static const void* nt_i8_fn(int mt, bool ks, bool xl, bool chain) {
 }
 
 template <class R>
-static const void* nt_fn(int npw, int mt, bool ks = false, bool dot = false, bool chain = false, bool pre = false, bool pl = false) {
-  return chain ? nt_fn_ch<R, r4dchain>(npw, mt, ks, dot, pre, pl) : nt_fn_ch<R, R4dUnchained>(npw, mt, ks, dot, pre, pl);
+static const void* nt_fn(int npw, int mt, bool ks = false, bool dot = false, bool chain = false,
+                         bool pre = false, bool pl = false, bool alds1 = false) {
+  return chain ? nt_fn_ch<R, r4dchain>(npw, mt, ks, dot, pre, pl, alds1)
+               : nt_fn_ch<R, R4dUnchained>(npw, mt, ks, dot, pre, pl, alds1);
 }
 
-// Plain (not nontemporal) weight loads for an nt_pass launch: fractional K below 3.5 at any row count; from K3.5 the decode
-// form at 9..16 rows (KA 3..4) and the slab form past 32 rows. gfx1201, bench_twopass --cold, the 48 : 16 layer, every load
-// plain against NT: fractional K at 16 rows x0.96-0.976 at K3.25-4.5 (gate_up K3.25 / K4.25 168 / 206 us against K3 146,
-// K4 172 with NT: 8-13 % over the integer mix), x0.98-0.99 at 64 / 128 rows, x0.96-0.99 at K <= 2.5 at every row count;
-// but x1.005-1.02 at K >= 3.5 at 1..8 rows, x1.01-1.03 at K4.25-5.5 at 32 rows and K5.5 at 16, and integer K4 / K5
-// x1.01-1.04, so those keep NT. A fractional tile is 2 m bytes (104 B at K3.25): most 128-B lines hold two waves' tiles.
-// INT8 VERIFY's loop and the GEMV keep NT.
+extern "C" int ktqi_plain_dec_mode(void);
+
+// Plain (not nontemporal) weight loads for an nt_pass launch: on cub (integer and fractional K4.5..K8.0),
+// plain cached loads at T <= 32 share 128-B cache lines across waves and retain leading tiles warmed in
+// the 64 MiB Infinity Cache by TP decode prefetch_beside (KTQI_PLAIN_DEC=0 restores NT; 2 enables plain
+// loads for all fractional mad rates at T <= 16 as well). Cache-hint only: PL toggles kAux, i.e. the
+// nontemporal aux flag on buffer loads / __builtin_nontemporal_load vs a plain deref (NT_LOAD above);
+// the loaded words, plan decode, and accumulation order are identical, so bits are unchanged. The
+// T <= 32 window covers the verify band (c=8..c=16, T=17..32) that previously fell back to NT while
+// nt_slab_mt re-decoded weights per slab; mad behaviour is untouched (pmode >= 2, T <= 16 below).
 template <class R>
 static bool ktqi_plain_loads(int m, int64_t T) {
+  const int pmode = ktqi_plain_dec_mode();
+  if constexpr (R::CBV == KTQI_DEV_CB_CUB) {
+    if (pmode > 0 && T <= 32) return true;
+    return R::FRAC && T > 32;
+  }
   if (!R::FRAC) return false;
+  if (pmode >= 2 && T <= 16) return true;
   return m < 56 || T > 32 || (m < 80 && T > 8 && T <= 16);
 }
 
@@ -1569,8 +1641,13 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   // to avoid streaming and decoding weights twice per step (disable F16 BM=128 via KTQI_F16_BM128=0).
   const bool i8 = qa->i8 && npw == 2 && rg == 1 && mt >= 2 && mt <= 4;
   if (qa->i8x && !i8) return RAD_E_SHAPE;   // a producer's int8 rows: no bf16 rows to fall back on
-  const bool i8_bm128 = i8 && a->T > 64 && a->T <= 128;
-  const bool f16_bm128 = !i8 && npw == 2 && rg == 1 && a->T > 64 && a->T <= 128 && ktqi_f16_bm128_on();
+  const bool i8_bm128 = i8 && a->T > 64;
+  // On F16 nt_pass, BM=128 (NPW=1, MT=8) runs 8 unconditional FP16 tiles, so BM=64 (MT=3, gy=2, 6 tiles,
+  // 4 waves/WG) wins at T = 65..96 (-8..11% on cub f16), while BM=128 wins at T = 97..128 on unsplit wide
+  // vocab heads (ksn<=1), short-K projections (K <= 3072), and high-rate / cub weights.
+  const bool f16_bm128 = !i8 && npw == 2 && rg == 1 && a->T > 96 && a->T <= 128 &&
+                         ktqi_f16_bm128_on() &&
+                         (qa->ksn <= 1 || K <= 3072 || R::CBV == KTQI_DEV_CB_CUB || qa->m >= 72);
   const int eff_npw = (i8_bm128 || f16_bm128) ? 1 : npw;
   const int eff_mt = (i8_bm128 || f16_bm128) ? 8 : mt;
   const int eff_wv = 8 / eff_npw;
@@ -1590,8 +1667,9 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   // ... its rows through an LDS slab from 3 tiles, and at 2 tiles past KTQI_I8V_XL_ROWS rows (direct loads cost ~7.5 us a
   // valid row of the second tile there: K2.75 gate_up 186 -> 216 us from 28 to 32 rows); the same bits either way
   const bool xl = i8_bm128 || eff_mt >= 3 || a->T > KTQI_I8V_XL_ROWS;
+  const bool alds1 = pre1 && !dot && eff_mt == 1 && a->T >= ktqi_alds_min_rows();
   const void* fn = i8 ? nt_i8_fn<R>(eff_mt, ks, xl, use_chain)
-                      : nt_fn<R>(eff_npw, eff_mt, ks, dot, use_chain, pre1, ktqi_plain_loads<R>(qa->m, a->T));
+                      : nt_fn<R>(eff_npw, eff_mt, ks, dot, use_chain, pre1, ktqi_plain_loads<R>(qa->m, a->T), alds1);
   if (!fn) return RAD_E_SHAPE;
 #if KTQR4D_T2
   // The two-pass form: needs the decoded chunk's scratch past the GSCR region (ktqi_nt_scratch sizes both).
@@ -1610,19 +1688,21 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
     int nc = (int)(t2_chunk / ((long long)K * 2)) / T2_BN * T2_BN;
     if (nc < T2_BN) nc = T2_BN;
     p.raw = a->raw;
-    const unsigned nmb = (unsigned)((a->T + T2_BM - 1) / T2_BM);
-    const int t2_grp = ktqi_t2_group_for((int)nmb, K);
+    const int t2_bm = ktqi_t2_bm_for(a->T, a->y_cols, K);
+    const unsigned nmb = (unsigned)((a->T + t2_bm - 1) / t2_bm);
+    const int t2_grp = ktqi_t2_group_for((int)nmb, K, t2_bm);
     for (int c0 = 0; c0 < a->y_cols; c0 += nc) {
       const int ncols = min(nc, a->y_cols - c0);
       p.n_expert = c0;
       p.top_k = ncols;
       const size_t tiles = (size_t)(ncols / 16) * (K / 16);
       const unsigned wnb = ktqi_cliff_rows((unsigned)((tiles + 7) / 8), 1u, 8u);
-      if (hipLaunchKernel(df, dim3(wnb), dim3(256), qargs, 0, (hipStream_t)stream) != hipSuccess)
+      if ((!qa->raw_hit || c0 != 0) &&
+          hipLaunchKernel(df, dim3(wnb), dim3(256), qargs, 0, (hipStream_t)stream) != hipSuccess)
         return RAD_E_DEVICE;
       const unsigned nnb = (unsigned)(ncols / T2_BN);
       const unsigned grid = ktqi_cliff_rows(nmb * nnb, 1u, 8u);
-      if (ktqi_t2_gemm_go(&q, grid, t2_grp, stream) != RAD_OK)
+      if (ktqi_t2_gemm_go(&q, grid, t2_grp, t2_bm, stream) != RAD_OK)
         return RAD_E_DEVICE;
     }
     return RAD_OK;

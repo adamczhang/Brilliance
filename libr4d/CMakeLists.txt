@@ -92,6 +92,9 @@ set(R4D_UNITS
   "r4d_attn_paged_h128_gqa2|"
   # Sixteen queries per KV head at head_dim 128 (Nemotron-H's 32 over 2 at one or two ranks).
   "r4d_attn_paged_h128_gqa16|"
+  # The same ratio's sliding window at decode and verify heights: Muse Glimmer 1.5's window layers
+  # (32 query heads over 2, window 2048), up to a sixteen-wave workgroup.
+  "r4d_attn_paged_h128_gqa16w|"
   # Seven queries per KV head at head_dim 128: Nanbeige4.3-33B (56 over 8). Seven divides neither
   # 384 nor 64, so the unit runs 21 warps and caps a decode workgroup at 63 rows; see its header.
   "r4d_attn_paged_h128_gqa7|"
@@ -143,6 +146,7 @@ set(R4D_UNITS
   # launches behind one entry point: the mix depends on every column of the low-rank waist, so it
   # needs a grid-wide barrier.
   "r4d_hc_bf16|"
+  "r4d_hc_bf16_tiled|"
   "r4d_dsa|"
   "r4d_mla|"
   # Hy4-flash: absorbed MLA with a per-head sink (paged with a window, and over a selection).
@@ -214,7 +218,9 @@ set(R4D_UNITS
   "r4d_moe_iqr|"
   "r4d_moe_mxfp4|"
   "r4d_logits_vocab|"
+  "r4d_muse_qad|"
   "r4d_quant_act_fp8|"
+  "r4d_had_rotate|"
   "r4d_fused_quant|"
   "r4d_dflash_conv_fused|"
   "r4d_gram_accum|"
@@ -244,8 +250,21 @@ set(R4D_UNITS
   # Inkling 2 loop controller and plane-copy fusions (device-only).
   "r4d_inkling|"
   # The GEMMs over llama.cpp's native blocks (GGUF imports): gemm_nt_ggml, moe_gemm_ggml,
-  # logits_gemm_ggml and embed_lookup_ggml.
+  # logits_gemm_ggml and embed_lookup_ggml, split across kernel families for parallel builds.
   "r4d_ds41_ggml|"
+  "r4d_ds41_ggml_gemv|"
+  "r4d_ds41_ggml_gemv_iq|"
+  "r4d_ds41_ggml_md|"
+  "r4d_ds41_ggml_md_iq1s|"
+  "r4d_ds41_ggml_md_iq1s_xm|"
+  "r4d_ds41_ggml_md_iq1s_xm2|"
+  "r4d_ds41_ggml_md_iq2|"
+  "r4d_ds41_ggml_mdd|"
+  "r4d_ds41_ggml_mdd_iq2|"
+  "r4d_ds41_ggml_tiled|"
+  "r4d_ds41_ggml_wm_iq|"
+  "r4d_ds41_ggml_wm_q|"
+  "r4d_ds41_ggml_wm_q2|"
   # gemm_nt_ggml / logits_gemm_ggml at decode heights over IQ2_XXS and Q8_0 blocks: the bf16 WMMA
   # with the weight as the B operand (called from r4d_ds41_ggml's gg_gemm).
   "r4d_ggml_wmma|"
@@ -324,7 +343,10 @@ endif()
 # descriptions and fusion claims. They are pure host C++ that includes neither r4d.h nor
 # hip_runtime.h, so these tables compile and can be inspected without ROCm.
 set(R4D_DECLARATION r4d_rows.cpp r4d_layout.cpp r4d_fp8_layout.cpp r4d_iqr_layout.cpp r4d_shapes.cpp
-                    r4d_fuse.cpp r4d_hsimd.cpp)
+                    r4d_fuse.cpp r4d_hsimd.cpp r4d_muse_qad.cpp)
+# Only the stock plugin links the QAD launchers. Leave standalone host tables
+# and generated private overlays independent of the new translation units.
+set_property(SOURCE r4d_rows.cpp APPEND PROPERTY COMPILE_DEFINITIONS R4D_HAVE_MUSE_QAD=1)
 # The relayouts' hot loops, once per CPU level (r4d_hsimd.h); r4d_hsimd.cpp picks one at runtime.
 include(${CMAKE_CURRENT_LIST_DIR}/../cmake/RadSimdLevels.cmake)
 rad_simd_level_objects(r4d_hsimd ${CMAKE_CURRENT_SOURCE_DIR}/r4d_hsimd_kernels.cpp R4D_HSIMD_OBJS

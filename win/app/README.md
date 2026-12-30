@@ -1,21 +1,19 @@
 # Brilliance desktop host
 
+The default **Full** edition (`-win64-full.zip`) includes Desktop. **Server** (`-win64-server.zip`)
+includes the same engine, profiles and [API launcher](../SERVER.md). Keep each edition
+in its own fresh folder.
+
 Open `Brilliance Desktop.exe` at the top of the extracted Windows x64 ZIP. It finds the Dashboard in the active package and opens its native window. Closing the window drains Brilliance by default. To keep serving, choose **Keep running in the notification area when closed** in **Settings** or **Keep running when closed** in the window's system menu. The notification-area icon offers **Open Brilliance Desktop** and **Quit Brilliance Desktop**. Double-clicking `Brilliance Desktop.exe` again opens or restores the existing window for that install.
 
 For the production API, run `".\Brilliance Server.cmd" <profile>` in Command Prompt from the install folder or
 `& ".\Brilliance Server.cmd" <profile>` in PowerShell. Double-click the server launcher for the recommended profiles.
 
-The welcome screen opens at launch unless **Don't show this again** is selected.
-It opens the sandbox, prepares a prompt for a local coding agent, and opens the offline server guide.
-The checkbox lives in `user/dashboard/preferences.json`, shared by updated and rolled-back packages.
-The sidebar **Welcome** button always opens the screen.
+Desktop opens on **Models**. The model server runs locally. The
+[Desktop guide](../DASHBOARD.md) covers choosing a file, starting the server,
+using Chat and running BetterBench in Full.
 
-In **Local Models**, **Switch to …** checks the new profile and its files, port, API key reference and
-estimated host RAM before asking the current server to stop. A failed check leaves it running.
-If an update fails after shutdown preparation, Desktop resumes accepting Sandbox and scheduled work;
-it does not restart cancelled requests or reload a stopped model.
-
-The bootstrap is a small C++20 Win32 executable. The versioned host uses Microsoft's WebView2 COM interfaces through `WebView2Loader.dll`. Both executables use the project's pinned clang and Windows toolchain with a static C++ runtime. WebView2 owns rendering. The bundled Python companion owns the loopback HTTP server, Goose, and managed Radiance.
+The bootstrap is a small C++20 Win32 executable. The versioned host uses Microsoft's WebView2 COM interfaces through `WebView2Loader.dll`. Both executables use the project's pinned clang and Windows toolchain with a static C++ runtime. WebView2 owns rendering. The bundled Python companion owns the loopback HTTP server, µPi chat process and managed Radiance.
 
 ## Portable layout
 
@@ -25,6 +23,7 @@ Evergreen Standalone Installer (x64) and gives the private runtime location.
 
 ```text
 Brilliance Desktop.exe
+Updater.exe
 Brilliance Server.cmd
 README.txt
 serve.ps1
@@ -37,24 +36,59 @@ versions/<version>/             active after side-by-side update
 current                         junction to the active version
 ```
 
-A flat ZIP starts with its package files at the top level. Each package includes the following paths.
+A flat ZIP starts with its package files at the top level. Full includes the following paths.
 
 | Path | Purpose |
 | --- | --- |
 | `Brilliance Desktop.exe` | Stable root bootstrap |
+| `Updater.exe` | External whole-installation updater |
 | `Brilliance Server.cmd` | Foreground API launcher that forwards to root `serve.ps1` |
 | `MANIFEST.json` | Package identity and verified file hashes |
 | `README.txt` and `docs/` | Offline quick start and bundled guides |
 | `bin/BrillianceDashboard.exe` | Versioned Windows desktop host |
 | `bin/WebView2Loader.dll` | x64 Microsoft loader from the pinned SDK |
 | `dashboard/dashboard.py` | Versioned companion and its sibling renderer assets |
-| `runtime/python/python.exe` | Private x64 Python and its standard library and DLLs |
-| `tools/goose/goose-acp.exe` | Private Goose ACP |
-| `tools/goose/goose.exe` | Inert notice required by earlier updaters. It launches nothing. |
+| `runtime/python/python.exe` | Package-local x64 Python shared by the launcher and Desktop |
+| `engine/` | Model header reader, plugin selection and compatibility checks |
+| `tools/upi/upi.exe` and `tools/upi/LICENSE.txt` | Private µPi 0.5.15 and its license |
+| `libexec/brilliance/verified-models.json` | Recorded model configurations and checks |
 | `tools/dashboard.ps1` | Optional browser launcher |
 | `runtime/webview2/` | Optional x64 Fixed Version runtime shipped with the package |
 
-The bootstrap follows `current` and supports `current.old` during an interrupted switch. It uses the flat package before the first update. It resolves the junction to a physical version before launching its host, which keeps that version pinned for the session. The WebView2 profile, companion state and data use the stable `user` tree. The process has one instance per canonical install root and Windows session. It holds the instance while the companion starts or drains.
+The bootstrap follows `current`, then `current.old` during an interrupted
+switch, then the flat package. It pins the host directory for the session.
+The WebView2 profile, companion state and data use the stable `user` tree.
+The process has one instance per canonical install root and Windows session.
+It holds the instance while the companion starts or drains.
+
+### Desktop and engine selection
+
+Desktop has its own staging step and can run without a bundled engine.
+It keeps its renderer, private Python and µPi in the app folder. The
+companion can use a separate local Full or Server installation for managed
+inference. See the [Desktop guide](../DASHBOARD.md#choose-an-installation).
+
+The command-line launcher reads model headers and chooses plugins using
+the installation's `engine/` modules. These run with the standard library,
+without starting the Dashboard or loading chat or benchmark tools. Standalone
+Desktop carries the same helpers for inspecting models. When you select a
+different installation, its launcher makes the final choice for the server.
+
+`Updater.exe` runs the active package's `libexec/brilliance/update.ps1`
+directly. Its source, build and tests live in `win/updater/`.
+It works without launching Desktop, the server or Python. Desktop has no
+update controls, feed checks or installer. On releases with both editions, only
+the [December 27 portable updater](../DASHBOARD.md#update-brilliance) uses the
+plain `-win64.zip` bootstrap. It offers the latest stable Full on reopen.
+Choosing another local engine in Desktop leaves the updater pointed at
+its own installation. Updates, repair and rollback apply to the whole
+installation and keep its edition.
+
+The `components` section of `MANIFEST.json` records which component owns
+each packaged file. Desktop checks compatibility before selecting an
+engine. Older packages without this section use the original installation
+checks. The shared Python runtime stays available to the command line
+when Desktop and its optional tools are absent.
 
 The host first probes for Evergreen WebView2. If it is missing, it probes the package's `runtime/webview2` and then the install root's `WebView2Runtime`. Each fixed-runtime directory must contain `msedgewebview2.exe` directly. If both probes fail, the error dialog gives the folder and Microsoft's x64 Fixed Version download page. [Microsoft WebView2 distribution guidance](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution)
 
@@ -62,58 +96,97 @@ The host opens the companion with hidden process creation, absolute paths and in
 
 ## Desktop workflows
 
-Sandbox uses the bundled Goose ACP process for chats, History and reviewed recipe runs. The
-provider and model determine which attachments, usage details, thinking controls and tool actions
-are available. Desktop runs Memory and Tutorial as local stdio MCP extensions with its private Python.
-It schedules recipes with bundled ACP. No Goose CLI is installed or downloaded. See the user guide for History transfer, recipe review, and **Recipes → Schedules**.
-[Brilliance Desktop guide](../DASHBOARD.md)
+**Models** uses a packaged registry based on 61 inputs and 131 launches across both editions.
+The results apply to the recorded files, profiles, hardware and checks. A local
+file can still be selected without a verified entry. Download review uses the
+selected installation's catalog. Desktop does no live discovery.
 
-The pinned Goose runtime handles structured forms. Goose retains accepted answers with its native
-chat history until that chat is deleted. Requests to open a URL from an MCP form are currently
-unsupported. A supported keyed provider needs its own **Provider access** opt-in for schedules.
-The keyed schedule check uses a credential stand-in. Live keyed execution with Windows Credential
-Manager remains unverified. Providers requiring browser sign-in are unavailable for schedules.
+**Chat** uses the bundled µPi with the local Brilliance endpoint on loopback.
+Optional **Agent** mode limits workspace tools to read-only access. There is no
+external provider selection, remote control, scheduling, recipe runner, memory
+extension or computer use. Desktop does not import Goose history automatically.
 
-**Local Models → Discover on Hugging Face** lists popular Hugging Face repos with a Radiance `.rad`
-container. The companion asks Hugging Face anonymously, only when the section opens or **Refresh** is
-pressed, and saves the lists for an hour in `user/dashboard/discover-cache.json`. Download opens the
-usual download review; a community container is marked untested there. **Settings → Show Discover**
-turns it off. [Discover models on Hugging Face](../DASHBOARD.md#discover-models-on-hugging-face)
-
-On a PC with no model yet, the Sandbox suggests a first model that matches the largest graphics card
-and opens its download review; after the download, the app loads it and opens the chat. Local Models
-shows a fit hint on every profile, the load's progress, and a plain-language cause when a load fails.
-**Help** in the sidebar opens the desktop guide's glossary, and ⓘ buttons explain terms in place.
-[Start with a first model](../DASHBOARD.md#start-with-a-first-model)
+**BetterBench** in Full defaults to Quick with advanced options
+collapsed. Standalone Desktop omits BetterBench, even when it selects Full.
 
 ## Build and check
 
 Build using `win/app/build.ps1`. Pass `-Toolchain` the existing `.toolchain/toolchain.json`, `-WebView2Sdk` the unpacked SDK directory, and `-OutDir` a project-local build output directory. The build uses the Windows SDK and MSVC version recorded in the manifest. The build reads local inputs only. Use Microsoft.Web.WebView2 `1.0.2903.40` for this host. [Microsoft SDK package](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.2903.40)
 
-Use `-TestHooks` for the validation build. Run `win/app/tests/run.py --out <output> --d1 <checkout> --python <portable Python directory> --goose <goose-acp.exe>` with Python. The test suite opens a hidden native WebView2 window with GPU acceleration disabled, loads D1 and exits through the companion control pipe. The fixture tests also exercise the native host with a synthetic drain refusal and retry. `-WithoutWebView2` with `-TestHooks` builds only for checks that can run without the SDK. Release packaging uses the default build switches.
+Use `-TestHooks` for the validation build. Run `win/app/tests/run.py --out <output> --d1 <checkout> --python <portable Python directory> --upi <upi.exe>` with Python. The test suite opens a hidden native WebView2 window with GPU acceleration disabled, loads D1 and exits through the companion control pipe. The fixture tests also exercise the native host with a synthetic drain refusal and retry. `-WithoutWebView2` with `-TestHooks` builds only for checks that can run without the SDK. Release packaging uses the default build switches.
 
 ## Package the desktop app
 
-Use `win/package.ps1` with the Brilliance build directory. Packaging builds the native host
-from the checkout and stages the pinned Python from the toolchain manifest. Point
-`-WebView2Sdk` to the extracted NuGet SDK, `-GooseAcp` to the Windows x64 Goose ACP 1.62.0
-executable and
-`-GooseLicense` to the upstream license shared by both executables.
-The build needs no CLI archive. Desktop offers to download it on demand and verifies both hashes.
-The defaults are `.toolchain/webview2/`, `.toolchain/goose/goose-acp.exe`,
-and `LICENSE.txt` beside Goose.
-[Goose release](https://github.com/aaif-goose/goose/releases/tag/v1.62.0) · [Goose license](https://raw.githubusercontent.com/aaif-goose/goose/v1.62.0/LICENSE)
+Use `win/app/package-desktop.ps1` to create a runnable Desktop folder for
+local testing. Use `win/package.ps1 -Edition Full` with the Brilliance build directory
+to create the Full ZIP (the default). Both use `win/app/stage-desktop.ps1` to build the native host
+from the checkout. Full supplies the shared Python runtime. The standalone build
+stages its own Python from the toolchain manifest. Supply the extracted SDK with
+`-WebView2Sdk`, the pinned Windows x64 µPi 0.5.15 executable with `-UpiExe`
+and its license with `-UpiLicense`. Defaults are `.toolchain/webview2/`,
+`.toolchain/upi/upi.exe` and `LICENSE.txt` beside the executable.
+The staging script verifies the executable hash before and after copying it.
 
-Set `-BetterBenchDir` to the local BetterBench checkout when it is somewhere
+For Full only, set `-BetterBenchDir` to the local BetterBench checkout when it is somewhere
 other than beside the Brilliance checkout. Packaging uses the pinned source
 commit and the checkout's NumPy 2.5.5 Windows x64 CPython 3.13 installation in
 `.venv`. Both are installed in the private Python as part of packaging.
 
 The package manifest covers the native launcher, renderer, private runtimes, and notices.
-During an update the updater keeps the desktop and server launchers at the root, or copies them
-from the verified package if absent. Both follow the active version after rollback.
-The new host finishes removing the old flat files
-after the old host has exited. The stable `user/` directory holds session history and settings.
+During an update the updater keeps the Desktop, server and updater launchers at the root,
+or copies missing launchers from the verified package. They follow the active version after rollback.
+The stable `user/` directory holds settings and local data.
+
+### Package boundaries
+
+- **Server** owns the API, service, profiles, model management, inference providers and
+  private Python. Both editions use the same serving files.
+- **Diagnostics & Tools** owns inspection, stack resolution, conversion, hardware validation,
+  BetterBench and NumPy. It requires the matching Server version.
+- **Desktop** includes the native host, dashboard and µPi. The standalone build includes its
+  own Python and `README-desktop.txt`. Select a local installation in Settings to run models.
+- **Updater** builds separately with `win/updater/build.ps1 -Toolchain <manifest> -OutDir <output>`
+  and updates a whole Full or Server installation.
+
+`win/package.ps1 -Edition Both` creates Full with all four components and Server with
+Server and Updater. Both ZIPs keep the existing launcher and runtime paths. The root
+manifest indexes the file lists and digests in `components/<id>/MANIFEST.json`.
+Use `-ComponentRoot <folder>` for a separate build tree per component under each package
+name. These trees contain the files each component contributes to the ZIP. Use
+`win/app/package-desktop.ps1` for a self-contained Desktop build.
+
+To test the tools headlessly, run the following from the source checkout with a fresh
+Full extraction and a new destination outside it.
+
+```powershell
+python -I -B win/tools/stage_components.py <full-folder> <new-folder> --with-tools
+```
+
+This creates a local Server and Diagnostics workspace with an empty `user/` folder.
+From the new folder, run `& ".\Brilliance Server.cmd" -ListProfiles` in PowerShell
+to check the launcher offline. For a GPU build, follow the
+[RDNA4 validation guide](../rdna4/VALIDATE-RDNA4.md) using the workspace's
+`tools/validate-rdna4.ps1`. The validator reads the source package name, version,
+commit, HIP runtime and GPU targets from `components/validation.json`. Older
+validators that require a root manifest must run in the Full extraction.
+
+The workspace omits Desktop, Updater and the root `MANIFEST.json`. Keep the two
+component receipts in place. To change versions or replace damaged files, recreate
+the workspace in a fresh directory from a complete Full extraction. Only complete
+Full and Server installations support updates and repair.
+
+Edit `win/libexec/model-catalog.json` for download metadata and display
+labels. Match downloads by repository, revision and remote filename.
+If two revisions use the same filename, keep one in the base directory
+and give the other a distinct `local_dir`. This keeps both copies on disk.
+Use the YAML profiles for server settings and the README tables for
+recommendations. Packaging generates `profiles/catalog.json` from those
+inputs and verifies the generated data before creating the ZIP.
+
+The package audit verifies a single owner for every file in the manifest,
+the component digests and the required versions. The updater checks the
+contract and file hashes without importing Python from the package it is
+about to install. Individual component updates remain disabled.
 
 ### Private companion protocol
 
@@ -121,20 +194,16 @@ The native host runs the package's Python with `-E -s -B -u` and the following a
 
 ```text
 dashboard/dashboard.py --desktop --port 0 --user-dir <root>/user
-  --state-dir <root>/user/dashboard --goose <active>/tools/goose/goose-acp.exe
+  --state-dir <root>/user/dashboard --upi <active>/tools/upi/upi.exe
 ```
 
 The protocol uses flushed ASCII stdout lines, one message per line. Ordinary Python and PowerShell diagnostics go to stderr, which the launcher directs to `user/dashboard/companion.log`.
 
 - **Startup.** After binding and constructing the desktop companion, write `READY <port>` once. The host opens `http://127.0.0.1:<port>/`.
-- **Native quit.** On `QUIT` from stdin or EOF, gate new model starts, download confirmations and Goose requests. Coordinate with any launch or drain already in progress. Close Goose work and use the existing Ctrl-Break and exit-wait logic for any owned Radiance server. Exit zero after the drain and HTTP server cleanup complete. Leave externally managed servers alone.
-- **Native scheduler.** The Desktop companion owns the local cron clock and SQLite history.
-  It starts one isolated Goose ACP process per occurrence over standard input and output.
-  There is no dedicated scheduling server. Local requests use the existing Dashboard listener
-  with a separate per-run token and the approved model. The clock continues in the tray with
-  Keep running enabled. Quit and update stop new starts, cancel active runs and wait for the
-  workers. Reopening restores approved definitions and pauses.
+- **Theme.** The host reads `user/dashboard/preferences.json` before creating the window. After `/api/preferences/theme` saves a choice, emit `THEME dark`, `THEME light`, or `THEME system`. The host applies the matching title bar and canvas, resolves `system` from `AppsUseLightTheme`, and follows `WM_SETTINGCHANGE` for OS changes.
+- **Native quit.** On `QUIT` or EOF, refuse new work, close chat and coordinate
+  with any launch or drain in progress. Use Ctrl-Break and wait for owned
+  Radiance processes. Leave externally managed servers alone.
 - **Drain failure.** If the engine or its ranks remain, write the reason to stderr and emit `DRAIN_FAILED`. Keep the companion and the engine's tracking alive and accept a later `QUIT`. On parent EOF, attempt a drain and keep ownership information and diagnostics if it fails. The host never terminates the engine or the companion forcibly.
-- **D6 reopen.** After an installed update has been verified and the user chooses to reopen, write `REOPEN` and exit zero. The bootstrap passes the old bound port to the new host. The companion sends this from its private process channel.
 
 The new desktop arguments alter only desktop mode. Keep the existing loopback request validation for renderer actions.

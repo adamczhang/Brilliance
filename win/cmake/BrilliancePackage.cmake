@@ -35,16 +35,32 @@ function(brl_expected_package build_files installed_files)
     elseif(NOT when STREQUAL "always")
       message(FATAL_ERROR "Unknown package condition for ${project}: ${when}")
     endif()
+    # Match plugin_families.py's core projects. Other extensions can share a
+    # home with stock plugins without joining the native engine build.
+    set(provider "")
+    if(project MATCHES "^(radiance|spechub|glm|relicy2k)$")
+      set(provider engine)
+    elseif(project STREQUAL "ktq")
+      set(provider ktq)
+    endif()
     string(REPLACE " " ";" files "${files}")
     foreach(name IN LISTS files)
       if(NOT type STREQUAL "asset")
         list(APPEND build "${build_home}/${kind}/${name}")
+        if(provider)
+          list(APPEND build_${provider} "${build_home}/${kind}/${name}")
+          list(APPEND installed_${provider} "${install_home}/${kind}/${name}")
+        endif()
       endif()
       list(APPEND installed "${install_home}/${kind}/${name}")
     endforeach()
   endforeach()
   set(${build_files} "${build}" PARENT_SCOPE)
   set(${installed_files} "${installed}" PARENT_SCOPE)
+  foreach(provider IN ITEMS engine ktq)
+    set(${build_files}_${provider} "${build_${provider}}" PARENT_SCOPE)
+    set(${installed_files}_${provider} "${installed_${provider}}" PARENT_SCOPE)
+  endforeach()
 endfunction()
 
 function(brl_package_mismatch out expected actual)
@@ -70,6 +86,14 @@ function(brl_package_mismatch out expected actual)
   set(${out} "${errors}" PARENT_SCOPE)
 endfunction()
 
+# The Windows finishing pass registers HIP runtime DLLs after the plugin check.
+function(brl_install_engine_runtime)
+  get_property(dlls GLOBAL PROPERTY BRL_RUNTIME_DLLS)
+  if(dlls)
+    install(FILES ${dlls} DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT brl-engine EXCLUDE_FROM_ALL)
+  endif()
+endfunction()
+
 function(brl_check_registrations)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/package.tsv")
   brl_expected_package(expected installed)
@@ -88,13 +112,52 @@ function(brl_check_registrations)
     message(FATAL_ERROR "Windows plugin registration mismatch:\n${errors}")
   endif()
   file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/shipped-plugins.txt" CONTENT "${manifest}" NEWLINE_STYLE UNIX)
+  list(JOIN expected "\n" contents)
+  file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/expected-build-plugins.txt" CONTENT "${contents}\n" NEWLINE_STYLE UNIX)
   list(JOIN installed "\n" contents)
   file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/expected-package.txt" CONTENT "${contents}\n" NEWLINE_STYLE UNIX)
+
+  # Look up the registered target by its full build path. Shadow plugins can
+  # have the same output name as a stock plugin in another directory.
+  foreach(provider IN ITEMS engine ktq)
+    add_custom_target(brl-${provider})
+    foreach(path dest IN ZIP_LISTS expected_${provider} installed_${provider})
+      list(FIND actual "${path}" index)
+      list(GET plugins ${index} plugin)
+      add_dependencies(brl-${provider} ${plugin})
+      if(provider STREQUAL "engine")
+        # The ordinary engine install includes tools and selftests. This
+        # explicit component stages just the native runtime and its plugins.
+        get_filename_component(directory "${dest}" DIRECTORY)
+        install(FILES "$<TARGET_FILE:${plugin}>" DESTINATION "${CMAKE_INSTALL_DATADIR}/${directory}"
+                COMPONENT brl-engine EXCLUDE_FROM_ALL)
+      endif()
+    endforeach()
+    list(JOIN installed_${provider} "\n" contents)
+    file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/expected-${provider}-plugins.txt"
+         CONTENT "${contents}\n" NEWLINE_STYLE UNIX)
+  endforeach()
+
+  set(programs radiance rad-convert rad-info rad-schemas)
+  add_dependencies(brl-engine ${programs})
+  install(TARGETS ${programs} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+          COMPONENT brl-engine EXCLUDE_FROM_ALL)
+  cmake_language(DEFER CALL brl_install_engine_runtime)
+  # Full installs already include win/licenses in RadWindows.cmake.
+  install(DIRECTORY "${CMAKE_SOURCE_DIR}/win/licenses/" DESTINATION share/doc/radiance/third_party
+          COMPONENT brl-ktq EXCLUDE_FROM_ALL FILES_MATCHING PATTERN "radiance-ktq*")
 endfunction()
 
 # cmake -DBRL_BUILD=<build> -DBRL_DATA=<fresh-prefix>/share -P BrilliancePackage.cmake
 if(CMAKE_SCRIPT_MODE_FILE STREQUAL CMAKE_CURRENT_LIST_FILE)
-  file(STRINGS "${BRL_BUILD}/expected-package.txt" expected)
+  if(DEFINED BRL_PROVIDER)
+    if(NOT BRL_PROVIDER MATCHES "^(engine|ktq)$")
+      message(FATAL_ERROR "Invalid provider: ${BRL_PROVIDER}")
+    endif()
+    file(STRINGS "${BRL_BUILD}/expected-${BRL_PROVIDER}-plugins.txt" expected)
+  else()
+    file(STRINGS "${BRL_BUILD}/expected-package.txt" expected)
+  endif()
   file(GLOB actual RELATIVE "${BRL_DATA}" "${BRL_DATA}/radiance*/kernels/*.dll"
        "${BRL_DATA}/radiance*/architectures/*.dll" "${BRL_DATA}/radiance*/quantizers/*.dll"
        "${BRL_DATA}/radiance*/python/*.py")

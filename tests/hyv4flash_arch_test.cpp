@@ -3663,6 +3663,32 @@ TEST(ktq_routed_experts_are_served_by_the_ktq_ops_over_the_bf16_latent) {
             }
 }
 
+TEST(file_tier_keeps_iqr_and_legacy_exl3_experts_whole) {
+    auto iqr = [](RadBuilder* b) {
+        bf16_encs(b);
+        b->encs[0].second = b->encs[1].second = enc_trellis(RAD_U4, true);
+    };
+    for (auto encs : { +iqr, exl3i_encs })
+        for (int world : { 2, 4 })
+            for (int rank = 0; rank < world; ++rank) {
+                auto mk = mini_meta(true, g_ktq_ff);
+                RadBuilder b;
+                encs(&b);
+                auto ctx = build_ctx(rank, world);
+                ctx.expert_file_tier = 1;
+                G3Env g3env;
+                REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+                const auto& s = hyv4flash::models[rank]->s;
+                CHECK_EQ(s.n_expert_r, 8 / world);
+                CHECK_EQ(s.expert_base, rank * (8 / world));
+                CHECK_EQ(s.n_ff_exp_r, g_ktq_ff);
+                for (const auto& w : b.weights)
+                    if (w.name.find("_exps.") != std::string::npos)
+                        CHECK_EQ(w.d.shard, (int)RAD_SHARD_NONE);
+                steps_clean_at(b, rank, world);
+            }
+}
+
 TEST(ktq_routed_experts_are_whole_a_rank_on_request) {
     setenv("RADIANCE_HY4_EXPERTS_WHOLE", "1", 1);
     for (int world : { 2, 4 })

@@ -289,6 +289,8 @@ static void wave_barrier(int w) {
     me.waiting = 0;
 }
 
+void emu_wave_barrier() { wave_barrier((int)S.f[S.cur].tid.x >> 5); }
+
 /* Every lane posts `v` to the wave's exchange slots and passes the wave barrier; the slots of this
  * exchange are returned for the caller to read. `tag` names the op and its wave-uniform operand:
  * lanes that met at different ops (a cross-lane op called under divergence, each side reaching

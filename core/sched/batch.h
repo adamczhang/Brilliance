@@ -146,12 +146,16 @@ public:
         const RadKVStream* const* kv_streams = nullptr;
     };
 
+    BatchBuilder() = default;
+    ~BatchBuilder() { fini(); }
+    BatchBuilder(const BatchBuilder&) = delete;
+    BatchBuilder& operator=(const BatchBuilder&) = delete;
+
     /* `prog` is non-const because derived buffers are written into its arena, whose pointer lands
      * in BufferInfo::ptr after the buffer plan runs. */
     int  init(Program& prog, const Config& cfg, const ChunkGeometry& geo,
               const KVGeom& kvg, const std::vector<RankIO>& ranks);
     void fini();
-    ~BatchBuilder();
 
     /* Whether the program declares a `conv_state_index` derivation. Ahead planning cannot guess
      * its next cursor before the commit advances it, so the scheduler keeps ahead off for such
@@ -408,6 +412,8 @@ private:
         int64_t     capacity = 0;       /* elements */
         int64_t     produced = 0;
         BufferInfo* buf = nullptr;
+        /* Each rank's own handle for the buffer; `handle` is the first rank's. */
+        std::vector<rad_buf> rank_handle;
     };
 
     Program*      prog_ = nullptr;
@@ -449,6 +455,8 @@ private:
     std::vector<Pending> pending_;             /* [rank]; rank 0's is never used */
     /* Per group, this build's block-table pitch: sized before the span is reserved. */
     std::vector<int64_t> pitch_;
+    /* Per (group, seq) KV views gathered once in build() and reused by build_groups(). */
+    std::vector<SeqGroupView> seq_views_;
 
     /* What every rank's slab holds in its block-table region, so a build stages only what changed.
      * At long context a table is thousands of entries per group, too many to restage every build.

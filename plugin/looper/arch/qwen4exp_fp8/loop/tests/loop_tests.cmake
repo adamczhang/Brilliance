@@ -48,11 +48,15 @@ set(HC_CASCADE_TEST_ADAPTER "" CACHE FILEPATH
 # the mtp-draft-head-q2 option change the declared graph's hash; every step trace and op count stays the same.
 # Moved 2026-12-21 to the Radiance 2.12.0 merge (ce6f414b2460): 2.12's rad_block_mtp_hc.h and arch/common changes
 # move the declared graph's hash at TP1, TP2 and TP4; again every step trace and op count stays the same.
-set(LOOP_TEST_STOCK_REF "ce6f414b2460" CACHE STRING
+# Radiance 2.14 (8890e264c1c3) changes the shared attention, GDN and MoE declarations.
+# Stock prefill and mixed traces change along with graph hashes. Compare every Looper
+# variant against the frozen build with the obsolete logits edge removed (ffa1adfb56ce).
+# Keep all issue and lint checks.
+set(LOOP_TEST_STOCK_REF "ffa1adfb56ce" CACHE STRING
     "Radiance Looper tests: the commit whose qwen4exp_fp8 the stock fingerprint and source checks compare with")
 # A build tree configured before a move keeps the old value in its cache; move it there too.
-if(LOOP_TEST_STOCK_REF STREQUAL "24e0aae529be" OR LOOP_TEST_STOCK_REF STREQUAL "44b0b14a2d27")
-  set(LOOP_TEST_STOCK_REF "ce6f414b2460" CACHE STRING
+if(LOOP_TEST_STOCK_REF STREQUAL "8890e264c1c3" OR LOOP_TEST_STOCK_REF STREQUAL "ce6f414b2460" OR LOOP_TEST_STOCK_REF STREQUAL "24e0aae529be" OR LOOP_TEST_STOCK_REF STREQUAL "44b0b14a2d27")
+  set(LOOP_TEST_STOCK_REF "ffa1adfb56ce" CACHE STRING
       "Radiance Looper tests: the commit whose qwen4exp_fp8 the stock fingerprint and source checks compare with" FORCE)
 endif()
 

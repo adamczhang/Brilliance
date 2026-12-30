@@ -32,3 +32,23 @@ __device__ __forceinline__ uint32_t q8_pack4(float a, float b, float c, float d,
         return (uint32_t)pk;
     }
 }
+
+// 128-wide Hadamard followed by per-(row, 128) symmetric int8 quantization over a bf16 row staged
+// in LDS. The caller publishes `row` behind a barrier first.
+template <uint32_t THR>
+__device__ __forceinline__ void q8_row_had_i8g(const uint16_t* row, signed char* __restrict__ q,
+                                               float* __restrict__ s, uint32_t n) {
+    const uint32_t lane = threadIdx.x & 31u, wave = threadIdx.x >> 5;
+    for (uint32_t kb = wave; kb < n / 128u; kb += THR / 32u) {
+        const uint32_t c0 = kb * 128u + lane * 4u;
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = __uint_as_float((uint32_t)row[c0 + j] << 16);
+        r4d_fwht_wave<128>(v, (int)lane);
+        float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+        m = r4d_wave_max(m);
+        const float sc = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
+        if (lane == 0) s[kb] = sc;
+        *(uint32_t*)(q + c0) = q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
+    }
+}

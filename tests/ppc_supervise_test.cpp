@@ -42,6 +42,14 @@
 using namespace rad;
 using namespace rad::ppc;
 
+#if defined(_WIN32)
+TEST(ppc_stack_capture_uses_the_rank_installation) {
+    CHECK(stacks_for_rank_image({}).empty());
+    CHECK_EQ(stacks_for_rank_image(R"(C:\my install\bin\radiance.exe)"),
+             std::string(R"(C:\my install\bin\brl-stacks.exe)"));
+}
+#endif
+
 TEST(ppc_probe_bdfs) {
     using namespace rad::ppc;
     const std::string head = "ppc-probe total=3 cards=0,2";

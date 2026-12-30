@@ -277,6 +277,12 @@ static int pick_arch(Registry& r, const std::string& home, const std::string& ar
                     arch_id.c_str(), home.c_str(), have.empty() ? "(none)" : have.c_str());
         return RAD_E_NOTFOUND;
     }
+#if defined(_WIN32)
+    if (!out->arch_plugin.empty() && !r.plugin(out->arch_plugin)) {
+        RAD_ERR("could not activate architecture plugin '%s'", out->arch_plugin.c_str());
+        return RAD_E_ABI;
+    }
+#endif
     return RAD_OK;
 }
 
@@ -339,7 +345,13 @@ int rad_tools_load_plugins(const std::string& home, const std::vector<std::strin
 
     std::vector<std::string> adirs = home_subdirs(home, "architectures");
     if (adirs.empty()) adirs.push_back(first + "/architectures");
+#if defined(_WIN32)
+    // Inventory tools still inspect every DLL. A model selects from the same
+    // declarations, loading executable code only for the selected reader.
+    s = r.load_dirs(adirs, {}, arch_id.empty() ? std::string{} : Registry::packaged_arch_index());
+#else
     s = r.load_dirs(adirs, {});
+#endif
     if (s < 0) return reset_on_fail(s);
 
     /* Quantisers: rad-convert drives them, and the oracle decodes through them for schemes the
@@ -428,11 +440,14 @@ int rad_tools_scan_plugin_options(const std::string& home, const std::vector<std
  * defaults. A failed probe is not an error: the plugin can still refuse in declare, where it has
  * the whole configuration and can say why. */
 int rad_tools_probe(const LoadedPlugins& lp, const RadModelMeta& meta, RadArchProbe* out,
-                    int64_t gen_max_pixels, int64_t gen_max_refs) {
+                    int64_t gen_max_pixels, int64_t gen_max_refs, int64_t gen_max_frames,
+                    int64_t gen_max_steps) {
     if (!out) return RAD_E_INVAL;
     *out = RadArchProbe{};
     out->gen_max_pixels = gen_max_pixels;
     out->gen_max_refs = gen_max_refs;
+    out->gen_max_frames = gen_max_frames;
+    out->gen_max_steps = gen_max_steps;
     const Plugin* ap = rad_tools_registry().plugin(lp.arch_plugin);
     if (!ap || !ap->arch_probe) return RAD_E_UNSUPPORTED;
     const int s = ap->arch_probe(&meta, out);
@@ -442,6 +457,8 @@ int rad_tools_probe(const LoadedPlugins& lp, const RadModelMeta& meta, RadArchPr
         *out = RadArchProbe{};
         out->gen_max_pixels = gen_max_pixels;
         out->gen_max_refs = gen_max_refs;
+        out->gen_max_frames = gen_max_frames;
+        out->gen_max_steps = gen_max_steps;
         return s;
     }
     return RAD_OK;

@@ -2,14 +2,18 @@
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
 # libr4d_hy4flash -- RDNA 4 (gfx12xx) OOT delta kernel library for Hy4-flash.
 #
-# Windows: stock libr4d provides all reductions and the other ABI 53 rows.
+# Stock Radiance v2.14.0 libr4d.so, libgeneric.so, and libavx.so serve baseline Hy4-flash ops.
+# Brilliance Windows trim: 5 HIP units serving 5 op schemas (dsa_query_i8, hy4_kv_store,
+# kv_store_streamed, hy4_qsa_select, cast_row_topk) at R4D_PRIO_ONLY (50). The upstream r0.7.9
+# AR/dfly/mla/quant_act_fp8/ihc units and their 5 new headers are not built here; stock libr4d
+# provides all reductions and the other ABI 54 rows.
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
 
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(libr4d_hy4flash LANGUAGES CXX)
-  find_package(radiance 53 REQUIRED)
+  find_package(radiance 54 REQUIRED)
   rad_plugin_defaults()
 
   option(KTQ_BUILD_TESTS "Build host and device unit tests" ON)
@@ -49,7 +53,10 @@ if(KTQ_BUILD_TESTS)
     r4d_shapes.cpp
   )
   set_target_properties(libr4d_hy4flash_schema_probe PROPERTIES PREFIX "")
-  target_include_directories(libr4d_hy4flash_schema_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(libr4d_hy4flash_schema_probe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common)
   target_link_libraries(libr4d_hy4flash_schema_probe PRIVATE radiance::abi)
 
   add_executable(libr4d_hy4flash_host_test
@@ -57,7 +64,10 @@ if(KTQ_BUILD_TESTS)
     r4d_rows.cpp
     r4d_shapes.cpp
   )
-  target_include_directories(libr4d_hy4flash_host_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(libr4d_hy4flash_host_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common)
   if(TARGET ktq_test_headers)
     target_link_libraries(libr4d_hy4flash_host_test PRIVATE ktq_test_headers)
   else()
@@ -110,6 +120,8 @@ if(R4D_BUILD_HIP)
     HIP_SOURCES ${R4D_SRC}
     GPU_TARGETS ${R4D_GPU_TARGETS}
     INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR}
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../common
     LIBS        Threads::Threads)
 
   set_target_properties(libr4d_hy4flash PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
@@ -125,7 +137,10 @@ if(R4D_BUILD_HIP)
 
   if(KTQ_BUILD_TESTS)
     add_executable(libr4d_hy4flash_claim_test tests/libr4d_hy4flash_claim_test.cpp)
-    target_include_directories(libr4d_hy4flash_claim_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(libr4d_hy4flash_claim_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common)
     if(TARGET ktq_test_headers)
       target_link_libraries(libr4d_hy4flash_claim_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
     else()
@@ -139,7 +154,10 @@ if(R4D_BUILD_HIP)
 
     add_executable(libr4d_hy4flash_gpu_test tests/libr4d_hy4flash_gpu_test.hip)
     set_source_files_properties(tests/libr4d_hy4flash_gpu_test.hip PROPERTIES LANGUAGE HIP)
-    target_include_directories(libr4d_hy4flash_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(libr4d_hy4flash_gpu_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common)
     if(TARGET ktq_test_headers)
       target_link_libraries(libr4d_hy4flash_gpu_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
     else()

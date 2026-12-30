@@ -131,8 +131,9 @@ def test_runtime(built, scratch, without_webview2):
     check("missing-webview2-exit", missing.wait(10) == 1)
     recovery = trace(absent)
     check("missing-webview2-recovery",
-          "Windows 11's WebView2 is missing or disabled" in recovery
+          "could not find a usable Microsoft Edge WebView2 Runtime" in recovery
           and "Evergreen Standalone Installer (x64)" in recovery and "https://developer.microsoft.com/" in recovery
+          and "x64 Fixed Version" in recovery and "msedgewebview2.exe" in recovery
           and str(absent / "WebView2Runtime") in recovery)
 
     if without_webview2:
@@ -158,9 +159,13 @@ def stage_renderer(version, options):
         source = "D1 with test bridge"
     shutil.copytree(options.python, version / "runtime/python",
                     ignore=shutil.ignore_patterns("*.pdb", "__pycache__", "site-packages"))
-    goose = version / "tools/goose/goose-acp.exe"
-    goose.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(options.goose, goose)
+    shutil.copytree(options.d1 / "win/engine", version / "engine", ignore=shutil.ignore_patterns("__pycache__"))
+    libexec = version / "libexec/brilliance"
+    libexec.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(options.d1 / "win/libexec/model-catalog.json", libexec)
+    upi = version / "tools/upi/upi.exe"
+    upi.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(options.upi, upi)
     return source
 
 
@@ -201,11 +206,11 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--d1", type=Path)
     parser.add_argument("--python", type=Path)
-    parser.add_argument("--goose", type=Path)
+    parser.add_argument("--upi", type=Path)
     parser.add_argument("--without-webview2", action="store_true")
     options = parser.parse_args()
-    if not options.without_webview2 and not all((options.d1, options.python, options.goose)):
-        parser.error("The WebView2 run requires --d1, --python and --goose.")
+    if not options.without_webview2 and not all((options.d1, options.python, options.upi)):
+        parser.error("The WebView2 run requires --d1, --python and --upi.")
 
     built = options.out.resolve()
     scratch = Path(tempfile.mkdtemp(prefix="tests-", dir=built))

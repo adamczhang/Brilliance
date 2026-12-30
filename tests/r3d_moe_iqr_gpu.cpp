@@ -1,7 +1,7 @@
 #include "r3d_moe_iqr_fixture.h"
 #include "../core/rad_internal.h"
 #include "device_test_util.h"
-#include "plugin_loader.h"
+#include "r3d_test_target.h"
 #include <algorithm>
 #include <cstring>
 #include <string>
@@ -262,9 +262,9 @@ int main(int argc, char** argv) {
     for (int device = 0; device < count; ++device) {
         hipDeviceProp_t props{};
         hipcheck(hipGetDeviceProperties(&props, device));
-        if (std::string(props.gcnArchName).substr(0, 7) == "gfx1100") { chosen = device; break; }
+        if (r3d_test_target(props.gcnArchName)) { chosen = device; break; }
     }
-    if (chosen < 0) { std::fprintf(stderr, "no visible gfx1100\n"); return 77; }
+    if (chosen < 0) { std::fprintf(stderr, "no visible RDNA3 test device (%s)\n", R3D_TEST_TARGETS); return 77; }
     hipcheck(hipSetDevice(chosen));
     hipStream_t stream{};
     hipcheck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));

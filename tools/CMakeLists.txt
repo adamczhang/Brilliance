@@ -88,6 +88,9 @@ endif()
 rad_add_tool(rad-sidecar  rad_sidecar.cpp)
 # Brilliance: --mmproj, llama.cpp's Pixtral mmproj as an extension sidecar (Mistral Medium 3.5's pictures).
 target_sources(rad-sidecar PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/rad_sidecar_mmproj.cpp)
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(rad-sidecar PRIVATE OpenMP::OpenMP_CXX)
+endif()
 # rad-drafter: a Mistral-format EAGLE draft head written as a container of its own (draft.* entries, llama.cpp
 # blocks), which the engine serves beside the model under `draft-model`.
 rad_add_tool(rad-drafter  rad_drafter.cpp)

@@ -28,7 +28,7 @@ CLASSES = ('exact sweep', 'portable carry', 'native seam', 'project adaptation',
 # EXCLUDE): private like them, so the shipped ledger names none (win/tests/public_tree_test.py).
 INTERNAL_PATHS = 'win/investigations/upstream-paths-internal.tsv'
 SOURCES = {'radiance', 'brilliance', 'third-party', 'hy4flash', 'generated', 'ktq', 'ernie55', 'qwen4',
-           'looper', 'pp2xtp2', 'opencast', 'nemochonk', 'pearcenator', 'gguf-on-radiance', 'radiance-mesh'}
+           'looper', 'pp2xtp2', 'opencast', 'nemochonk', 'pearcenator', 'radiance-mesh'}
 
 
 def git(*args, data=None):
@@ -148,14 +148,17 @@ def collective_entries(text):
     text = re.sub(r'/\*.*?\*/|//[^\n]*', '', text, flags=re.S)
     text = re.sub(r'RAD_AR_FN\((\w+)\)', r'r4d_\1', text).replace('RAD_AR_AR8SET_T', 'R4DAr8Settings')
     text = text.replace('__attribute__((visibility("default")))', '')
-    definitions = re.findall(r'extern "C"\s+(\w+)\s+(r4d_\w+)\s*\(([^;{}]*)\)\s*\{', text)
+    definitions = re.findall(r'extern "C"\s+(long\s+long|\w+)\s+(r4d_\w+)\s*\(([^;{}]*)\)\s*\{', text)
     return {name: (result, re.findall(r'\w+|\S', args)) for result, name, args in definitions}
 
 
 def check_transport(text, errors):
     common = collective_entries(text('kernelcommon/rad_ar_entry.h'))
     windows = collective_entries(text('libr4d/r4d_ar_entry.hip'))
-    windowed = {'r4d_ar_init_windows', 'r4d_ar_instance_whole', 'r4d_ar_row_decl_ok',
+    # Windows retains mailbox allocations for the lifetime of a group.
+    # The optional 2.14 park/restore hooks belong to the upstream backend.
+    windowed = {'r4d_ar_park', 'r4d_ar_parked_bytes', 'r4d_ar_restore',
+                'r4d_ar_init_windows', 'r4d_ar_instance_whole', 'r4d_ar_row_decl_ok',
                 'r4d_rad_ar_win_init', 'r4d_rad_ar_win_host_init', 'r4d_rad_ar_ln_win_init',
                 'r4d_rad_ar_ln_win_host_init', 'r4d_rad_ar_hc_wide_win_init', 'r4d_rad_ar_hc_wide_win_host_init',
                 # ABI 51 uses a windowed init for this Linux-only fused collective.
@@ -230,7 +233,7 @@ def check_projects(before, after, paths, pairs, errors):
         errors.append(f'missing project record for plugin/{project}')
     for project in sorted(projects):
         record = f'plugin/{project}/UPSTREAM.md'
-        url = re.search(r'https://(?:(?:github\.com|codeberg\.org|git\.radiance\.stilldeadco\.de|huggingface\.co)/[\w.-]+/[\w.-]+|api-docs\.deepseek\.com/guides/computer_use)', text(record))
+        url = re.search(r'https://(?:(?:github\.com|codeberg\.org|(?:git\.radiance\.stilldeadco\.de|git\.stilldeadco\.de)|huggingface\.co)/[\w.-]+/[\w.-]+|api-docs\.deepseek\.com/guides/computer_use)', text(record))
         if not url or not re.search(r'(?m)^\| [^|]+\| ' + re.escape(url[0]) + r'(?=/|\s)', watch):
             errors.append(f'project missing from watch list: {record}')
 

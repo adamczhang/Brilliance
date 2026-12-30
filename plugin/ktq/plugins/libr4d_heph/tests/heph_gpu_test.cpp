@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Hero422
-/* heph_gpu_test.cpp -- the kernels of libr4d_heph on a card, through the plugin ABI.
+// Modified for Brilliance on Windows (LLP64: `long` is int64_t).
+/* heph_gpu_test.cpp -- the kernels of ktqi_heph on a card, through the plugin ABI.
  *
  *   heph_gpu_test LIB                                             the test: exit 0 = pass, 77 = no gfx12 card
- *   heph_gpu_test LIB --bench ROUTES M[,M..] ROUNDS ARM[,ARM..] [--native NEMO.so STOCK.so]   us a launch; ARM = r4 (12), several (15:12:9, over the eight tables in turn), several launches (15x231+12x205+9x76), UP/DOWN where they differ, native, stock or patch (--patch LIB: radiance's down kernel from another build)
+ *   heph_gpu_test LIB --bench ROUTES M[,M..] ROUNDS ARM[,ARM..] [--native NEMO.so STOCK.so]   us a launch; ARM = r4 (12), several (15:12:9, over the eight tables in turn), several launches (15x231+12x205+9x76), UP/DOWN where they differ, native, stock or patch (--patch LIB: radiance's down kernel from another build); --width F: experts of F columns a rank, 2048 if not given
  *   heph_gpu_test LIB --same M[,M..] --native NEMO.so STOCK.so    outputs against the native kernels' on the decoded weights, bit for bit. Fails if they differ where all sums are exact
  *
  * Weights are random labels and exponents; what they decode to comes from the reference decoder (heph_record.h). The test asks three things of every rate and shape:
@@ -11,7 +12,8 @@
  *   sums      random activations against the exact sum, computed in integers: down's bf16 outputs within half a step plus the worst case of f32 rounding (32 x 2^-24 of the sum of the absolute terms);
  *             up's E4M3 outputs within what that and one bf16 step of the clamp allow
  *   edges     dropped slots inside runs and past the last expert's, experts without rows, E8M0 bytes 0 and 255: NaN where the weight's own scale is NaN and nowhere else, zero rows written, nothing written before the first expert's row or past row T
- *   bands     the shapes of a served layer (512 experts, whole or half the width, which is either rank's half) with M the bound of the core's row band and fewer rows in the step, from one row on
+ *   bands     the shapes of a served layer (512 experts, the whole, half or a quarter of the width) with M the bound of the core's row band and fewer rows in the step, from one row on
+ *   served    a quarter of an expert as the server does it: the segment of 2,048 columns the file has, the op's layout hooks, then a launch with the exponents in their declared shape
  *   rounding  a fixed case in which E4M3 of the clamp's square differs from E4M3 of the square rounded to bf16 first: the native kernels do the second */
 #include <hip/hip_runtime.h>
 
@@ -72,8 +74,9 @@ struct Plugin {
 struct Weights {
     int r4, ring, N, K, pool;
     std::vector<uint32_t> lab; std::vector<uint8_t> exps, codes, scales;      /* pool experts in a row */
-    long lw() const { return N * heph_row_words(K, r4); }
-    long eb() const { return N * heph_exp_bytes(K); }
+    int declared = 0, col = 0;      /* above 0: `exps` is what the layout hook stored, and a launch is told rows of so many bytes */
+    int64_t lw() const { return N * heph_row_words(K, r4); }
+    int64_t eb() const { return N * (declared && HEPH_SEG % K != 0 ? heph_dev_exp_bytes(K) : heph_exp_bytes(K)); }
 };
 static Weights make_weights(int r4, bool up, int N, int K, int pool, int kind) {      /* kind: 0 plain scales, 1 one scale a row, 2 with the bytes 0 and 255 */
     Weights w{ r4, r4 == HEPH_RAW ? 1 : up ? HEPH_UP_RING : HEPH_DOWN_RING, N, K, pool, {}, {}, {}, {} };
@@ -82,7 +85,7 @@ static Weights make_weights(int r4, bool up, int N, int K, int pool, int kind) {
     for (int e = 0; e < pool; ++e) {
         std::vector<uint8_t> l((size_t)N * K), s((size_t)N * K / 32);
         if (c) { for (size_t i = 0; i < l.size(); ++i) { const HephPhase* h = c->ph + (i & 3) % c->phases; l[i] = (uint8_t)(rnd() & ((1u << (h->coded + h->free)) - 1)); } heph_pack_labels(c, N, K, l.data(), &w.lab[e * w.lw()]); }
-        else for (long i = 0; i < w.lw(); ++i) w.lab[e * w.lw() + i] = rnd();
+        else for (int64_t i = 0; i < w.lw(); ++i) w.lab[e * w.lw() + i] = rnd();
         for (int n = 0; n < N; ++n) for (int g = 0, B = 0; g < K / 32; ++g) { if (g % (HEPH_SEG / 32) == 0) { B = kind == 1 ? 120 : 116 + rnd() % 6; if (kind == 2 && rnd() % 64 == 0) B = rnd() % 2 ? 255 : rnd() % 3; } s[(size_t)n * (K / 32) + g] = (uint8_t)std::max(0, B - (g % (HEPH_SEG / 32) ? (int)(rnd() % 4) : 0)); }
         if (heph_pack_exps(N, K, s.data(), &w.exps[e * w.eb()])) exit(3);
         if (heph_decode(c, w.ring, N, K, &w.lab[e * w.lw()], &w.exps[e * w.eb()], &w.codes[(size_t)e * N * K / 2], &w.scales[(size_t)e * N * K / 32])) exit(3);
@@ -107,6 +110,7 @@ struct Bank {
         for (int t = 0; t < HEPH_TABLES; ++t) {
             const Weights& x = of(t);
             o[2 * t] = tensor(ptr ? tl[t].p : lab[t].p, RAD_U32, { len(t), x.N, heph_row_words(x.K, x.r4) }); o[2 * t + 1] = tensor(ptr ? te[t].p : exps[t].p, RAD_U8, { len(t), x.N, heph_exp_bytes(x.K) });
+            if (x.declared) o[2 * t + 1] = tensor(te[t].p, RAD_U8, { len(t), x.N, x.declared });
             if (ptr) o[2 * t].stride[0] = o[2 * t + 1].stride[0] = 0;
         }
     }
@@ -151,6 +155,7 @@ static int run(const Plugin& P, const Bank& W, const Step& s, Out& o, bool chain
     const int N = W.w[0].N, K = W.w[0].K, T = s.M * s.tk; const bool small = s.M <= HEPH_X_ROWS; static const char* const kR4[HEPH_TABLES] = { "r4", "r4_1", "r4_2", "r4_3", "r4_4", "r4_5", "r4_6", "r4_7" };
     RadTensor t[HEPH_UP_N] = {}; std::vector<RadParam> p = { RAD_INT("M", s.band ? s.band : s.M), RAD_INT("N", N), RAD_INT("K", K), RAD_INT("n_expert", W.ne), RAD_INT("top_k", s.tk), RAD_INT("ring", s.up ? HEPH_UP_RING : HEPH_DOWN_RING), RAD_INT("chain", chain) };
     for (int b = 0; b < HEPH_TABLES; ++b) p.push_back(RAD_INT(kR4[b], W.of(b).r4));
+    if (W.w[0].declared) p.push_back(RAD_INT("col", W.w[0].col));
     if (s.up) {
         if (small) t[HEPH_UP_X] = tensor(s.dx.p, RAD_BF16, { s.M, K }); else { t[HEPH_UP_A] = tensor(s.da.p, RAD_F8E4M3, { s.M, K }); t[HEPH_UP_AS] = tensor(s.das.p, RAD_F32, { s.M, K / 32 }); }
         t[HEPH_UP_SORTED] = tensor(s.dso.p, RAD_I32, { T }); t[HEPH_UP_OFFSET] = tensor((int32_t*)s.doff.p + first, RAD_I32, { W.ne + 1 }); W.operands(t + HEPH_UP_W0); t[HEPH_UP_Q] = tensor(o.q.p, RAD_F8E4M3, { T, N }); t[HEPH_UP_S] = tensor(o.s.p, RAD_F32, { T, N / 32 });
@@ -166,10 +171,10 @@ static void room(Out& o, const Step& s, int N) {      /* outputs, filled with a 
     const size_t T = (size_t)s.M * s.tk; const size_t n[3] = { s.up ? T * N : 0, s.up ? T * N / 32 * 4 : 0, s.up ? 0 : T * N * 2 }; Buf* b[3] = { &o.q, &o.s, &o.y };
     for (int i = 0; i < 3; ++i) if (n[i]) { b[i]->alloc(n[i] + 16384); HC(hipMemset(b[i]->p, 0x5a, n[i] + 16384)); }
 }
-template <class T> static long past(const std::vector<T>& v, size_t n) { long bad = 0; const uint8_t* p = (const uint8_t*)v.data(); for (size_t i = n * sizeof(T); i < v.size() * sizeof(T); ++i) bad += p[i] != 0x5a; return bad; }
+template <class T> static int64_t past(const std::vector<T>& v, size_t n) { int64_t bad = 0; const uint8_t* p = (const uint8_t*)v.data(); for (size_t i = n * sizeof(T); i < v.size() * sizeof(T); ++i) bad += p[i] != 0x5a; return bad; }
 
 /* ---- the exact sums */
-struct Tally { long n = 0, bad = 0, nan = 0, drop = 0, over = 0, nans = 0, split = 0; double worst = 0; bool fine() const { return n && !bad && !nan && !drop && !over; } };
+struct Tally { int64_t n = 0, bad = 0, nan = 0, drop = 0, over = 0, nans = 0, split = 0; double worst = 0; bool fine() const { return n && !bad && !nan && !drop && !over; } };
 static uint16_t step_bf16(uint16_t u, int d) { const int o = (u & 0x8000 ? -(int)(u & 0x7fff) : u) + d; return (uint16_t)(o < 0 ? 0x8000 | -o : o); }
 /* the clamp's t, `side` bf16 steps off where it takes a tanh; its square is rounded to bf16 before E4M3, as on the native path */
 static float relu2(float v, float limit, int round, int side, bool twice = true) { if (!(v > 0)) return 0; const float x = v / limit; float t = x < 0.004f ? x * limit : tanhf(x) * limit; if (round) t = bf16f(to_bf16(t)); if (x >= 0.004f) t = bf16f(step_bf16(to_bf16(t), side)); return twice ? bf16f(to_bf16(t * t)) : t * t; }
@@ -244,36 +249,82 @@ enum { HEPH_CASE = 12 };
 static bool g_ok = true;
 static void say(const char* what, bool up, const std::vector<int>& r, int N, int K, int M, const char* form, const Tally& t) {
     const bool ok = t.fine(); g_ok &= ok; std::string k; for (int x : r) { char b[16]; snprintf(b, sizeof b, "%s%g", k.empty() ? "" : "+", x / 4.0); k += b; }
-    printf("%-8s %-4s K %-12s %4d x %4d  %4d tokens %-9s %10ld outputs, wrong %ld, NaN misplaced %ld (of %ld), nonzero in empty rows %ld, written outside %ld, furthest %.2f of the limit  %s\n", what, up ? "up" : "down", k.c_str(), N, K, M, form, t.n, t.bad, t.nan, t.nans, t.drop, t.over, t.worst, ok ? "ok" : "WRONG"); fflush(stdout);
+    printf("%-8s %-4s K %-12s %4d x %4d  %4d tokens %-9s %10ld outputs, wrong %lld, NaN misplaced %lld (of %lld), nonzero in empty rows %lld, written outside %lld, furthest %.2f of the limit  %s\n", what, up ? "up" : "down", k.c_str(), N, K, M, form, t.n, t.bad, t.nan, t.nans, t.drop, t.over, t.worst, ok ? "ok" : "WRONG"); fflush(stdout);
 }
 static void sums(const Plugin& P, bool up, const std::vector<int>& r, int N, int K, int M, bool chain, bool edges, bool tab, int ne, int band = 0) {
     std::vector<Weights> v; for (int x : r) v.push_back(make_weights(x, up, N, K, 6, edges ? 2 : 0)); Bank W(std::move(v), ne, tab);
     Step s; random_step(s, M, 10, up, K, ne, edges, M > 64 ? std::min(ne, 24) : ne); s.band = band; Out o; room(o, s, N);
     Tally t; if (run(P, W, s, o, chain) == RAD_OK) { HC(hipDeviceSynchronize()); t = judge(W, s, o, 16, 1); } say(band ? ("to " + std::to_string(band)).c_str() : edges ? "edges" : "sums", up, r, N, K, M, chain ? "chained" : "", t);
 }
+/* The K columns from col on of experts of 2,048, by the way a rank of four gets them: labels cut as they lie, exponents through the plugin's hooks. */
+static Weights hooked(const Plugin& P, const Weights& s, int K, int col) {
+    Weights w{ s.r4, s.ring, s.N, K, s.pool, {}, {}, {}, {} }; w.declared = (int)heph_exp_bytes(s.K); w.col = col;
+    const RadKernelInfo* k = P.get("heph_down"); RadEncoding enc{}; if (heph_encoding_make(s.r4, s.ring, s.N, s.K, &enc) != RAD_OK) exit(3);
+    int sel = -1; for (int i = 0; i < (int)enc.n_planes; ++i) if (!strcmp(enc.plane[i].role, "exps")) sel = i;
+    const RadParam p[] = { RAD_INT("K", K), RAD_INT("col", col) }; const int64_t rw = heph_row_words(s.K, s.r4), at = col / 128 * s.r4, cw = heph_row_words(K, s.r4);
+    for (int e = 0; e < s.pool; ++e) {
+        RadTensor t = tensor((void*)&s.exps[e * s.eb()], RAD_U8, { s.N, w.declared }); RadLayout l{};
+        if (k->layout(p, 2, HEPH_DN_W0 + 1, &enc, &sel, &t, 1, &l) != RAD_OK || l.bytes <= 0) { puts("the layout hook declines"); exit(3); }
+        std::vector<uint8_t> b(l.bytes); if (k->relayout(p, 2, HEPH_DN_W0 + 1, &enc, &sel, &t, 1, b.data(), l.bytes) != RAD_OK) { puts("the relayout hook fails"); exit(3); }
+        w.exps.insert(w.exps.end(), b.begin(), b.end());
+        for (int n = 0; n < s.N; ++n) {
+            const uint32_t* l0 = &s.lab[e * s.lw() + n * rw + at]; w.lab.insert(w.lab.end(), l0, l0 + cw);
+            const uint8_t *c = &s.codes[((size_t)(e * s.N + n) * s.K + col) / 2], *g = &s.scales[((size_t)(e * s.N + n) * s.K + col) / 32]; w.codes.insert(w.codes.end(), c, c + K / 2); w.scales.insert(w.scales.end(), g, g + K / 32);
+        }
+    }
+    if ((int64_t)w.exps.size() != s.pool * w.eb()) { puts("the hook's bytes are not the piece's"); exit(3); }
+    return w;
+}
+static void served(const Plugin& P, int r4, int col, int M, int band, bool chain, bool edges) {
+    std::vector<Weights> v; v.push_back(hooked(P, make_weights(r4, false, 768, HEPH_SEG, 6, edges ? 2 : 0), 1024, col)); Bank W(std::move(v), 512, true);
+    Step s; random_step(s, M, 10, false, 1024, 512, edges, M > 64 ? 24 : 512); s.band = band; Out o; room(o, s, 768);
+    Tally t; if (run(P, W, s, o, chain) == RAD_OK) { HC(hipDeviceSynchronize()); t = judge(W, s, o, 16, 1); } say("served", false, { r4 }, 768, 1024, M, col ? "col 1024" : "col 0", t);
+}
 static int test(const Plugin& P) {
     {   /* fixed data, whatever runs before or after it */
         const uint64_t keep = g_s; g_s = 0x9E3779B97F4A7C15ull;
         std::vector<Weights> v; v.push_back(make_weights(HEPH_CASE, true, 256, 768, 6, 0)); Bank W(std::move(v), 64, false);
         for (int M : { 4, 80 }) { Step s; random_step(s, M, 10, true, 768, 64, false, 64); Out o; room(o, s, 256); Tally t; if (run(P, W, s, o, false) == RAD_OK) { HC(hipDeviceSynchronize()); t = judge(W, s, o, 16, 1); }
-            say("rounding", true, { HEPH_CASE }, 256, 768, M, "", t); const bool ok = t.split >= 10; g_ok &= ok; printf("         %ld outputs tell the two roundings apart%s\n", t.split, ok ? "" : ": too few, WRONG"); }
+            say("rounding", true, { HEPH_CASE }, 256, 768, M, "", t); const bool ok = t.split >= 10; g_ok &= ok; printf("         %lld outputs tell the two roundings apart%s\n", t.split, ok ? "" : ": too few, WRONG"); }
         g_s = keep;
     }
     for (int up = 1; up >= 0; --up) {
         const int K0 = up ? 768 : 2048;
         for (auto& r : sets(up, false)) {
             for (int M : { 64, 512 }) say("weights", up, r, 128, K0, M, M == 64 ? "chained" : "", weights(P, up, r[0], 128, K0, M, M == 64));
-            if (!up) say("weights", up, r, 128, 4096, 64, "", weights(P, up, r[0], 128, 4096, 64, false));
+            if (!up) for (int K : { 1024, 4096 }) say("weights", up, r, 128, K, 64, "", weights(P, up, r[0], 128, K, 64, false));
             for (int M : { 1, 2, 3, 5, 16, 28, 33, 64 }) sums(P, up, r, 256, K0, M, M & 1, false, M & 2, 64);
             for (int M : { 1, 4, 28, 64, 65, 300 }) sums(P, up, r, 256, K0, M, M & 1, true, M & 4, 64);
             for (int M : { 65, 300, 1200 }) sums(P, up, r, 256, K0, M, false, false, M & 4, 64);
+            for (int M : { 1, 3, 16, 28, 48, 64, 65, 300, 1200 }) sums(P, up, r, up ? 1024 : 768, up ? 768 : 1024, M, M <= 64, M & 1, true, M & 3 ? 512 : 64);      /* a quarter of the width */
             sums(P, up, r, up ? 4096 : 768, up ? 768 : 4096, 4, true, true, true, 512); sums(P, up, r, up ? 4096 : 768, up ? 768 : 4096, 80, false, true, true, 512);
         }
         static const int B[][2] = { { 1, 1 }, { 1, 16 }, { 15, 16 }, { 16, 16 }, { 1, 64 }, { 17, 64 }, { 33, 64 }, { 64, 64 }, { 1, 4096 }, { 17, 4096 }, { 64, 4096 }, { 65, 4096 }, { 300, 4096 } };      /* rows, band */
         const std::vector<int> r0 = sets(up, false)[0];
-        for (int whole = 0; whole < 2; ++whole) { const int F = whole ? 4096 : 2048; for (auto& b : B) for (int chain = 0; chain < 2; ++chain) sums(P, up, r0, up ? F : 768, up ? 768 : F, b[0], chain, true, true, 512, b[1]); }
+        for (int F : { 1024, 2048, 4096 }) { for (auto& b : B) for (int chain = 0; chain < 2; ++chain) sums(P, up, r0, up ? F : 768, up ? 768 : F, b[0], chain, true, true, 512, b[1]); }
+        if (!up) for (auto& r : sets(up, false)) for (int col : { 0, 1024 }) for (auto& b : { std::pair<int, int>{ 4, 16 }, { 24, 64 }, { 64, 64 }, { 65, 4096 }, { 1200, 4096 } }) for (int edges = 0; edges < 2; ++edges) served(P, r[0], col, b.first, b.second, b.first <= 64, edges);
         for (auto& r : sets(up, true)) for (int M : { 1, 3, 16, 64, 200 }) for (int edges = 0; edges < 2; ++edges) sums(P, up, r, 256, K0, M, M & 1, edges, true, 100);
     }
+    /* NemoChonk-Flash-422B shapes (latent 1536, intermediate 7168 and WS2=3584 / WS4=1792 / WS8=896 straddling slices). */
+    for (int r4 : { 8, 9, 11, 12, 14, 15, 16 }) {
+        for (int M : { 1, 3, 16, 33, 64, 65, 300 })
+            sums(P, true, { r4 }, 256, 1536, M, M <= 64 && (M & 1), M & 2, true, 64);
+        for (int K : { 896, 1792, 3584, 7168 })
+            for (int M : { 1, 4, 24, 64, 65, 300 })
+                sums(P, false, { r4 }, 256, K, M, M <= 64 && (M & 1), true, true, 64);
+    }
+    for (int K : { 896, 1792, 3584 })
+        for (int col : { 0, K, 2 * K })
+            if (col + K <= 7168)
+                for (int M : { 4, 24, 64, 65, 300 }) {
+                    std::vector<Weights> v;
+                    v.push_back(hooked(P, make_weights(13, false, 256, 7168, 4, 2), K, col));
+                    Bank W(std::move(v), 64, true);
+                    Step s; random_step(s, M, 10, false, K, 64, true, M > 64 ? 16 : 64);
+                    Out o; room(o, s, 256);
+                    Tally t; if (run(P, W, s, o, M <= 64) == RAD_OK) { HC(hipDeviceSynchronize()); t = judge(W, s, o, 16, 1); }
+                    say("flash-ws", false, { 13 }, 256, K, M, "sliced", t);
+                }
     puts(g_ok ? "PASS" : "FAIL"); return g_ok ? 0 : 1;
 }
 
@@ -320,7 +371,7 @@ static int same(const Plugin& P, const Plugin& nemo, const Plugin& stock, const 
             Step s; if (exact) sparse_step(s, M, 10, up, K, 512, edges); else random_step(s, M, 10, up, K, 512, edges, 512);
             Out a, b; room(a, s, N); room(b, s, N); if (run(P, W, s, a, false) || run_native(who ? nullptr : &nemo, stock, Z, s, b, false)) { puts("refused"); return 1; } HC(hipDeviceSynchronize());
             const auto q = up ? a.q.get<uint8_t>() : std::vector<uint8_t>(), q2 = up ? b.q.get<uint8_t>() : q; const auto c = up ? a.s.get<uint32_t>() : std::vector<uint32_t>(), c2 = up ? b.s.get<uint32_t>() : c; const auto y = up ? std::vector<uint16_t>() : a.y.get<uint16_t>(), y2 = up ? y : b.y.get<uint16_t>();
-            long n[3] = {}, d[3] = {}, low = 0, edge = 0, high = 0;      /* kept rows, NaN outputs of kept rows, rows without an expert */
+            int64_t n[3] = {}, d[3] = {}, low = 0, edge = 0, high = 0;      /* kept rows, NaN outputs of kept rows, rows without an expert */
             for (int e = 0; e < 512; ++e) for (int t = s.off[e]; t < s.off[e + 1]; ++t) for (int k = 0; k < N; ++k) {
                 const size_t i = (size_t)t * N + k; const int w = s.so[t] < 0 ? 2 : nan[(e % 8 * N + k) / U] ? 1 : 0;
                 ++n[w]; d[w] += up ? q[i] != q2[i] || c[i / 32] != c2[i / 32] : y[i] != y2[i] && !((y[i] & 0x7fff) > 0x7f80 && (y2[i] & 0x7fff) > 0x7f80);      /* any NaN is a NaN */
@@ -329,24 +380,25 @@ static int same(const Plugin& P, const Plugin& nemo, const Plugin& stock, const 
             }
             for (int t = s.off[512]; t < M * 10; ++t) for (int k = 0; k < N; ++k) { const size_t i = (size_t)t * N + k; ++n[2]; d[2] += up ? q[i] != q2[i] || c[i / 32] != c2[i / 32] : y[i] != y2[i]; }
             const bool ok = !exact || (!d[0] && !d[1] && (who == 0 || !d[2])); bad += !ok;      /* nemochonk's kernels leave rows without an expert as they are */
-            printf("same  %-6s %-4s K %-5g %4d tokens, %-9s kept rows %ld of %ld differ, NaN outputs %ld of %ld, rows without an expert %ld of %ld", exact ? "exact" : "random", up ? "up" : "down", r[0] / 4.0, M, who ? "radiance" : "nemochonk", d[0], n[0], d[1], n[1], d[2], n[2]);
-            if (up) printf("; clamp: %ld in the linear part, %ld at its edge, %ld at the limit", low, edge, high);
+            printf("same  %-6s %-4s K %-5g %4d tokens, %-9s kept rows %lld of %lld differ, NaN outputs %lld of %lld, rows without an expert %lld of %lld", exact ? "exact" : "random", up ? "up" : "down", r[0] / 4.0, M, who ? "radiance" : "nemochonk", d[0], n[0], d[1], n[1], d[2], n[2]);
+            if (up) printf("; clamp: %lld in the linear part, %lld at its edge, %lld at the limit", low, edge, high);
             puts(ok ? "" : "  WRONG"); fflush(stdout);
         }
     }
     printf("same: %s\n", bad ? "FAILED" : "PASS"); return bad;
 }
+static int g_width = 2048;      /* --width: the experts' intermediate width on this rank */
 static int parts(const Plugin& P, const std::vector<Bank*>& B, const Step& s, Out& o) { int at = 0; for (const Bank* b : B) { if (int r = run(P, *b, s, o, false, 16, 1, at)) return r; at += b->ne; } return RAD_OK; }
 /* Unchained: a chained form reads the engine's record at byte 992 of its arguments, which HIP does not allocate, and thousands of launches reach the end of its argument buffer. */
 static int bench(const Plugin& P, const Plugin* nemo, const Plugin* stock, const std::string& dir, const std::vector<int>& Ms, int rounds, const std::vector<std::string>& arms) {
     std::map<std::string, std::vector<Bank*>> B[2]; Native* Z[2] = {};
-    for (int up = 0; up < 2; ++up) for (auto& a : arms) { const int N = up ? 2048 : 768, K = up ? 768 : 2048; if (a == "native" || a == "stock" || a == "patch") { if (!Z[up]) Z[up] = new Native(make_weights(12, up, N, K, 16, 0), 512); continue; } const auto ud = split(a, '/');
+    for (int up = 0; up < 2; ++up) for (auto& a : arms) { const int N = up ? g_width : 768, K = up ? 768 : g_width; if (a == "native" || a == "stock" || a == "patch") { if (!Z[up]) Z[up] = new Native(make_weights(12, up, N, K, 16, 0), 512); continue; } const auto ud = split(a, '/');
         for (auto& part : split(up ? ud[0] : ud.back(), '+')) { const auto rn = split(part, 'x'); std::vector<Weights> v; for (auto& r : split(rn[0], ':')) v.push_back(make_weights(atoi(r.c_str()), up, N, K, 16, 0)); B[up][a].push_back(new Bank(std::move(v), rn.size() > 1 ? atoi(rn[1].c_str()) : 512, false)); } }
     for (int M : Ms) {
         FILE* f = fopen((dir + "/r" + std::to_string(M) + ".bin").c_str(), "rb"); int sets_ = 0; if (!f || fread(&sets_, 4, 1, f) != 1) { fprintf(stderr, "no routes for %d\n", M); return 2; } std::vector<Step> S[2]; double live = 0;
         for (int up = 0; up < 2; ++up) S[up] = std::vector<Step>(sets_);
-        for (int z = 0; z < sets_; ++z) { std::vector<int32_t> off(513), so(M * 10); if (fread(off.data(), 4, 513, f) != 513 || fread(so.data(), 4, so.size(), f) != so.size()) return 2; for (int e = 0; e < 512; ++e) live += off[e + 1] > off[e]; for (int up = 0; up < 2; ++up) { Step& s = S[up][z]; random_step(s, M, 10, up, up ? 768 : 2048, 512, false, 512); s.off = off; s.so = so; s.upload(); } }
-        fclose(f); Out o[2]; for (int up = 0; up < 2; ++up) room(o[up], S[up][0], up ? 2048 : 768);
+        for (int z = 0; z < sets_; ++z) { std::vector<int32_t> off(513), so(M * 10); if (fread(off.data(), 4, 513, f) != 513 || fread(so.data(), 4, so.size(), f) != so.size()) return 2; for (int e = 0; e < 512; ++e) live += off[e + 1] > off[e]; for (int up = 0; up < 2; ++up) { Step& s = S[up][z]; random_step(s, M, 10, up, up ? 768 : g_width, 512, false, 512); s.off = off; s.so = so; s.upload(); } }
+        fclose(f); Out o[2]; for (int up = 0; up < 2; ++up) room(o[up], S[up][0], up ? g_width : 768);
         hipEvent_t e0, e1; HC(hipEventCreate(&e0)); HC(hipEventCreate(&e1)); std::map<std::string, std::vector<float>> t[2]; const int rep = M > 64 ? 1 : M <= 4 ? 6 : 3;
         for (int r = -1; r < rounds; ++r) for (size_t i = 0; i < arms.size(); ++i) for (int up = 1; up >= 0; --up) {
             const std::string& a = arms[(i + r + 1) % arms.size()]; const bool nat = a == "native" || a == "stock" || a == "patch"; HC(hipDeviceSynchronize()); HC(hipEventRecord(e0, nullptr));
@@ -362,6 +414,7 @@ int main(int n, char** v) {
     int cards = 0; hipDeviceProp_t pr; if (hipGetDeviceCount(&cards) != hipSuccess || !cards || hipGetDeviceProperties(&pr, 0) != hipSuccess || strncmp(pr.gcnArchName, "gfx12", 5)) { puts("no gfx12 card: skipped"); return 77; }
     const Plugin P(v[1]); const Plugin *nemo = nullptr, *stock = nullptr; for (int i = 2; i + 2 < n; ++i) if (!strcmp(v[i], "--native")) { nemo = new Plugin(v[i + 1]); stock = new Plugin(v[i + 2]); }
     for (int i = 2; i + 1 < n; ++i) if (!strcmp(v[i], "--patch")) { void* h = dlopen(v[i + 1], RTLD_NOW | RTLD_LOCAL); g_patch = h ? (int (*)(const RadArgs*, RadStream))dlsym(h, "r4d_rad_moe_mxfp4") : nullptr; if (!g_patch) { fprintf(stderr, "no patch\n"); return 2; } }
+    for (int i = 2; i + 1 < n; ++i) if (!strcmp(v[i], "--width")) g_width = atoi(v[i + 1]);
     auto ints = [](const char* s) { std::vector<int> r; for (auto& x : split(s, ',')) r.push_back(atoi(x.c_str())); return r; };
     if (n > 6 && !strcmp(v[2], "--bench")) return bench(P, nemo, stock, v[3], ints(v[4]), atoi(v[5]), split(v[6], ','));
     if (n > 6 && !strcmp(v[2], "--same") && nemo) return same(P, *nemo, *stock, ints(v[3]));

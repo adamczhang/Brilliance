@@ -22,6 +22,8 @@ class MonitorInfo(ct.Structure):
 USER.MonitorFromWindow.argtypes = (w.HWND, w.DWORD)
 USER.MonitorFromWindow.restype = w.HANDLE
 USER.GetMonitorInfoW.argtypes = (w.HANDLE, ct.POINTER(MonitorInfo))
+USER.IsZoomed.argtypes = (w.HWND,)
+USER.IsZoomed.restype = w.BOOL
 
 
 @contextmanager
@@ -50,19 +52,25 @@ def read_geometry(app, dpi):
             return [value.left, value.top, value.right, value.bottom]
 
         return {"dpi": USER.GetDpiForWindow(window), "bounds": rect(outer), "work": rect(info.work),
-                "client": [client.right, client.bottom]}
+                "client": [client.right, client.bottom], "maximized": bool(USER.IsZoomed(window))}
 
 
-def verify_bounds(result, dpi, *, small=False, saved=None):
+def verify_bounds(result, dpi, *, small=False, saved=None, saved_dpi=None, expect_maximized=False):
     assert result["dpi"] == dpi, result
     left, top, right, bottom = result["work"]
     if small:
         right, bottom = min(right, left + 1500), min(bottom, top + 1000)
     have_left, have_top, have_right, have_bottom = result["bounds"]
+    if expect_maximized:
+        assert result["maximized"], result
+        assert have_right - have_left >= right - left and have_bottom - have_top >= bottom - top, result
+        assert left - 16 <= have_left <= left + 16 and top - 16 <= have_top <= top + 16, result
+        return
     assert left <= have_left < have_right <= right and top <= have_top < have_bottom <= bottom, result
     if saved:
-        width = min(max(saved[2] - saved[0], 390 * dpi // 96), right - left)
-        height = min(max(saved[3] - saved[1], 520 * dpi // 96), bottom - top)
+        scale = dpi if saved_dpi is None else saved_dpi
+        width = min(max((saved[2] - saved[0]) * dpi // scale, 390 * dpi // 96), right - left)
+        height = min(max((saved[3] - saved[1]) * dpi // scale, 520 * dpi // 96), bottom - top)
         expected_left = min(max(saved[0], left), right - width)
         expected_top = min(max(saved[1], top), bottom - height)
         assert result["bounds"] == [expected_left, expected_top, expected_left + width, expected_top + height]
@@ -71,7 +79,8 @@ def verify_bounds(result, dpi, *, small=False, saved=None):
         assert [have_right - have_left, have_bottom - have_top] == expected, result
 
 
-def run_case(archive, scratch, name, dpi, *, hook=None, small=False, saved=None):
+def run_case(archive, scratch, name, dpi, *, hook=None, small=False, saved=None,
+             saved_dpi=None, maximized=False, expect_maximized=False, expect_saved_maximized=False):
     root = scratch / name / "App"
     extract_candidate(archive, root)
     environment = isolated_env(root.parent / "environment", 0)
@@ -79,10 +88,13 @@ def run_case(archive, scratch, name, dpi, *, hook=None, small=False, saved=None)
     state = root / "user/dashboard"
     models = root.parent / "empty-models"
     models.mkdir()
-    write_json(state / "preferences.json", {"schema": 1, "welcome_hidden": True,
+    write_json(state / "preferences.json", {"schema": 1,
                "theme": "dark", "model_scan": {"folders": [str(models)], "exclude": []}})
     if saved:
-        (state / "window-bounds.txt").write_text(" ".join(map(str, saved)) + "\n", encoding="ascii")
+        values = list(saved)
+        if saved_dpi is not None or maximized or expect_saved_maximized:
+            values += [saved_dpi or dpi, 1 if maximized else 0]
+        (state / "window-bounds.txt").write_text(" ".join(map(str, values)) + "\n", encoding="ascii")
     if hook:
         shutil.copyfile(hook, root / "bin/BrillianceDashboard.exe")
         environment["BRILLIANCE_D4_TEST"] = "uat"
@@ -95,7 +107,8 @@ def run_case(archive, scratch, name, dpi, *, hook=None, small=False, saved=None)
     try:
         app.start()
         geometry = read_geometry(app, dpi)
-        verify_bounds(geometry, dpi, small=small, saved=saved)
+        verify_bounds(geometry, dpi, small=small, saved=saved, saved_dpi=saved_dpi,
+                      expect_maximized=expect_maximized)
         css_width = round(geometry["client"][0] * 96 / dpi)
         if hook:
             screenshot = root.parent / "window.png"
@@ -110,6 +123,9 @@ def run_case(archive, scratch, name, dpi, *, hook=None, small=False, saved=None)
         raise
     finally:
         app.quit()
+        if expect_saved_maximized:
+            fields = (state / "window-bounds.txt").read_text(encoding="ascii").split()
+            assert len(fields) >= 6 and fields[5] == "1", fields
 
 
 def main():
@@ -134,6 +150,12 @@ def main():
     # A saved window from a lower scale can be smaller than the new minimum.
     run_case(archive, scratch, "restore-near-edge", 192, hook=hook, small=True,
              saved=[left + 1000, top + 400, left + 1450, top + 950])
+    run_case(archive, scratch, "restore-maximized", 192, hook=hook,
+             saved=[left + 180, top + 100, left + 1980, top + 1200],
+             maximized=True, expect_maximized=True, expect_saved_maximized=True)
+    # Saved on a 100% monitor, restored on a 200% monitor: size must scale, not inflate.
+    run_case(archive, scratch, "restore-cross-dpi", 192, hook=hook,
+             saved=[left + 90, top + 60, left + 1210, top + 820], saved_dpi=96)
 
 
 if __name__ == "__main__":

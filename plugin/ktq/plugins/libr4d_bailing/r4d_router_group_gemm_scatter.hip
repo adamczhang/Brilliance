@@ -14,7 +14,7 @@
  *     at 8 waves/WG capped to <= 48 WGs (<= 384 waves) when chained by default, reusing LDS for
  *     the last-WG group top-k + stable scatter.
  */
-#include "r4d_chain.h"
+#include "../../common/r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_plugin.h"
@@ -318,12 +318,12 @@ __device__ __forceinline__ size_t bsg_rowGo(uint32_t rowstride, uint32_t row0,
 
 __device__ __forceinline__ void bsg_split_f32_pair(float f0, float f1,
                                                    uint32_t* hw, uint32_t* lw) {
-    const uint32_t h0 = r4d_bf16_hi_rne_nan(f0);
-    const uint32_t h1 = r4d_bf16_hi_rne_nan(f1);
-    const uint32_t l0 = r4d_bf16_hi_rne_nan(f0 - __uint_as_float(h0 & 0xffff0000u));
-    const uint32_t l1 = r4d_bf16_hi_rne_nan(f1 - __uint_as_float(h1 & 0xffff0000u));
-    *hw = r4d_bf16_pack_hi(h0, h1);
-    *lw = r4d_bf16_pack_hi(l0, l1);
+    const uint32_t h0 = bf16_hi_rne_nan(f0);
+    const uint32_t h1 = bf16_hi_rne_nan(f1);
+    const uint32_t l0 = bf16_hi_rne_nan(f0 - __uint_as_float(h0 & 0xffff0000u));
+    const uint32_t l1 = bf16_hi_rne_nan(f1 - __uint_as_float(h1 & 0xffff0000u));
+    *hw = bf16_pack_hi(h0, h1);
+    *lw = bf16_pack_hi(l0, l1);
 }
 
 __device__ __forceinline__ void bsg_frag_f32_2bf(const float* p,
@@ -436,10 +436,10 @@ void bailing_router_decode_kernel(
                 for (uint32_t m = 0u; m < RM; ++m) {
                     const uint32_t rm = (RM <= 4u) ? m : (m < M ? m : (M - 1u));
                     const bsg_v2u av = *(bsg_gu2_32)(A + (size_t)rm * (size_t)g.K + (size_t)k0);
-                    acc0[m] = fmaf(r4d_bf16w_lo(av[0]), wv[0], acc0[m]);
-                    acc1[m] = fmaf(r4d_bf16w_hi(av[0]), wv[1], acc1[m]);
-                    acc0[m] = fmaf(r4d_bf16w_lo(av[1]), wv[2], acc0[m]);
-                    acc1[m] = fmaf(r4d_bf16w_hi(av[1]), wv[3], acc1[m]);
+                    acc0[m] = fmaf(bf16w_lo(av[0]), wv[0], acc0[m]);
+                    acc1[m] = fmaf(bf16w_hi(av[0]), wv[1], acc1[m]);
+                    acc0[m] = fmaf(bf16w_lo(av[1]), wv[2], acc0[m]);
+                    acc1[m] = fmaf(bf16w_hi(av[1]), wv[3], acc1[m]);
                 }
             }
         } else {
@@ -504,7 +504,7 @@ void bailing_router_decode_kernel(
         for (uint32_t le = tid; le < nl; le += blockDim.x) sl.cnt[le] = 0;
         for (uint32_t e0 = tid; e0 < ne; e0 += blockDim.x) {
             sl.u.rg.bias[e0] = !bias ? 0.0f
-                                     : bbf ? r4d_bf16_to_f32(((const uint16_t*)bias)[e0])
+                                     : bbf ? bf16_to_f32(((const uint16_t*)bias)[e0])
                                            : ((const float*)bias)[e0];
         }
         lds_barrier();
@@ -546,7 +546,8 @@ void bailing_router_wmma_kernel(
     int32_t*        __restrict__ inv,
     unsigned int*   __restrict__ ctr,
     BsgGeom g,
-    BsgProtect prot) {
+    BsgProtect prot,
+    uint32_t nrb) {
     if constexpr (CH::on) r4d_chain_wait();
 
     constexpr uint32_t kNW = 8u;
@@ -564,8 +565,9 @@ void bailing_router_wmma_kernel(
     const uint32_t skm      = SK - 1u;
     const uint32_t nti      = bsg_tpb(g);
     const uint32_t ks       = g.K >> sk_shift;
-    const uint32_t nt0      = blockIdx.x * nti;
-    const uint32_t m0       = blockIdx.y * 16u;
+    const uint32_t lin      = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    const uint32_t nt0      = (lin % nrb) * nti;
+    const uint32_t m0       = (lin / nrb) * 16u;
     const uint32_t items    = nti * SK;
 
     for (uint32_t it = wave; it < items; it += kNW) {
@@ -597,7 +599,7 @@ void bailing_router_wmma_kernel(
     if (tid == 0u)
         s_arrived = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
     lds_barrier();
-    if (s_arrived + 1u == gridDim.x * gridDim.y) {
+    if (s_arrived + 1u == gridDim.x) {
         if (tid == 0u) __hip_atomic_store(ctr, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 
@@ -609,7 +611,7 @@ void bailing_router_wmma_kernel(
         for (uint32_t le = tid; le < nl; le += blockDim.x) sl.cnt[le] = 0;
         for (uint32_t e0 = tid; e0 < ne; e0 += blockDim.x) {
             sl.u.rg.bias[e0] = !bias ? 0.0f
-                                     : bbf ? r4d_bf16_to_f32(((const uint16_t*)bias)[e0])
+                                     : bbf ? bf16_to_f32(((const uint16_t*)bias)[e0])
                                            : ((const float*)bias)[e0];
         }
         lds_barrier();
@@ -881,7 +883,8 @@ extern "C" int r4d_rad_bailing_router_sigmoid_gemm_group_topk_scatter(const RadA
     const size_t red_lds  = (size_t)tpb * (size_t)sk * 256u * sizeof(float);
     const size_t sort_lds = sizeof(BsgScatterLds<8u, kScatterSmall>);
     const uint32_t lds    = (uint32_t)std::max(red_lds, sort_lds);
-    const dim3 wgrid(nrb, mtiles, 1u);
+    if ((uint64_t)nrb * (uint64_t)mtiles > 0x7FFFFFFFULL) return R4D_NO(RAD_E_SHAPE);
+    const dim3 wgrid(nrb * mtiles);
 
 #define BSG_WMMA_E(WF_, CH_)                                                                    \
     return R4D_EMIT(stream, (bailing_router_wmma_kernel<WF_, CH_>),                             \
@@ -890,7 +893,7 @@ extern "C" int r4d_rad_bailing_router_sigmoid_gemm_group_topk_scatter(const RadA
                     static_cast<float*>(lg->data), static_cast<int32_t*>(ids->data),            \
                     static_cast<float*>(ew->data), static_cast<int32_t*>(sorted->data),         \
                     static_cast<int32_t*>(off->data), static_cast<int32_t*>(cnt->data),         \
-                    gate_ptr, inv_ptr, ctr, g, prot)
+                    gate_ptr, inv_ptr, ctr, g, prot, nrb)
     if (w_f32) {
         if (chain) BSG_WMMA_E(true,  r4dchain);
         BSG_WMMA_E(true,  R4dUnchained);

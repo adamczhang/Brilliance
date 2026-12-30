@@ -186,6 +186,12 @@ int supervise(int argc, char** argv, const std::vector<Config>& models, const st
 #if defined(_WIN32)
 /* A reload asked of the supervisor's process (os::on_reload) that no rank 0 took, once. */
 bool take_reload();
+// A staged supervisor lives outside bin. Raw stack capture ships with the
+// validated rank image. An ordinary supervisor uses life.cpp's local default.
+inline std::string stacks_for_rank_image(const std::string& sibling) {
+    if (sibling.empty()) return {};
+    return sibling.substr(0, sibling.find_last_of("\\/") + 1) + "brl-stacks.exe";
+}
 // The private entry owns the file guards for the entire synchronous call.
 // Keep the SDK and crypto dependencies out of the engine's launch code.
 struct StagedBinding {
@@ -196,7 +202,7 @@ protected:
     ~StagedBinding() = default;
 };
 #if !defined(RAD_HAVE_HIP)
-/* Private host entry only. Both child roles use ranks/radiance.exe beside this image. */
+/* Private host entry only. Both child roles use the installation's bin/radiance.exe. */
 int supervise_staged(int argc, char** argv, const std::vector<Config>& models, const std::string& config_path,
                      StagedBinding* binding = nullptr);
 #endif

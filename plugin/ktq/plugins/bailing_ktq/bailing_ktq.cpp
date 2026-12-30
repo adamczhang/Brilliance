@@ -4,7 +4,7 @@
 // Derived from StillDeadcode/radiance arch/bailing_hybrid and kernels/libr4d (v2.9.0), modified for KTQ.
 /* bailing_ktq.cpp -- Ling-3.0 / LingSante (bailing_hybrid) KTQ architecture plugin.
  *
- * Implements Plugin ABI 52 for ("bailinghybrid", "ktq") and legacy ("bailinghybrid", "exl3"):
+ * Implements Plugin ABI 53 for ("bailinghybrid", "ktq") and legacy ("bailinghybrid", "exl3"):
  *   - 42-layer hybrid trunk: 35 Kimi Delta Attention (KDA) layers and 7 dense MLA layers
  *     (groups of 6 by default). Layers 0..dense_layers-1 run dense SwiGLU MLP (MlpKTQ).
  *     Routed layers dense_layers..n_layer-1 run MoeQKTQ (KTQ routed experts with GlmRouter
@@ -24,7 +24,7 @@
  *     (or stock VisionTower when disable_merger_proj is false and out_hidden_size == hidden_size),
  *     and falls back cleanly to text-only serving when vision weights are absent.
  *     MLA RoPE uses 1-D gptj positions (exact for text; Bailing 3-D video_rope uses contiguous
- *     mrope_section [8, 12, 12] with interleaved gptj pairs, whereas stock v2.11.0 imrope_gptj
+ *     mrope_section [8, 12, 12] with interleaved gptj pairs, whereas stock v2.13.0 imrope_gptj
  *     interleaves sections and requires s0 >= s1, s2).
  */
 #include <cmath>
@@ -346,6 +346,7 @@ struct LingKdaKtq {
         rad_buf fg = 0;     /* [max_tok, 2 * width] when Mode::Fg */
         KdaStateKtq::Wire core{};
         KtqAqBuf* aq = nullptr;
+        KtqNtPrepBuf* nt_prep = nullptr;
     };
 
     Geom g{};
@@ -358,6 +359,7 @@ struct LingKdaKtq {
     rad_weight w_norm = 0, w_beta = 0;
     KtqDenseWeight wt_qkvfg{}, wt_qkv{}, wt_fg{}, wt_forget{}, wt_gate{}, wt_output{};
     KtqAq aq_in{};
+    KtqNtPrep prep_in{};
     KtqI8In i8_in{}, i8_out{};
     rad_op op_norm = 0, op_addnorm = 0, op_arn = 0, op_arn_embed = 0, op_add = 0, op_ar = 0,
            op_pf = 0, op_pf_out = 0;
@@ -367,9 +369,13 @@ struct LingKdaKtq {
            op_output = 0;
     bool ar_out = false;
 
-    bool arn_at(int64_t T) const { return op_arn && ar_wire_is_exact(g, T) && !aq_in.takes(T); }
+    bool arn_at(int64_t T) const {
+        return op_arn && ar_wire_is_exact(g, T) &&
+               !(aq_in.xb_at(T) || (aq_in.op && T >= aq_in.min_rows));
+    }
     bool arn_embed_at(int64_t T) const {
-        return op_arn_embed && ar_wire_is_exact(g, T) && !aq_in.takes(T);
+        return op_arn_embed && ar_wire_is_exact(g, T) &&
+               !(aq_in.xb_at(T) || (aq_in.op && T >= aq_in.min_rows));
     }
 
     bool is_ktq_in() const {
@@ -506,8 +512,19 @@ struct LingKdaKtq {
                      { w.x }, { w.h });
         op_addnorm = decl_addnorm(b, g, g.wadd, w_norm, w.x, w.h);
 
-        /* Pack KDA input projections into one AQ site and also write w.h for BF16 b_proj. */
+        /* Declare TP2 exact-wire ar_rmsnorm alongside AQ/NtPrep so step() keeps exact-wire
+         * ar_rmsnorm precedence over form="f16" at M = 2..16. */
+        if (want_arn) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
+        if (want_arn_embed) op_arn_embed = decl_ar_rmsnorm(b, g, w_norm, w.x, 0, w.h);
+        const bool keep_exact_arn = (op_arn != 0 || op_arn_embed != 0) && g.world == 2 && g.wire_exact;
+        const char* saved_f16 = w.aq ? w.aq->name_f16 : nullptr;
+        const bool saved_f16w = w.aq ? w.aq->allow_f16_weights : false;
+        if (keep_exact_arn && w.aq) w.aq->name_f16 = nullptr;
+
+        /* Pack KDA input projections into one AQ/NtPrep site and also write w.h for BF16 b_proj. */
         if (mode == Mode::QkvFg) {
+            if (!keep_exact_arn && w.aq && ktq_act_is_twopass_prefill_str(wt_qkvfg.act))
+                w.aq->allow_f16_weights = true;
             RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd,
                                        g.act_dtype, { &wt_qkvfg }, w.aq, w.x, 0, w_norm, w.h));
         } else if (mode == Mode::Fg) {
@@ -519,11 +536,11 @@ struct LingKdaKtq {
                                        g.act_dtype, { &wt_qkv, &wt_forget, &wt_gate }, w.aq, w.x,
                                        0, w_norm, w.h));
         }
+        if (w.aq) {
+            w.aq->name_f16 = saved_f16;
+            w.aq->allow_f16_weights = saved_f16w;
+        }
         if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);
-        /* Declare TP2 exact-wire ar_rmsnorm alongside AQ; step() switches per step on arn_at(T)
-         * when !aq_in.takes(T) and falls back to standalone all_reduce + ktqi_actq otherwise. */
-        if (want_arn) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
-        if (want_arn_embed) op_arn_embed = decl_ar_rmsnorm(b, g, w_norm, w.x, 0, w.h);
 
         if (mode == Mode::QkvFg) {
             RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.kda_in", l), g.max_tok, g.n_embd, w.h,
@@ -531,26 +548,47 @@ struct LingKdaKtq {
             op_qkvfg = decl_ktq_proj(b, g.max_tok, 5 * width, g.n_embd, g.dtype, wt_qkvfg, w.h,
                                       w.qkvfg, &aq_in, 0);
         } else if (mode == Mode::Fg) {
+            if (w.nt_prep) {
+                RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype,
+                                             { &wt_qkv, &wt_fg }, w.nt_prep, w.x,
+                                             aq_in.op ? &aq_in : nullptr, "rmsnorm", g.eps, g.wadd,
+                                             0, w_norm, w.h));
+                if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) prep_in.declare_res(b, w.h);
+                prep_in.declare_plain(b, w.h);
+            }
+            const KtqNtPrep* prepi = prep_in.op ? &prep_in : nullptr;
             RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.kda_in", l), g.max_tok, g.n_embd, w.h,
                                        { &wt_qkv, &wt_fg }));
             op_qkv = decl_ktq_proj(b, g.max_tok, 3 * width, g.n_embd, g.dtype, wt_qkv, w.h,
                                     w.core.qkv, &aq_in,
-                                    KtqAq::plane_of({ &wt_qkv, &wt_fg }, &wt_qkv));
+                                    KtqAq::plane_of({ &wt_qkv, &wt_fg }, &wt_qkv), prepi);
             op_fg = decl_ktq_proj(b, g.max_tok, 2 * width, g.n_embd, g.dtype, wt_fg, w.h, w.fg,
-                                   &aq_in, KtqAq::plane_of({ &wt_qkv, &wt_fg }, &wt_fg));
+                                   &aq_in, KtqAq::plane_of({ &wt_qkv, &wt_fg }, &wt_fg), prepi);
         } else {
+            if (w.nt_prep) {
+                RAD_ARCH_TRY(prep_in.declare(b, g.max_tok, g.n_embd, g.act_dtype,
+                                             { &wt_qkv, &wt_forget, &wt_gate }, w.nt_prep, w.x,
+                                             aq_in.op ? &aq_in : nullptr, "rmsnorm", g.eps, g.wadd,
+                                             0, w_norm, w.h));
+                if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) prep_in.declare_res(b, w.h);
+                prep_in.declare_plain(b, w.h);
+            }
+            const KtqNtPrep* prepi = prep_in.op ? &prep_in : nullptr;
             RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.kda_in", l), g.max_tok, g.n_embd, w.h,
                                        { &wt_qkv, &wt_forget, &wt_gate }));
             op_qkv = decl_ktq_proj(b, g.max_tok, 3 * width, g.n_embd, g.dtype, wt_qkv, w.h,
                                     w.core.qkv, &aq_in,
-                                    KtqAq::plane_of({ &wt_qkv, &wt_forget, &wt_gate }, &wt_qkv));
+                                    KtqAq::plane_of({ &wt_qkv, &wt_forget, &wt_gate }, &wt_qkv),
+                                    prepi);
             op_forget = decl_ktq_proj(b, g.max_tok, width, g.n_embd, g.dtype, wt_forget, w.h,
                                        w.core.a, &aq_in,
                                        KtqAq::plane_of({ &wt_qkv, &wt_forget, &wt_gate },
-                                                        &wt_forget));
+                                                        &wt_forget),
+                                       prepi);
             op_gate = decl_ktq_proj(b, g.max_tok, width, g.n_embd, g.dtype, wt_gate, w.h,
                                      w.core.gate, &aq_in,
-                                     KtqAq::plane_of({ &wt_qkv, &wt_forget, &wt_gate }, &wt_gate));
+                                     KtqAq::plane_of({ &wt_qkv, &wt_forget, &wt_gate }, &wt_gate),
+                                     prepi);
         }
         op_beta = rw(b,
                      RAD_OP(b, "gemm_nt",
@@ -599,23 +637,27 @@ struct LingKdaKtq {
               bool pend_ar = false, bool skip_ar = false, bool embed_ar = false) const {
         const int64_t T = batch->n_tok;
         const KtqAq* aqi = nullptr;
+        const KtqNtPrep* prepi = nullptr;
         if (embed_ar) {
             RAD_ISSUE_N(c, op_arn_embed, T, brows(w.x, T), RAD_NONE, RAD_W(w_norm), brows(w.h, T));
+            prepi = prep_in.issue_plain(c, T);
         } else if (pend && pend_ar && arn_at(T)) {
             RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+            prepi = prep_in.issue_plain(c, T);
         } else {
-            aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
+            aqi = issue_in_norm_prep(c, T, pend, op_add, op_addnorm, op_norm, aq_in, prep_in,
+                                     w.x, w.h, w_norm, &prepi);
         }
         i8_in.issue(c, T);
         if (mode == Mode::QkvFg) {
             issue_ktq_proj(c, op_qkvfg, T, wt_qkvfg, w.h, w.qkvfg, aqi);
         } else if (mode == Mode::Fg) {
-            issue_ktq_proj(c, op_qkv, T, wt_qkv, w.h, w.core.qkv, aqi);
-            issue_ktq_proj(c, op_fg, T, wt_fg, w.h, w.fg, aqi);
+            issue_ktq_proj(c, op_qkv, T, wt_qkv, w.h, w.core.qkv, aqi, prepi);
+            issue_ktq_proj(c, op_fg, T, wt_fg, w.h, w.fg, aqi, prepi);
         } else {
-            issue_ktq_proj(c, op_qkv, T, wt_qkv, w.h, w.core.qkv, aqi);
-            issue_ktq_proj(c, op_forget, T, wt_forget, w.h, w.core.a, aqi);
-            issue_ktq_proj(c, op_gate, T, wt_gate, w.h, w.core.gate, aqi);
+            issue_ktq_proj(c, op_qkv, T, wt_qkv, w.h, w.core.qkv, aqi, prepi);
+            issue_ktq_proj(c, op_forget, T, wt_forget, w.h, w.core.a, aqi, prepi);
+            issue_ktq_proj(c, op_gate, T, wt_gate, w.h, w.core.gate, aqi, prepi);
         }
         RAD_ISSUE_N(c, op_beta, T, brows(w.h, T), RAD_W(w_beta), brows(w.core.beta, T));
         if (op_pf_out && T <= pf_out_rows) {
@@ -696,7 +738,10 @@ struct LingMlaKtq {
     mutable std::vector<int32_t> block_args_wide;   /* persistent [offset, rows] pairs (4096 view) */
     bool ar_out = false;
 
-    bool arn_at(int64_t T) const { return op_arn && ar_wire_is_exact(g, T) && !aq_in.takes(T); }
+    bool arn_at(int64_t T) const {
+        return op_arn && ar_wire_is_exact(g, T) &&
+               !(aq_in.xb_at(T) || (aq_in.op && T >= aq_in.min_rows));
+    }
 
     bool is_ktq_in() const {
         return s.q_lora ? wt_q_a.is_ktq : wt_q.is_ktq;
@@ -786,10 +831,20 @@ struct LingMlaKtq {
         op_addnorm = decl_addnorm(b, g, g.wadd, w_norm, w.x, w.h);
 
         const KtqDenseWeight& wt_in = s.q_lora ? wt_q_a : wt_q;
+        if (want_arn) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
+        const bool keep_exact_arn = op_arn != 0 && g.world == 2 && g.wire_exact;
+        const char* saved_f16 = w.aq ? w.aq->name_f16 : nullptr;
+        const bool saved_f16w = w.aq ? w.aq->allow_f16_weights : false;
+        if (keep_exact_arn && w.aq) w.aq->name_f16 = nullptr;
+        else if (!keep_exact_arn && w.aq && ktq_act_is_twopass_prefill_str(wt_in.act))
+            w.aq->allow_f16_weights = true;
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
                                    { &wt_in }, w.aq, w.x, 0, w_norm, w.h));
+        if (w.aq) {
+            w.aq->name_f16 = saved_f16;
+            w.aq->allow_f16_weights = saved_f16w;
+        }
         if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);
-        if (want_arn) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
 
         if (s.q_lora) {
             RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.mla_in", l), g.max_tok, g.n_embd, w.h,
@@ -803,8 +858,17 @@ struct LingMlaKtq {
                                               RAD_STR("dtype", g.dtype)),
                                    RAD_WEIGHTS(qa_gain)),
                             { w.qa }, { w.qa });
-            RAD_ARCH_TRY(aq_qb.declare(b, g.max_tok, s.q_lora, "rmsnorm", g.eps, g.wadd, g.act_dtype,
-                                       { &wt_q }, w.aq, w.qa, 0, qa_gain, 0));
+            if (w.aq) {
+                const bool prev_qb_f16w = w.aq->allow_f16_weights;
+                w.aq->allow_f16_weights = true;
+                const int rc_qb = aq_qb.declare(b, g.max_tok, s.q_lora, "rmsnorm", g.eps, g.wadd,
+                                                g.act_dtype, { &wt_q }, w.aq, w.qa, 0, qa_gain, 0);
+                w.aq->allow_f16_weights = prev_qb_f16w;
+                RAD_ARCH_TRY(rc_qb);
+            } else {
+                RAD_ARCH_TRY(aq_qb.declare(b, g.max_tok, s.q_lora, "rmsnorm", g.eps, g.wadd,
+                                           g.act_dtype, { &wt_q }, w.aq, w.qa, 0, qa_gain, 0));
+            }
             RAD_ARCH_TRY(i8_qb.declare(b, nm.f("blk.%d.mla_qb_in", l), g.max_tok, s.q_lora, w.qa,
                                        { &wt_q }));
             op_q = decl_ktq_proj(b, g.max_tok, heads * qw, s.q_lora, g.dtype, wt_q, w.qa,
@@ -1338,10 +1402,11 @@ struct Model {
     rad_buf b_mlp_gu = 0, b_mlp_ffn = 0;
     /* MoE scratch */
     rad_buf b_rlogits = 0, b_eids = 0, b_ew = 0, b_sorted = 0, b_inv = 0, b_eoff = 0, b_ecnt = 0,
-            b_edn = 0;
+            b_egu = 0, b_eff = 0, b_edn = 0;
     rad_buf b_sgu = 0, b_sff = 0, b_sout = 0, b_sgate = 0;
     rad_op op_shared_one = 0;
     KtqAqBuf aq{};
+    KtqNtPrepBuf nt_prep{};
 
     /* Vision tower (LingSante-3.1-air-VL) */
     bool media = false;
@@ -1372,13 +1437,19 @@ static Model g_model[MAX_SLOTS];
 static int declare_moe_shared_aq(RadBuilder* b, Model& m, Layer& lay, rad_buf x_buf) {
     if (!lay.moe.wt_sh_gu.is_ktq) return RAD_OK;
     const auto& g = m.g;
-    RAD_ARCH_TRY(lay.moe_norm.aq_in.declare(
+    const bool keep_exact_arn = lay.moe_norm.op_arn != 0 && g.world == 2 && g.wire_exact;
+    const char* saved_f16 = m.aq.name_f16;
+    if (keep_exact_arn) m.aq.name_f16 = nullptr;
+    const int rc_aq = lay.moe_norm.aq_in.declare(
         b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
-        { &lay.moe.wt_sh_gu }, &m.aq, x_buf, 0, lay.moe_norm.w, m.b_h));
+        { &lay.moe.wt_sh_gu }, &m.aq, x_buf, 0, lay.moe_norm.w, m.b_h);
+    m.aq.name_f16 = saved_f16;
+    RAD_ARCH_TRY(rc_aq);
     if (m.defer_add) lay.moe_norm.aq_in.declare_res(b, m.b_h);
     if (!lay.moe_norm.aq_in.op) return RAD_OK;
     if (lay.moe_norm.aq_in.aq) RAD_ARCH_TRY(rad_buf_concurrent(b, lay.moe_norm.aq_in.aq));
     if (lay.moe_norm.aq_in.aq_xb) RAD_ARCH_TRY(rad_buf_concurrent(b, lay.moe_norm.aq_in.aq_xb));
+    if (lay.moe_norm.aq_in.aq_f16) RAD_ARCH_TRY(rad_buf_concurrent(b, lay.moe_norm.aq_in.aq_f16));
     lay.op_sh_gu_aq = decl_ktq_proj(b, g.max_tok, 2 * lay.moe.c.n_ff_shared, g.n_embd,
                                      g.dtype, lay.moe.wt_sh_gu, m.b_h, m.b_sgu,
                                      &lay.moe_norm.aq_in, 0);
@@ -1445,6 +1516,30 @@ static void run_shared_multi_pass(RadCtx* c, const Model& m, const Layer& l, int
     }
 }
 
+static const char* const kOptAutoOnOffVals[] = { "auto", "on", "off" };
+
+static const RadOptionSpec kOptions[] = {
+    { "int8-verify", RAD_OPT_ENUM, "auto", kOptAutoOnOffVals, 3,
+      "int8 verify activations (auto follows ktq_kernel_opts default, on forces 1, off forces 0)" },
+};
+
+inline int option_count() {
+    return (int)(sizeof(kOptions) / sizeof(kOptions[0]));
+}
+
+inline const RadOptionSpec* option_at(int i) {
+    const int n = option_count();
+    return (i >= 0 && i < n) ? &kOptions[i] : nullptr;
+}
+
+static int parse_int8_verify_opt(const RadModelMeta* meta, int deflt_val) {
+    const char* opt = rad_param_gets(meta->options, meta->n_options, "int8-verify", "auto");
+    if (!opt || !opt[0] || std::strcmp(opt, "auto") == 0) return deflt_val;
+    if (std::strcmp(opt, "on") == 0) return 1;
+    if (std::strcmp(opt, "off") == 0) return 0;
+    return -1;
+}
+
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     *out = RadArchProbe{};
@@ -1458,6 +1553,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->chain_pays = RAD_CHAIN_ALWAYS;
     out->ckpt_snap_ok = 1;
     out->state_f16_ok = 1;
+    out->ar_slots_bounded = 1;
     return RAD_OK;
 }
 
@@ -1479,8 +1575,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ~ProbeReset() { if (pm) *pm = Model{}; }
     } probe_reset{ ctx->shape_probe ? &probe_model : nullptr };
     KtqActScope act_scope(meta, "bailing_ktq");
-    const KtqKernelOpts kopts =
+    KtqKernelOpts kopts =
         ktq_kernel_opts_build(b, "bailing_ktq", !ctx->shape_probe && ctx->rank == 0);
+    const int iv_opt = parse_int8_verify_opt(meta, kopts.int8_verify);
+    if (iv_opt < 0) {
+        std::fprintf(stderr, "radiance: bailing_ktq: invalid plugin-options int8-verify value "
+                             "(expected auto, on, or off)\n");
+        return RAD_E_INVAL;
+    }
+    kopts.int8_verify = iv_opt;
     KtqKernelOptsScope kopts_scope(&kopts);
     m.nm = Names(ctx->scope);
     auto& g = m.g;
@@ -1493,8 +1596,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "for 1, 2 or 4 ranks\n", world);
         return RAD_E_UNSUPPORTED;
     }
+    const char* const cal_dir = (ctx->calib_dir && ctx->calib_dir[0])
+                                    ? ctx->calib_dir
+                                    : calib_dir();
     const bool whole_env = experts_whole_env();
-    const bool shard_w = world > 1 && s.ff_exp % (world * RAD_SCALE_GROUP) == 0 && !whole_env;
+    const bool shard_w = world > 1 && !cal_dir &&
+                         s.ff_exp % (world * RAD_SCALE_GROUP) == 0 && !whole_env;
     const bool exp_ok = shard_w
         ? (s.experts >= 2 && s.experts % 2 == 0)
         : (s.experts % world == 0 && (s.experts / world) >= 2 && (s.experts / world) % 2 == 0);
@@ -1558,6 +1665,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t moe_rows = ctx->span_pass_step > 0 ? g.max_tok : 2048;
     mc.rows = g.max_tok < moe_rows ? g.max_tok : moe_rows;
     mc.probed_expert = mc.expert_base;
+    if (cal_dir) {
+        mc.calib = 1;
+        mc.calib_out = cal_dir;
+        if (ctx->calib_tokens > 0) mc.calib_rows_target = ctx->calib_tokens;
+    }
 
     mc.n_ff_shared_all = s.ff_shared;
     const int64_t sb = s.ff_shared / RAD_SCALE_GROUP;
@@ -1594,11 +1706,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                               nm.ckpt("model.layers.%d.mlp.experts", probe_l), &ps));
         RAD_ARCH_TRY(MoeQKTQ::probe(b, nm, probe_l, ps, &mc));
         if (mc.expert_bf16) {
-            fprintf(stderr, "radiance: bailing_ktq: the experts are stored plain bf16; convert "
-                            "with the ktqquant rule for the ktqi form\n");
-            return RAD_E_UNSUPPORTED;
-        }
-        if (mc.expert_ktqi == 0) {
+            if (!mc.calib) {
+                fprintf(stderr, "radiance: bailing_ktq: the experts are stored plain bf16; convert "
+                                "with the ktqquant rule for the ktqi form\n");
+                return RAD_E_UNSUPPORTED;
+            }
+        } else if (mc.expert_ktqi == 0) {
             fprintf(stderr, "radiance: bailing_ktq: the experts are stored in a form this build "
                             "does not read; it serves KTQ ktqi records\n");
             return RAD_E_UNSUPPORTED;
@@ -1714,6 +1827,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.b_inv = decl_b(b, nm.f("expert_inverse"), RAD_I32,  { K });
         m.b_eoff    = decl_b(b, nm.f("expert_offsets"), RAD_I32,  { mc.n_expert + 1 });
         m.b_ecnt    = decl_b(b, nm.f("expert_counts"),  RAD_I32,  { mc.n_expert }, RAD_BUF_PERSIST);
+        if (mc.expert_bf16) {
+            m.b_egu = bf("expert_gate_up", { K, 2 * mc.n_ff_exp });
+            m.b_eff = bf("expert_ff",      { K, mc.n_ff_exp });
+        }
         m.b_edn     = decl_b(b, nm.f("expert_down"),    RAD_BF16, { K, E });
         if (mc.n_ff_shared > 0) {
             m.b_sgu   = bf("shared_gate_up", { T, 2 * mc.n_ff_shared });
@@ -1739,6 +1856,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.aq.name_xb  = nm.f("aq_xb");
     m.aq.rows_xb  = std::min<int64_t>(T, KTQI_AQ_XB_ISSUE_ROWS);
     m.aq.width_xb = ktq_aq_xb_row_width({ { E, 3 }, { g.n_ff > 0 ? g.n_ff : E, 1 }, { sh_k, 1 } });
+#ifdef KTQI_AQ_HAS_FORM_F16
+    m.aq.name_f16  = nm.f("aq_f16");
+    m.aq.rows_f16  = std::min<int64_t>(T, ktq_aq_f16_max_rows());
+    m.aq.width_f16 = ktq_aq_f16_row_width({ { E, 3 }, { g.n_ff > 0 ? g.n_ff : E, 1 }, { sh_k, 1 } });
+#endif
+    m.nt_prep.name  = nm.f("nt_prep");
+    m.nt_prep.rows  = T;
+    m.nt_prep.width = ktq_nt_prep_row_width({ { E, 3 }, { g.n_ff > 0 ? g.n_ff : E, 1 }, { sh_k, 1 } });
 
     m.b_hout = bf("logit_input", { g.max_logit_rows, E });
     if ((has_owned_kda && ((need_qkvfg && !m.b_kda_qkvfg) || (need_qkv && !m.b_kda_qkv) ||
@@ -1748,7 +1873,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          !m.b_mla_qlat || !m.b_mla_gate || !m.b_mla_attn || !m.b_mla_val)) ||
         (has_owned_dense && (!m.b_mlp_gu || !m.b_mlp_ffn)) ||
         (need_moe && (!m.b_rlogits || !m.b_eids || !m.b_ew || !m.b_sorted || !m.b_eoff || !m.b_ecnt ||
-         !m.b_edn || (mc.n_ff_shared > 0 && (!m.b_sgu || !m.b_sff || !m.b_sout || !m.b_sgate)))) ||
+         (mc.expert_bf16 && (!m.b_egu || !m.b_eff)) || !m.b_edn ||
+         (mc.n_ff_shared > 0 && (!m.b_sgu || !m.b_sff || !m.b_sout || !m.b_sgate)))) ||
         !m.b_hout)
         return RAD_E_INVAL;
 
@@ -1908,6 +2034,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     kw.core.a = m.b_kda_a; kw.core.beta = m.b_kda_beta;
     kw.core.gate = m.b_kda_gate; kw.core.out = m.b_kda_out;
     kw.aq = &m.aq;
+    kw.nt_prep = &m.nt_prep;
 
     LingMlaKtq::Wire aw{};
     aw.x = m.b_x; aw.h = m.b_h;
@@ -1916,15 +2043,76 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     aw.attn = m.b_mla_attn; aw.value = m.b_mla_val; aw.aq = &m.aq;
 
     MlpKTQ::Wire dw{};
-    dw.x = m.b_x; dw.h = m.b_h; dw.gate_up = m.b_mlp_gu; dw.ffn = m.b_mlp_ffn; dw.aq = &m.aq;
+    dw.x = m.b_x; dw.h = m.b_h; dw.gate_up = m.b_mlp_gu; dw.ffn = m.b_mlp_ffn;
+    dw.aq = &m.aq; dw.nt_prep = &m.nt_prep;
 
     MoeQKTQ::Wire mow{};
     mow.x = m.b_x; mow.h.x = m.b_h;
     mow.logits = m.b_rlogits; mow.ids = m.b_eids; mow.ew = m.b_ew;
     mow.sorted = m.b_sorted; mow.inv = m.b_inv;
-    mow.eoff = m.b_eoff; mow.ecnt = m.b_ecnt; mow.edn = m.b_edn;
+    mow.eoff = m.b_eoff; mow.ecnt = m.b_ecnt;
+    mow.egu = m.b_egu; mow.eff.x = m.b_eff; mow.edn = m.b_edn;
     mow.sgu = m.b_sgu; mow.sff.x = m.b_sff; mow.sout = m.b_sout; mow.sgate = m.b_sgate;
-    mow.aq = &m.aq;
+    mow.aq = &m.aq; mow.nt_prep = &m.nt_prep;
+
+    auto calib_layer_active = [&](int64_t l) -> bool {
+        if (!mc.calib) return false;
+        if (ctx->calib_dir && ctx->calib_dir[0]) {
+            return ctx->calib_layer_hi <= ctx->calib_layer_lo ||
+                   (l >= ctx->calib_layer_lo && l < ctx->calib_layer_hi);
+        }
+        return calib_layer_on((int)l);
+    };
+
+    /* Reserve full token capacity in the shared nt_prep pool before the layer loop if any
+     * f16 dense/shared/KDA weight needs it above M=16, so an earlier a8g128 layer cannot
+     * shrink the pool to 16 rows and clip later f16 layers. */
+    if (ktq_nt_prep_enabled() && rad_op_declared(b, kKtqiNtPrepOp) && T > 16) {
+        auto is_f16_ktqi = [&](const char* name, const char* ckpt_name) -> int {
+            RadEncoding e{};
+            const char* qname = weight_enc(b, name, &e) ? name
+                              : (ckpt_name && weight_enc(b, ckpt_name, &e) ? ckpt_name : nullptr);
+            if (!qname || !ktqi_encoding_is(&e)) return 0;
+            int mb = 0, cb = 0, st = 0, r16 = 0;
+            int64_t er = 0, ec = 0;
+            if (ktqi_encoding_read_r16(&e, &mb, &cb, &st, &er, &ec, &r16) != RAD_OK || r16)
+                return 0;
+            char act[KTQ_ACT_STR] = "";
+            if (ktq_act_of(name, act) != RAD_OK) return 0;
+            if (!ktq_grid_cb(cb) && !ktq_act_is_twopass_prefill_str(act))
+                std::snprintf(act, sizeof act, "f16");
+            return std::strcmp(act, "f16") == 0 ? (st ? 2 : 1) : 0;
+        };
+        bool need_full_nt_prep = false;
+        for (int64_t l = 0; l < s.n_layer && !need_full_nt_prep; ++l) {
+            const Layer& lay = m.layers[(size_t)l];
+            const char* pre = nm.ckpt("model.layers.%d", (int)l);
+            const char* ap = nm.ckpt("%s.attention", pre);
+            if (!lay.mla && lay.kda.mode != LingKdaKtq::Mode::QkvFg) {
+                int kda_p = is_f16_ktqi(nm.f("blk.%d.attn_qkv.weight", (int)l),
+                                        nm.ckpt("%s.query_key_value.weight", ap));
+                if (lay.kda.mode == LingKdaKtq::Mode::Fg) {
+                    kda_p += is_f16_ktqi(nm.f("blk.%d.attn_fg.weight", (int)l), nullptr);
+                } else {
+                    kda_p += is_f16_ktqi(nm.f("blk.%d.attn_forget.weight", (int)l),
+                                         nm.ckpt("%s.f_proj.weight", ap));
+                    kda_p += is_f16_ktqi(nm.f("blk.%d.attn_gate.weight", (int)l),
+                                         nm.ckpt("%s.g_proj.weight", ap));
+                }
+                if (kda_p >= 2) need_full_nt_prep = true;
+            }
+            if (lay.dense) {
+                if (is_f16_ktqi(nm.f("blk.%d.ffn_gate_up.weight", (int)l), nullptr) >= 2 ||
+                    is_f16_ktqi(nm.f("blk.%d.ffn_down.weight", (int)l),
+                                nm.ckpt("%s.mlp.down_proj.weight", pre)) >= 1)
+                    need_full_nt_prep = true;
+            } else if (mc.n_ff_shared > 0) {
+                if (is_f16_ktqi(nm.f("blk.%d.ffn_gate_up_shexp.weight", (int)l), nullptr) >= 2)
+                    need_full_nt_prep = true;
+            }
+        }
+        if (need_full_nt_prep) m.nt_prep.get(b, T);
+    }
 
     for (int64_t l = 0; l < s.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
@@ -1954,6 +2142,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
             MoeQKTQ::Src ms{};
             ms.cfg = mc;
+            ms.cfg.calib = calib_layer_active(l) ? 1 : 0;
             ms.cfg.swiglu_limit = limit_at(s.lim_exp, (int)l);
             ms.cfg.shared_swiglu_limit = limit_at(s.lim_shared, (int)l);
             ms.router = nm.ckpt("%s.mlp.gate.weight", pre);
@@ -2185,6 +2374,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         dmow.x = mt.x;
         MoeQKTQ::Src dms{};
         dms.cfg = mc;
+        dms.cfg.calib = calib_layer_active(l) ? 1 : 0;
         dms.cfg.swiglu_limit = limit_at(s.lim_exp, l);
         dms.cfg.shared_swiglu_limit = limit_at(s.lim_shared, l);
         dms.router = nm.ckpt("%s.mlp.gate.weight", mt.prefix);
@@ -2430,6 +2620,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
 }  /* namespace bailing_ktq */
 
 #ifndef RAD_ARCH_NO_EXPORTS
+extern "C" int rad_plugin_option_count(void) {
+    return bailing_ktq::option_count();
+}
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return bailing_ktq::option_at(i);
+}
 RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     bailing_ktq,
     "bailing_ktq",

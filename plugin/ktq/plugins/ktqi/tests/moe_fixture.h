@@ -86,7 +86,7 @@ static inline Routing make_routing(int64_t n_tok, int64_t top_k, int64_t n_exper
 }
 
 struct Case {
-    int m, h_rot;
+    int m, h_rot, cb;
     const char* glu;       // gate_up activation (null omits key)
     double limit;          // gate_up's clip of the gated product, read only when has_limit is set
     int has_limit;         // 1: pass the `limit` key with that value (0: the key absent)
@@ -102,7 +102,7 @@ static inline Case make_case(int m, int64_t W, int64_t D, int64_t n_expert, int6
                              int stride = 1, int protect = 0, int drop = 0, int holes = 0, bool a_bf16 = true,
                              bool ungated = false) {
     Case c{};
-    c.m = m; c.h_rot = h_rot; c.W = W; c.D = D; c.a_bf16 = a_bf16; c.ungated = ungated;
+    c.m = m; c.h_rot = h_rot; c.cb = KTQI_CB_MAD; c.W = W; c.D = D; c.a_bf16 = a_bf16; c.ungated = ungated;
     ktqi_rate_str(m, c.rate);
     c.rt = make_routing(n_tok, top_k, n_expert, stride, protect, drop, holes);
     // scales that keep the gate's pre-activation O(1) (so silu is exercised) and h, y O(1)
@@ -155,7 +155,7 @@ static inline void build_op(const Case& c, int op, bool stacked, bool one_class,
     const bool first_proj = gate_up || is_up;
     const KtqiMoePos* at = ktqi_moe_positions(op);
     const int64_t N = gate_up ? 2 * c.W : is_up ? c.W : c.D, K = first_proj ? c.D : c.W, ne = c.rt.n_expert;
-    std::snprintf(o->cbn, sizeof o->cbn, "mad");
+    std::snprintf(o->cbn, sizeof o->cbn, "%s", ktqi_codebook_name(c.cb));
     o->p = { RAD_INT("M", c.rt.n_tok), RAD_INT("N", N), RAD_INT("K", K), RAD_INT("n_expert", ne),
              RAD_INT("top_k", c.rt.top_k), RAD_STR("dtype", c.rate), RAD_STR("codebook", o->cbn), RAD_INT("h_rot", c.h_rot) };
     if (gate_up) o->p.push_back(RAD_INT("a_rot", 0));

@@ -54,6 +54,7 @@ static inline int64_t ktqi_moe_rk_unit_bytes(int64_t T, int64_t n_expert, int64_
 #endif
 #define KTQI_MOE_KS_MAX_WGS 512
 #define KTQI_MOE_KS_MAX_WGS_GU 256
+#define KTQI_MOE_KS_MAX_WGS_EP 1536
 #define KTQI_MOE_KS_PART_BYTES(mats, wgs) \
     ((((int64_t)(wgs) * (int64_t)(mats) * KTQI_MOE_DOT_ROWS * 128 * 4) + 255) / 256 * 256)
 #define KTQI_MOE_F16_KS_PART_BYTES(mats, wgs) \
@@ -96,7 +97,9 @@ static inline int ktqi_moe_rw_i8_bm128(void) { return 16 * KTQI_MOE_I8_BM128_MT;
 /* LDS bytes of the int8 prefill tile at rw rows a unit:
  *   gate_up (mats == 2, rw == 64, !SSUH): single-buffered [2][64][136] B + [2][64] f32 = 17,920 B (17.5 KiB).
  *   down / up (mats == 1, rw == 64): double-buffered [2][1][64][136] B + [2][1][64] f32 = 17,920 B (17.5 KiB).
- *   up (mats == 1, rw == 96, NPW=1, MT=6): double-buffered [2][1][96][136] B + [2][1][96] f32 = 26,880 B (26.25 KiB).
+ *   up (mats == 1, rw == 96, NPW=2, CBG=2, MT=6): single-buffered [1][1][96][136] B + [1][1][96] f32 = 13,440 B
+ *     (raised to 16 KiB for CBG=2 epilogue -> 3 WGs/CU = 24 waves/CU).
+ *   up (mats == 1, rw == 96, NPW=1, CBG=1, MT=6 fallback): double-buffered = 26,880 B (26.25 KiB).
  *   down / up (mats == 1, rw == 128, NPW=1, MT=8): single-buffered [1][1][128][136] B + [1][1][128] f32 = 17,920 B (17.5 KiB). */
 #define KTQI_MOE_I8_LDS(mats, rw) \
     ((size_t)(((mats) == 2 || (rw) >= 128) ? 1 : 2) * (size_t)((rw) >= 128 ? 1 : (mats)) * (size_t)(rw) * (136 + 4))
@@ -119,9 +122,7 @@ typedef struct KtqiMoeBase {
     unsigned*  kctr;     /* K-split arrival counters (aliased as acc_i32 for down_gather) */
 } KtqiMoeBase;
 
-#define KTQI_MOE_ACC_SCALE 32768.0f
 #define KTQI_MOE_ACC_INV_SCALE (1.0f / 32768.0f)
-#define KTQI_MOE_ACC_LIMIT 8192.0f
 #define KTQI_MOE_OVF_MAX 65536u
 #define KTQI_MOE_OVF_HDR_BYTES 256u
 
@@ -207,6 +208,7 @@ static KTQI_MOE_HD inline unsigned* ktqi_moe_ssuh_flag(const KtqiMoe* a) {
  * direct LDS run resolution; prefill runs units + prep + GEMM. RAD_OK or a negative RAD_E_*; never allocates or
  * synchronises. */
 int ktqi_launch_moe_mad(const KtqiMoe* a, void* stream);
+int ktqi_launch_moe_cub(const KtqiMoe* a, void* stream);
 int ktqi_launch_moe_finalize(const KtqiMoeFinalize* f, void* stream);
 void ktqi_moe_ssuh_freed(const void* base, int64_t bytes);
 

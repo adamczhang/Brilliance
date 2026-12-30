@@ -10,22 +10,25 @@
 #include "ktqi_rerank.h"
 #include "ktqi_rerank_dev.h"
 
+#include <stdlib.h>
 #include <string.h>
 
-/* The geometry: M (a range in a shape hook), R, N, K, rate, codebook, vocab_off. RAD_E_SCHEMA / RAD_E_DTYPE /
- * RAD_E_SHAPE as ktqi_geom_parse. */
-static int geom(const RadParam* p, int n_p, int64_t* M, int64_t* R, KtqiGeom* g, int64_t* voff) {
+/* The geometry: M (a range in a shape hook), R, N, K, rate, codebook, vocab_off, and optional owned slice
+ * [own_off, own_off + own_n) within [vocab_off, vocab_off + N). RAD_E_SCHEMA / RAD_E_DTYPE / RAD_E_SHAPE. */
+static int geom(const RadParam* p, int n_p, int64_t* M, int64_t* R, KtqiGeom* g, int64_t* voff,
+                int64_t* own_off, int64_t* own_n) {
     const int rc = ktqi_geom_parse(p, n_p, g);
     if (rc != RAD_OK) return rc;
     if (!rad_param_find(p, n_p, "R")) return RAD_E_SCHEMA;
     *M = rad_param_getdim(p, n_p, "M", 0);
     *R = rad_param_geti(p, n_p, "R", 0);
     *voff = rad_param_geti(p, n_p, "vocab_off", 0);
-    if (*M < 1 || *R < 1 || *R > KTQI_RERANK_MAX_R || *voff < 0 || *voff > INT32_MAX ||
-        g->N > INT32_MAX - *voff) return RAD_E_SHAPE;
-    const int64_t first = rad_param_geti(p, n_p, "own_off", *voff);
-    const int64_t count = rad_param_geti(p, n_p, "own_n", g->N);
-    if (first < *voff || count < 1 || count > g->N - (first - *voff)) return RAD_E_SHAPE;
+    if (*M < 1 || *R < 1 || *R > KTQI_RERANK_MAX_R || *voff < 0) return RAD_E_SHAPE;
+    const int64_t oo = rad_param_geti(p, n_p, "own_off", *voff);
+    const int64_t on = rad_param_geti(p, n_p, "own_n", g->N);
+    if (oo < *voff || on < 1 || oo - *voff > g->N || on > g->N - (oo - *voff)) return RAD_E_SHAPE;
+    if (own_off) *own_off = oo;
+    if (own_n)   *own_n   = on;
     if (g->act.kind != KTQ_ACT_F16) return RAD_E_DTYPE;   /* the op has no act: the decode form's f16 rows */
     return RAD_OK;
 }
@@ -42,7 +45,7 @@ static void desc(RadOpdDesc* d, uint32_t dt, uint32_t rank, const int64_t* shape
 int ktqi_rerank_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     int64_t M, R, voff;
     KtqiGeom g;
-    if (geom(p, n_p, &M, &R, &g, &voff) != RAD_OK || !out) return RAD_E_UNSUPPORTED;
+    if (geom(p, n_p, &M, &R, &g, &voff, 0, 0) != RAD_OK || !out) return RAD_E_UNSUPPORTED;
     switch (operand) {
     case KTQI_RR_X:      desc(out, RAD_BF16, 2, (int64_t[]){ M, g.K }, RAD_FILL_NORMAL); break;
     case KTQI_RR_RECORD: desc(out, RAD_U32, 2, (int64_t[]){ g.N / 16, ktqi_row_words(g.K, g.m) }, RAD_FILL_INDEX);
@@ -70,11 +73,33 @@ static int64_t pitch2(const RadTensor* t, int64_t rows, int64_t width) {
     return t->stride[0];
 }
 
+int64_t ktqi_rerank_scratch(const RadArgs* a) {
+    int64_t M, R, voff;
+    KtqiGeom g;
+    if (!a || geom(a->p, a->n_p, &M, &R, &g, &voff, 0, 0) != RAD_OK) return -1;
+    if (M > (INT64_MAX - 255) / (g.K * 2)) return -1;
+    const int64_t xr_bytes = (M * g.K * 2 + 255) / 256 * 256;
+    const int64_t cb_bytes = ktqi_rerank_cone_bytes(M, R, g.N);
+    if (cb_bytes > INT64_MAX - xr_bytes) return xr_bytes;
+    return xr_bytes + cb_bytes;
+}
+
+static int rerank_legacy_env(void) {
+    static int init = 0;
+    static int val = 0;
+    if (!__atomic_load_n(&init, __ATOMIC_ACQUIRE)) {
+        const char* e = getenv("KTQI_RERANK_LEGACY");
+        __atomic_store_n(&val, (e && e[0] == '1' && e[1] == '\0') ? 1 : 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&init, 1, __ATOMIC_RELEASE);
+    }
+    return __atomic_load_n(&val, __ATOMIC_RELAXED);
+}
+
 static int fill(const RadArgs* a, KtqiRerankCall* c) {
-    int64_t Mx, R, voff;
+    int64_t Mx, R, voff, own_off, own_n;
     KtqiGeom g;
     if (!a || a->n_t < KTQI_RR_PAIRS) return RAD_E_INVAL;
-    int rc = geom(a->p, a->n_p, &Mx, &R, &g, &voff);
+    int rc = geom(a->p, a->n_p, &Mx, &R, &g, &voff, &own_off, &own_n);
     if (rc != RAD_OK) return rc;
     const RadTensor *x = rad_arg_in(a, KTQI_RR_X), *tr = rad_arg_in(a, KTQI_RR_RECORD);
     const RadTensor *su = rad_arg_in(a, KTQI_RR_SUH), *sv = rad_arg_in(a, KTQI_RR_SVH);
@@ -123,13 +148,22 @@ static int fill(const RadArgs* a, KtqiRerankCall* c) {
     c->N = g.N;
     c->K = g.K;
     c->voff = voff;
-    c->own_off = rad_param_geti(a->p, a->n_p, "own_off", voff);
-    c->own_n = rad_param_geti(a->p, a->n_p, "own_n", g.N);
+    c->own_off = own_off;
+    c->own_n = own_n;
     c->m = g.m;
     c->cb = g.cb;
     c->r16 = tr->dtype == KTQI_DT_TILES_R16;
     c->x_f16 = x->dtype == RAD_F16;
     c->chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
+    if (M > 0 && a->scratch && a->scratch_bytes >= M * g.K * 2 && rad_ptr_aligned(a->scratch, 16) &&
+        !rerank_legacy_env()) {
+        const int64_t xr_bytes = (M * g.K * 2 + 255) / 256 * 256;
+        const int64_t cb_bytes = ktqi_rerank_cone_bytes(M, R, g.N);
+        c->xr = (uint16_t*)a->scratch;
+        if (cb_bytes > 0 && a->scratch_bytes >= xr_bytes + cb_bytes) {
+            c->cone_work = (char*)a->scratch + xr_bytes;
+        }
+    }
     return RAD_OK;
 }
 

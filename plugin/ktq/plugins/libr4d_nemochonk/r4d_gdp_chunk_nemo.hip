@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
 // Derived from StillDeadcode/radiance kernels/libr4d/r4d_gdp.hip (v2.11.0), modified for KTQ.
 // Modified for Brilliance on Windows (LLP64: `long` is int64_t).
 /* r4d_gdp_chunk_nemo.hip: OOT prefill GDP chunk kernel with native decay_lower_bound and GVS=16/8.
@@ -78,6 +79,47 @@ __device__ __forceinline__ int divn_c(int x) {
     if constexpr (HN == 3) return (int)(__umulhi((unsigned)x, 0xAAAAAAABu) >> 1);
     else if constexpr (HN == 2) return x >> 1;
     else return x >> 2;
+}
+
+/* log(1 + exp(x)) in some 20 instructions without a branch: log(1 + e) = 2 atanh(e / (2 + e)) for e = exp(-|x|) <= 1, as good for the smallest e as for 1. The library's log1pf takes 160, one after the other, twice for
+ * either sign. */
+__device__ __forceinline__ float gdp_prep_softplus(float x) {
+    const float e = ex2(fabsf(x) * -1.4426950408889634074f), t = e * __builtin_amdgcn_rcpf(2.0f + e), z = t * t;
+    float p = __builtin_fmaf(z, 0x1.3b13b2p-4f, 0x1.745d18p-4f);      /* 1/13, 1/11 .. 1/3: the next term is below 2^-26 of the sum */
+    p = __builtin_fmaf(z, p, 0x1.c71c72p-4f);
+    p = __builtin_fmaf(z, p, 0x1.24924ap-3f);
+    p = __builtin_fmaf(z, p, 0x1.99999ap-3f);
+    p = __builtin_fmaf(z, p, 0x1.555556p-2f);
+    return fmaxf(x, 0.0f) + 2.0f * __builtin_fmaf(t * z, p, t);
+}
+/* The decay prefix of a block, exactly, as integers: a token's g in units of 2^-40 of a power of two, so that a sum is an add with carry and needs neither f64 (a slow pipe) nor a sum of two floats with its corrections.
+ * The first wave did this alone while seven waited. g is at most 0; below -2^17 every power it goes into is 0 already, and 22 tokens stay within the 64 bits. */
+__device__ __forceinline__ long long gdp_prep_fix(float g) {
+    const float x = fmaxf(g, -90000.0f), p = x * 1.4426950408889634074f;
+    const float e = __builtin_fmaf(x, 1.925963033500011e-08f, __builtin_fmaf(x, 1.4426950408889634074f, -p));
+    const float q = p * 256.0f, f = __builtin_floorf(q);
+    const float r = fminf(((q - f) + e * 256.0f) * 4294967296.0f, 4294967040.0f);      /* q - f is exact */
+    return (long long)((unsigned long long)(unsigned)(int)f << 32 | (unsigned)r);
+}
+template <int CTRL>
+__device__ __forceinline__ long long gdp_prep_shr_add(long long x) {
+    const unsigned lo = (unsigned)__builtin_amdgcn_update_dpp(0, (int)(unsigned)x, CTRL, 0xF, 0xF, true), hi = (unsigned)__builtin_amdgcn_update_dpp(0, (int)(x >> 32), CTRL, 0xF, 0xF, true);
+    return x + (long long)((unsigned long long)hi << 32 | lo);
+}
+__device__ __forceinline__ long long gdp_prep_prefix(long long x, int lane) {
+    x = gdp_prep_shr_add<0x111>(x);
+    x = gdp_prep_shr_add<0x112>(x);
+    x = gdp_prep_shr_add<0x114>(x);
+    x = gdp_prep_shr_add<0x118>(x);
+    const unsigned lo = (unsigned)__builtin_amdgcn_readlane((int)(unsigned)x, 15), hi = (unsigned)__builtin_amdgcn_readlane((int)(x >> 32), 15);
+    return lane >= 16 ? x + (long long)((unsigned long long)hi << 32 | lo) : x;
+}
+/* back to a power of two as h + l */
+__device__ __forceinline__ void gdp_prep_float(long long v, float& h, float& l) {
+    const int a = (int)(v >> 32);
+    const float f = (float)a;
+    h = f * 0.00390625f;
+    l = ((float)(a - (int)f) + (float)(unsigned)v * 2.3283064365386963e-10f) * 0.00390625f;
 }
 
 struct NemoGdpChunkArgs {
@@ -355,6 +397,13 @@ __device__ __forceinline__ int lt_idx(int i, int j) {
     return 16 * (b + 1) * (8 * b + (i & 15)) + j;
 }
 
+/* eight floats of LDS in two loads */
+struct GdpPrep8 { float v[8]; };
+__device__ __forceinline__ GdpPrep8 gdp_prep_ld8(const float* p) {
+    const float4 a = *(const float4*)p, b = *(const float4*)(p + 4);
+    return { { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w } };
+}
+
 struct alignas(16) PrepSmem {
     union {
         struct {
@@ -377,15 +426,12 @@ struct alignas(16) PrepSmem {
 };
 
 template <int HN>
-__global__ __launch_bounds__(256)
-void nemo_gdp_prep_kernel(NemoGdpChunkArgs g, GdpScr sc) {
-    __shared__ PrepSmem sm;
+__device__ __forceinline__ void nemo_gdp_prep_body(PrepSmem& sm, const int xb, const int h, const int tid, const NemoGdpChunkArgs& g, const GdpScr& sc) {
     constexpr int kPt0K    = (HN == 2) ? 2 : (HN == 3) ? 3 : 4;
     constexpr int kMaxPmTi = (HN == 4) ? 14 : 18;
     constexpr double kLog2E = 1.442695040888963407359924681001892137;
     const char* const sbase = (const char*)&sm;
-    const int h = (int)blockIdx.y, xb = (int)blockIdx.x;
-    const int tid = (int)threadIdx.x, w = tid >> 5, lane = tid & 31, lo = lane & 15, hi = lane >> 4;
+    const int w = tid >> 5, lane = tid & 31, lo = lane & 15, hi = lane >> 4;
 
     int s = -1, kb = 0;
     if (g.N == 1) {
@@ -577,26 +623,20 @@ void nemo_gdp_prep_kernel(NemoGdpChunkArgs g, GdpScr sc) {
             const int st0 = c0 + i0, st1 = c0 + i1;
             const bool has_g0 = (i0 < Lc && st0 - divn_c<3>(st0) * 3 == 0);
             const bool has_g1 = (i1 < Lc && st1 - divn_c<3>(st1) * 3 == 0);
-            float g0 = has_g0 ? neg_ea * softplus20(bf16w_lo(pl0) + dtb) : 0.f;
-            float g1 = has_g1 ? neg_ea * softplus20(bf16w_lo(pl1) + dtb) : 0.f;
+            float g0 = has_g0 ? neg_ea * gdp_prep_softplus(bf16w_lo(pl0) + dtb) : 0.f;
+            float g1 = has_g1 ? neg_ea * gdp_prep_softplus(bf16w_lo(pl1) + dtb) : 0.f;
             if (has_g0 && g.has_decay_lb && g0 < g.decay_lb) g0 = g.decay_lb;
             if (has_g1 && g.has_decay_lb && g1 < g.decay_lb) g1 = g.decay_lb;
-            const double l0 = (double)g0, l1 = l0 + (double)g1;
-            double inc = l1;
-#pragma unroll
-            for (int m = 1; m < 32; m <<= 1) {
-                const double y = __shfl_up(inc, m, 32);
-                if (lane >= m) inc += y;
-            }
-            const double ex = inc - l1;
-            const double G0 = (ex + l0) * kLog2E, G1 = (ex + l1) * kLog2E;
-            const float h0f = (float)G0, h1f = (float)G1;
+            const long long v0 = gdp_prep_fix(g0), pair = v0 + gdp_prep_fix(g1), inc = gdp_prep_prefix(pair, lane);
+            float h0f, h1f, l0f, l1f;
+            gdp_prep_float(inc - pair + v0, h0f, l0f);
+            gdp_prep_float(inc, h1f, l1f);
             sm.gh[i0] = h0f;
             sm.gh[i1] = h1f;
-            sm.gl[i0] = (float)(G0 - (double)h0f);
-            sm.gl[i1] = (float)(G1 - (double)h1f);
-            sm.eg[i0] = ex2(h0f);
-            sm.eg[i1] = ex2(h1f);
+            sm.gl[i0] = l0f;
+            sm.gl[i1] = l1f;
+            sm.eg[i0] = ex2(h0f + l0f);
+            sm.eg[i1] = ex2(h1f + l1f);
         }
     } else if (w == 1) {
         const int i0 = 2 * lane, i1 = i0 + 1;
@@ -613,12 +653,9 @@ void nemo_gdp_prep_kernel(NemoGdpChunkArgs g, GdpScr sc) {
             sm.wsc[i] = ex2((lh - sm.gh[i]) + (ll - sm.gl[i])) * sm.r[i];
         }
     }
-    v8f gt[3];
-#pragma unroll
-    for (int z = 0; z < 3; ++z) {
-        const int ti = z < 2 ? (w + 8 * z) : ((w == 2 || w == 3) ? (14 + w) : 99);
-        gt[z] = (v8f){};
-        if (ti >= kMaxPmTi) continue;
+    v8f gt0 = {}, gt1 = {}, gt2 = {};      /* three names, no array: that became one tuple of 32 registers, of which 8 never held a value */
+    auto gram = [&](int ti, v8f& gt) __attribute__((always_inline)) {
+        if (ti >= kMaxPmTi) return;
         unsigned oA, oB;
         if (ti < 10) {
             const int amt = ti < 1 ? 0 : ti < 3 ? 1 : ti < 6 ? 2 : 3;
@@ -635,7 +672,7 @@ void nemo_gdp_prep_kernel(NemoGdpChunkArgs g, GdpScr sc) {
 #pragma unroll
         for (int ks = 0; ks < kGkd / 16; ++ks) {
             const unsigned ko = (unsigned)(ks * 32);
-            gt[z] = mma(fragO(sbase, oA + ko), fragO(sbase, oB + ko), gt[z]);
+            gt = mma(fragO(sbase, oA + ko), fragO(sbase, oB + ko), gt);
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -643,25 +680,26 @@ void nemo_gdp_prep_kernel(NemoGdpChunkArgs g, GdpScr sc) {
             __builtin_amdgcn_sched_group_barrier(0x008, 2, 0);
         }
         sched_barrier();
-    }
+    };
+    gram(w, gt0);
+    gram(w + 8, gt1);
+    gram((w == 2 || w == 3) ? (14 + w) : 99, gt2);
     lds_barrier();
 
-#pragma unroll
-    for (int z = 0; z < 2; ++z) {
-        const int ti = w + 8 * z;
-        if (ti >= 10) continue;
+    auto weigh = [&](int ti, const v8f& gt) __attribute__((always_inline)) {
+        if (ti >= 10) return;
         const int amt = ti < 1 ? 0 : ti < 3 ? 1 : ti < 6 ? 2 : 3;
         const int ant = ti - (amt * (amt + 1)) / 2;
         const int j = ant * 16 + lo;
         const float ghj = sm.gh[j], glj = sm.gl[j], rj = sm.r[j];
+        const int i0 = amt * 16 + 8 * hi;
+        const GdpPrep8 bi = gdp_prep_ld8(&sm.beta[i0]), ri = gdp_prep_ld8(&sm.r[i0]), ghi = gdp_prep_ld8(&sm.gh[i0]), gli = gdp_prep_ld8(&sm.gl[i0]);
 #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            const int i = amt * 16 + 8 * hi + r;
-            if (i > j)
-                sm.u.out.a[lt_idx(i, j)] =
-                    sm.beta[i] * (sm.r[i] * rj * gt[z][r]) * ex2((sm.gh[i] - ghj) + (sm.gl[i] - glj));
-        }
-    }
+        for (int r = 0; r < 8; ++r)      /* without a branch: a place on or above the diagonal is written too, and never read */
+            sm.u.out.a[lt_idx(i0 + r, j)] = bi.v[r] * (ri.v[r] * rj * gt[r]) * ex2((ghi.v[r] - ghj) + (gli.v[r] - glj));
+    };
+    weigh(w, gt0);
+    weigh(w + 8, gt1);
     lds_barrier();
 
     if (tid < kGcl) {
@@ -693,19 +731,17 @@ void nemo_gdp_prep_kernel(NemoGdpChunkArgs g, GdpScr sc) {
             const float ghq = sq >= 0 ? sm.gh[sq] : 0.f;
             const float glq = sq >= 0 ? sm.gl[sq] : 0.f;
             const int k0 = ant * 16 + 8 * hi;
+            const GdpPrep8 rk = gdp_prep_ld8(&sm.r[k0]), ghk = gdp_prep_ld8(&sm.gh[k0]), glk = gdp_prep_ld8(&sm.gl[k0]);
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
-                const int k = k0 + r;
-                float pv2 = 0.f;
-                if (sq >= 0 && k <= sq)
-                    pv2 = rqi * sm.r[k] * gv[r] * ex2((ghq - sm.gh[k]) + (glq - sm.gl[k]));
-                gv[r] = pv2;
+                const float pv2 = rqi * rk.v[r] * gv[r] * ex2((ghq - ghk.v[r]) + (glq - glk.v[r]));
+                gv[r] = k0 + r <= sq ? pv2 : 0.f;      /* sq = -1: no such query */
             }
         };
         const int ti1 = w + 8;
-        if (ti1 < kMaxPmTi) scale_pm(ti1, gt[1]);
+        if (ti1 < kMaxPmTi) scale_pm(ti1, gt1);
         if constexpr (HN < 4) {
-            if (w == 2 || w == 3) scale_pm(14 + w, gt[2]);
+            if (w == 2 || w == 3) scale_pm(14 + w, gt2);
         }
         if (tid >= 128 && tid < 128 + kGcl) {
             const int fi = tid - 128;
@@ -879,17 +915,19 @@ void nemo_gdp_prep_kernel(NemoGdpChunkArgs g, GdpScr sc) {
         }
         lds_barrier();
         if (inl) {
+            uint32_t hp[16], lp[16];
 #pragma unroll
             for (int c = 0; c < 16; ++c) {
-                const uint32_t hv  = bf16_hi_rne(tv[c]);
-                const uint32_t lv  = bf16_hi_rne(tv[c] - bf16w_hi(hv));
-                const uint32_t hv1 = r4d_xor_lane_u32<4>(hv);
-                const uint32_t lv1 = r4d_xor_lane_u32<4>(lv);
-                if ((i & 1) == 0) {
-                    *(uint32_t*)&sm.u.pr.th[j0 + c][i] = bf16_pack_hi(hv, hv1);
-                    *(uint32_t*)&sm.u.pr.tl[j0 + c][i] = bf16_pack_hi(lv, lv1);
-                }
+                const uint32_t hv = bf16_hi_rne(tv[c]), lv = bf16_hi_rne(tv[c] - bf16w_hi(hv));
+                hp[c] = bf16_pack_hi(hv, r4d_xor_lane_u32<4>(hv));
+                lp[c] = bf16_pack_hi(lv, r4d_xor_lane_u32<4>(lv));
             }
+            if ((i & 1) == 0)
+#pragma unroll
+                for (int c = 0; c < 16; ++c) {
+                    *(uint32_t*)&sm.u.pr.th[j0 + c][i] = hp[c];
+                    *(uint32_t*)&sm.u.pr.tl[j0 + c][i] = lp[c];
+                }
         }
     }
     if (w >= 2) {
@@ -899,9 +937,9 @@ void nemo_gdp_prep_kernel(NemoGdpChunkArgs g, GdpScr sc) {
             split8_v8f_u2(gv, &sm.u.pr.ph[qi][k0], &sm.u.pr.pl[qi][k0]);
         };
         const int ti1 = w + 8;
-        if (ti1 < kMaxPmTi) stage_pm(ti1, gt[1]);
+        if (ti1 < kMaxPmTi) stage_pm(ti1, gt1);
         if constexpr (HN < 4) {
-            if (w == 2 || w == 3) stage_pm(14 + w, gt[2]);
+            if (w == 2 || w == 3) stage_pm(14 + w, gt2);
         }
     }
     lds_barrier();
@@ -911,12 +949,8 @@ void nemo_gdp_prep_kernel(NemoGdpChunkArgs g, GdpScr sc) {
         const int nt = mq == 0 ? (3 - (w & 3)) : (w & 3);
         const bool active_tile = (mq == 0) ? (nt < kPt0K) : (HN < 4);
         if (active_tile) {
-            int max_qs = -1;
-#pragma unroll
-            for (int q = 0; q < 16; ++q) {
-                const int qs = sm.qstep[mq * 16 + q];
-                if (qs > max_qs) max_qs = qs;
-            }
+            const int nq = Lc > qbase ? divn_c<HN>(Lc - 1 - qbase) + 1 : 0;      /* tokens that end in the block; the last one of this tile's 16 */
+            const int max_qs = nq > 16 * mq ? qbase + (min(nq, 16 * mq + 16) - 1) * HN : -1;
             if (max_qs >= 0) {
                 const int max_ks = max_qs >> 4;
                 v8f a0 = {}, a1 = {}, a2 = {};
@@ -971,6 +1005,16 @@ void nemo_gdp_prep_kernel(NemoGdpChunkArgs g, GdpScr sc) {
             }
         }
     }
+}
+
+template <int HN>
+__global__ __launch_bounds__(256)
+void nemo_gdp_prep_kernel(NemoGdpChunkArgs g, GdpScr sc) {
+    __shared__ PrepSmem sm;
+    const int lin = (int)__builtin_amdgcn_readfirstlane(blockIdx.x);
+    const int by  = lin % g.H;
+    const int bx  = lin / g.H;
+    nemo_gdp_prep_body<HN>(sm, bx, by, (int)threadIdx.x, g, sc);
 }
 
 template <int HN>
@@ -1050,16 +1094,22 @@ static_assert(sizeof(ScanSmem16<3>) <= 43520, "ScanSmem16<3> must fit three WGs 
 static_assert(sizeof(ScanSmem16<4>) <= 43520, "ScanSmem16<4> must fit three WGs per 128 KB WGP");
 
 template <int HN>
-__global__ __launch_bounds__(256) R4D_WAVES(HN >= 3 ? 6 : 4)
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8)))
 void nemo_gdp_scan_v16_kernel(NemoGdpChunkArgs g, GdpScr sc) {
-    __shared__ ScanSmem16<HN> sm;
+    extern __shared__ __align__(16) unsigned char sm_raw[];
+    auto& sm = *reinterpret_cast<ScanSmem16<HN>*>(sm_raw);
     constexpr bool kFourBar = ScanSmem16<HN>::kFourBar;
     constexpr int  kPt0K    = ScanSmem16<HN>::kPt0K;
     constexpr int  kPt0P    = ScanSmem16<HN>::kPt0P;
     constexpr int  kQhRows  = ScanSmem16<HN>::kQhRows;
     constexpr int  kMaxQ    = (kGcl + HN - 1) / HN;
     const char* const sbase = (const char*)&sm;
-    const int h = (int)blockIdx.x, sl = (int)blockIdx.y, s = (int)blockIdx.z;
+    const int lin = (int)__builtin_amdgcn_readfirstlane(blockIdx.x);
+    const int nsl = g.V / kGvs16;
+    const int h   = lin % g.H;
+    const int rem = lin / g.H;
+    const int sl  = rem % nsl;
+    const int s   = rem / nsl;
     const int tid = (int)threadIdx.x, w = tid >> 5, lane = tid & 31, lo = lane & 15, hi = lane >> 4;
     const int b0 = g.cu[s], e0 = g.cu[s + 1];
     if (e0 <= b0 || g.iw < 1) return;
@@ -1428,16 +1478,22 @@ void nemo_gdp_scan_v16_kernel(NemoGdpChunkArgs g, GdpScr sc) {
  * H=5). Masks lo < 8 on state/v loads and stores, zero-initializes lo >= 8 in St, and masks hi == 0
  * on output stores (where M=8*hi+r carries the 8 active value rows of the slice). */
 template <int HN>
-__global__ __launch_bounds__(256) R4D_WAVES(6)
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8)))
 void nemo_gdp_scan_v8_kernel(NemoGdpChunkArgs g, GdpScr sc) {
     static_assert(HN == 3, "nemo_gdp_scan_v8_kernel specializes HN == 3");
-    __shared__ ScanSmem16<3> sm;
+    extern __shared__ __align__(16) unsigned char sm_raw[];
+    auto& sm = *reinterpret_cast<ScanSmem16<3>*>(sm_raw);
     constexpr int kPt0K   = ScanSmem16<3>::kPt0K;
     constexpr int kPt0P   = ScanSmem16<3>::kPt0P;
     constexpr int kQhRows = ScanSmem16<3>::kQhRows;
     constexpr int kMaxQ   = (kGcl + 3 - 1) / 3;
     const char* const sbase = (const char*)&sm;
-    const int h = (int)blockIdx.x, sl = (int)blockIdx.y, s = (int)blockIdx.z;
+    const int lin = (int)__builtin_amdgcn_readfirstlane(blockIdx.x);
+    const int nsl = g.V / kGvs8;
+    const int h   = lin % g.H;
+    const int rem = lin / g.H;
+    const int sl  = rem % nsl;
+    const int s   = rem / nsl;
     const int tid = (int)threadIdx.x, w = tid >> 5, lane = tid & 31, lo = lane & 15, hi = lane >> 4;
     const int b0 = g.cu[s], e0 = g.cu[s + 1];
     if (e0 <= b0 || g.iw < 1) return;
@@ -1750,6 +1806,8 @@ void nemo_gdp_scan_v8_kernel(NemoGdpChunkArgs g, GdpScr sc) {
     }
 }
 
+#include "r4d_gdp_scan3.h"
+
 long long chunk_rows(const RadTensor* t, long long T, long long width) {
     if (!t || !t->data || t->rank < 1 || t->shape[0] != T) return -1;
     long long inner = 1;
@@ -1869,7 +1927,7 @@ extern "C" int r4d_rad_nemo_gdp_chunk(const RadArgs* a, RadStream s) {
         return R4D_NO(RAD_E_SHAPE);
     if (!chunk_fits_i32(idx->stride[0]) || !chunk_fits_i32(idx->stride[1]))
         return R4D_NO(RAD_E_STRIDE);
-    if (init && (r4d_numel(init) < N || init->stride[init->rank - 1] != 1))
+    if (init && (r4d_numel(init) < N || !r4d_contig(init)))
         return R4D_NO(RAD_E_SHAPE);
 
     const GdpScrLayout L = gdp_scr_layout(H, T, n);
@@ -1909,15 +1967,6 @@ extern "C" int r4d_rad_nemo_gdp_chunk(const RadArgs* a, RadStream s) {
     const unsigned nblk_launch = r4d_cliff_rows((unsigned)nblk, (unsigned)H, 8u);
     const hipStream_t stream = (hipStream_t)s;
 
-    int rc = RAD_OK;
-    if (n == 3)
-        rc = R4D_EMIT(stream, (nemo_gdp_prep_kernel<3>), dim3(nblk_launch, (unsigned)H), dim3(256), 0, g, sc);
-    else if (n == 2)
-        rc = R4D_EMIT(stream, (nemo_gdp_prep_kernel<2>), dim3(nblk_launch, (unsigned)H), dim3(256), 0, g, sc);
-    else
-        rc = R4D_EMIT(stream, (nemo_gdp_prep_kernel<4>), dim3(nblk_launch, (unsigned)H), dim3(256), 0, g, sc);
-    if (rc != RAD_OK) return rc;
-
     /* Default stays GVS=16 because gfx1201 silicon A/B proved GVS=16 beats GVS=8 by 1.53x..1.59x
      * on Flash TP4 H=10 (693.6 us vs 1102.9 us at M=4096) and 1.26x on TP8 H=5. Support explicit
      * "8", "16", and "auto" (GVS=8 for H <= 12, N == 1, V == 64, n == 3) for A/B benching. */
@@ -1932,15 +1981,50 @@ extern "C" int r4d_rad_nemo_gdp_chunk(const RadArgs* a, RadStream s) {
         }
     }
 
+    int rc = RAD_OK;
+    const long long pairs = H * (V / (2 * kGvs16));      /* workgroups of nemo_gdp_scan3_kernel<.., 2> */
+    if (n == 3 && N == 1 && H % 2 == 0 && 2 * pairs > 32 && 2 * pairs <= 64 && !use_gvs8) {
+        /* A long prompt in parts of about kGpart blocks: beside the scan of one part, in the same launch, the next part is prepared. */
+        const int nb = (int)((T * 3 + kGcl - 1) / kGcl), part = nb <= kGpartsShort ? kGpartShort : kGpart, parts = (nb + part / 2) / part;
+        auto at = [&](int i) { return (int)((long long)nb * min(i, parts) / parts); };
+        if (parts > 1) {
+            const long long prep1 = (long long)r4d_cliff_rows((unsigned)at(1), (unsigned)H, 8u) * H;
+            if (prep1 < 1 || prep1 > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+            rc = R4D_EMIT(stream, (nemo_gdp_prep_kernel<3>), dim3((uint32_t)prep1), dim3(256), 0, g, sc);
+            for (int i = 0; i + 1 < parts && rc == RAD_OK; ++i)
+                rc = R4D_EMIT(stream, nemo_gdp_scan3_prep_kernel, dim3(r4d_cliff_rows((unsigned)(pairs + (at(i + 2) - at(i + 1)) * (H / 2)), 1u, 16u)), dim3(512), 0, g, sc, at(i), at(i + 1), at(i + 2));
+            return rc != RAD_OK ? rc : R4D_EMIT(stream, (nemo_gdp_scan3_kernel<1, 2>), dim3((uint32_t)pairs), dim3(512), (uint32_t)sizeof(ScanSmem3<2>), g, sc, at(parts - 1), nb);
+        }
+    }
+    const long long prep_tot = (long long)nblk_launch * H;
+    if (prep_tot < 1 || prep_tot > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+    if (n == 3)
+        rc = R4D_EMIT(stream, (nemo_gdp_prep_kernel<3>), dim3((uint32_t)prep_tot), dim3(256), 0, g, sc);
+    else if (n == 2)
+        rc = R4D_EMIT(stream, (nemo_gdp_prep_kernel<2>), dim3((uint32_t)prep_tot), dim3(256), 0, g, sc);
+    else
+        rc = R4D_EMIT(stream, (nemo_gdp_prep_kernel<4>), dim3((uint32_t)prep_tot), dim3(256), 0, g, sc);
+    if (rc != RAD_OK) return rc;
+
     if (use_gvs8) {
-        const dim3 grid8((unsigned)H, (unsigned)(V / kGvs8), (unsigned)N);
-        return R4D_EMIT(stream, (nemo_gdp_scan_v8_kernel<3>), grid8, dim3(256), 0, g, sc);
+        const long long g8tot = H * (V / kGvs8) * N;
+        if (g8tot < 1 || g8tot > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+        return R4D_EMIT(stream, (nemo_gdp_scan_v8_kernel<3>), dim3((uint32_t)g8tot), dim3(256), (uint32_t)sizeof(ScanSmem16<3>), g, sc);
     }
 
-    const dim3 grid16((unsigned)H, (unsigned)(V / kGvs16), (unsigned)N);
-    if (n == 3)
-        return R4D_EMIT(stream, (nemo_gdp_scan_v16_kernel<3>), grid16, dim3(256), 0, g, sc);
+    const long long slices = H * (V / kGvs16) * N;
+    if (slices < 1 || slices > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+    const dim3 grid16((uint32_t)slices);
+    if (n == 3) {
+        /* More slices of 16 rows than the card has WGPs, but not two for each: some WGPs hold two, some one, and the prompt waits for the full ones. Then pairs of slices
+         * as one workgroup, which loads and stages what both need once. Fewer slices have a WGP each anyway; more fill the card as they are. */
+        if (slices > 32 && slices <= 64) {
+            const long long g2tot = H * (V / (2 * kGvs16)) * N;
+            return R4D_EMIT(stream, (nemo_gdp_scan3_kernel<1, 2>), dim3((uint32_t)g2tot), dim3(512), (uint32_t)sizeof(ScanSmem3<2>), g, sc, 0, 1 << 20);
+        }
+        return R4D_EMIT(stream, (nemo_gdp_scan3_kernel<1, 1>), grid16, dim3(256), (uint32_t)sizeof(ScanSmem3<1>), g, sc, 0, 1 << 20);
+    }
     if (n == 2)
-        return R4D_EMIT(stream, (nemo_gdp_scan_v16_kernel<2>), grid16, dim3(256), 0, g, sc);
-    return R4D_EMIT(stream, (nemo_gdp_scan_v16_kernel<4>), grid16, dim3(256), 0, g, sc);
+        return R4D_EMIT(stream, (nemo_gdp_scan_v16_kernel<2>), grid16, dim3(256), (uint32_t)sizeof(ScanSmem16<2>), g, sc);
+    return R4D_EMIT(stream, (nemo_gdp_scan_v16_kernel<4>), grid16, dim3(256), (uint32_t)sizeof(ScanSmem16<4>), g, sc);
 }

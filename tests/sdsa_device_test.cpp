@@ -623,6 +623,144 @@ void select_scratch_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64
     }
 }
 
+/* ====================================================================== the indexer */
+
+/* dsa_token_score at 4 heads x 128, window 0, against libref; then dsa_token_select (top 2048,
+ * window 0) on libref's scores, slot-identical. One sequence of `ctx` tokens; the T rows are its
+ * last T positions (single sequence or packed two-sequence batch). */
+/* `flat`: the score plane as the block passes it, one axis of rows packed at the live columns. */
+void indexer_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t T, int64_t ctx,
+                  bool perf, bool flat = false, bool packed = false, int64_t split = 0) {
+    const RadKernelInfo* gs = r4d.row("dsa_token_score_lanes_fp8");   /* libr3d below 16 heads */
+    if (!gs) gs = r4d.row("dsa_token_score_fp8");
+    const RadKernelInfo* os = ref.row("ref_dsa_token_score");
+    const RadKernelInfo* gl = r4d.row("dsa_token_select_i32");
+    const RadKernelInfo* ol = ref.row("ref_dsa_token_select");
+    if (!gs || !os || !gl || !ol) { report("indexer", false, "row missing"); return; }
+    const int64_t blocks = (ctx + BS - 1) / BS, cols = blocks * BS, pages = blocks + 1;
+    const int64_t crow = IDX_D + 4;
+    const float amp = std::getenv("SDSA_IDX_AMP") ? (float)std::atof(std::getenv("SDSA_IDX_AMP")) : 100.0f;
+    /* the indexer cache: [pages, 1, 16, 132] rows, E4M3 codes + an f32 power-of-two scale */
+    std::vector<uint8_t> cache((size_t)(pages * BS * crow), 0);
+    for (int64_t s = 0; s < pages * BS; ++s) {
+        uint8_t* p = cache.data() + s * crow;
+        for (int64_t d = 0; d < IDX_D; ++d) p[d] = rad_f32_to_fp8e4m3(std::clamp(nrm() * amp, -448.0f, 448.0f));
+        const float sc = std::ldexp(1.0f, -(int)(s % 5) - 6);
+        std::memcpy(p + IDX_D, &sc, 4);
+    }
+    std::vector<int32_t> bt((size_t)blocks);
+    for (int64_t b = 0; b < blocks; ++b) bt[(size_t)b] = (int32_t)((b * 7 + 3) % pages);
+    const int64_t seqs = packed ? 2 : 1;
+    if (packed) {
+        bt.resize(2 * blocks);
+        for (int64_t b = 0; b < blocks; ++b) bt[blocks + b] = b == 7 ? -1 : (int32_t)b;
+    }
+    std::vector<uint8_t> q((size_t)(T * IDX_H * IDX_D));
+    for (auto& v : q) v = rad_f32_to_fp8e4m3(std::clamp(nrm() * amp, -448.0f, 448.0f));
+    std::vector<float> qs((size_t)(T * IDX_H)), gate((size_t)(T * IDX_H));
+    for (auto& v : qs) v = std::ldexp(1.0f, -(int)(rng() % 4) - 6);
+    for (auto& v : gate) v = rad_bf16_to_f32(rad_f32_to_bf16(nrm()));
+    std::vector<int32_t> pos((size_t)T), cu = { 0, (int32_t)T };
+    for (int64_t r = 0; r < T; ++r) pos[(size_t)r] = (int32_t)(ctx - T + r);
+    if (packed) {
+        cu.insert(cu.begin() + 1, (int32_t)(split > 0 ? split : T / 2));
+        pos[0] = 63;
+        // Tied scores spanning chunks must select the earliest valid tokens.
+        std::fill(gate.end() - IDX_H, gate.end(), 0.0f);
+    }
+    std::vector<float> score((size_t)(T * cols), std::numeric_limits<float>::quiet_NaN());
+
+    std::vector<uint8_t> hq = q, hqs = bytes(qs), hg = bytes(gate), hc = cache, hbt = bytes(bt),
+                         hp = bytes(pos), hcu = bytes(cu), hsc = bytes(score);
+    Dbuf dq(hq), dqs(hqs), dg(hg), dc(hc), dbt(hbt), dp(hp), dcu(hcu), dsc(hsc);
+    auto stens = [&](uint8_t* q_, uint8_t* qs_, uint8_t* g_, uint8_t* c_, uint8_t* bt_, uint8_t* p_,
+                     uint8_t* cu_, uint8_t* o_) {
+        RadTensor none{};
+        return std::vector<RadTensor>{
+            tensor(q_, RAD_F8E4M3, { T * IDX_H, IDX_D }), tensor(qs_, RAD_F32, { T * IDX_H, 1 }),
+            tensor(g_, RAD_F32, { T, IDX_H }), tensor(c_, RAD_U8, { pages, 1, BS, crow }),
+            tensor(bt_, RAD_I32, { seqs, blocks }), tensor(p_, RAD_I32, { T }),
+            tensor(cu_, RAD_I32, { seqs + 1 }),
+            flat ? tensor(o_, RAD_F32, { T * cols }) : tensor(o_, RAD_F32, { T, cols }), none };
+    };
+    const std::vector<RadParam> sps = { pint("M", T), pint("n", IDX_D), pint("heads", IDX_H),
+                                        pint("window", 0), pint("block_size", BS), pint("seqs", seqs),
+                                        pstr("dtype", "fp8_e4m3") };
+    const int orc = run(os, stens(hq.data(), hqs.data(), hg.data(), hc.data(), hbt.data(), hp.data(),
+                                  hcu.data(), hsc.data()), sps);
+    const auto gt = stens(dq.p, dqs.p, dg.p, dc.p, dbt.p, dp.p, dcu.p, dsc.p);
+    const int grc = run(gs, gt, sps);
+    hipcheck(hipDeviceSynchronize(), "sync");
+    const auto gsc = dsc.get();
+    size_t bad = 0, infs = 0;
+    double worst = 0;
+    for (size_t i = 0; i < score.size(); ++i) {
+        const float w = ((const float*)hsc.data())[i], a = ((const float*)gsc.data())[i];
+        if (std::isinf(w)) { infs += !(std::isinf(a) && std::signbit(a) == std::signbit(w)); continue; }
+        const double e = std::fabs((double)a - w);
+        worst = std::max(worst, e / (1e-3 + std::fabs(w)));
+        const bool b_ = !(std::isfinite(a) && e <= 1e-3 + 5e-3 * std::fabs(w));
+        if (b_ && bad < 6 && std::getenv("SDSA_DEBUG"))
+            std::printf("    score[%zu] (row %zu col %zu) want %.6g got %.6g\n", i, i / (size_t)cols,
+                        i % (size_t)cols, w, a);
+        bad += b_;
+    }
+    std::string extra;
+    if (perf) {
+        Timer tm;
+        extra = fmt("  %.1f us", tm.us([&] { run(gs, gt, sps); }, T >= 256 ? 5 : 50));
+    }
+    report(fmt("dsa_token_score heads=4 window=0 T=%lld ctx=%lld%s", (long long)T, (long long)ctx, flat ? " flat" : ""),
+           orc == RAD_OK && grc == RAD_OK && bad == 0 && infs == 0,
+           fmt("orc=%d grc=%d bad %zu inf mismatches %zu max rel %.2e%s", orc, grc, bad, infs, worst,
+               extra.c_str()));
+
+    /* select on libref's scores, both sides */
+    dsc.put(hsc);
+    std::vector<int32_t> sl0((size_t)(T * TOPK), 7), ln0((size_t)T, 7);
+    std::vector<uint8_t> hsl = bytes(sl0), hln = bytes(ln0);
+    Dbuf dsl(hsl), dln(hln);
+    auto ltens = [&](uint8_t* sc_, uint8_t* bt_, uint8_t* p_, uint8_t* cu_, uint8_t* sl_, uint8_t* ln_) {
+        return std::vector<RadTensor>{
+            flat ? tensor(sc_, RAD_F32, { T * cols }) : tensor(sc_, RAD_F32, { T, cols }),
+            tensor(bt_, RAD_I32, { seqs, blocks }),
+            tensor(p_, RAD_I32, { T }), tensor(cu_, RAD_I32, { seqs + 1 }),
+            tensor(sl_, RAD_I32, { T, TOPK }), tensor(ln_, RAD_I32, { T }) };
+    };
+    const std::vector<RadParam> lps = { pint("M", T), pint("topk", TOPK), pint("window", 0),
+                                        pint("block_size", BS), pint("seqs", seqs) };
+    const int olc = run(ol, ltens(hsc.data(), hbt.data(), hp.data(), hcu.data(), hsl.data(), hln.data()), lps);
+    const auto glt = ltens(dsc.p, dbt.p, dp.p, dcu.p, dsl.p, dln.p);
+    const int64_t sb = scratch_of(gl, glt, lps);
+    void* scratch = nullptr;
+    if (sb > 0) hipcheck(hipMalloc(&scratch, (size_t)sb), "selection scratch");
+    const int glc = run(gl, glt, lps, scratch, sb);
+    hipcheck(hipDeviceSynchronize(), "sync");
+    const auto gsl = dsl.get(), gln = dln.get();
+    size_t sdiff = 0, ldiff = 0;
+    for (size_t i = 0; i < hsl.size(); ++i) sdiff += gsl[i] != hsl[i];
+    for (size_t i = 0; i < hln.size(); ++i) ldiff += gln[i] != hln[i];
+    extra.clear();
+    if (perf) {
+        Timer tm;
+        extra = fmt("  %.1f us", tm.us([&] { run(gl, glt, lps, scratch, sb); }, T >= 256 ? 5 : 50));
+    }
+    if (scratch) (void)hipFree(scratch);
+    if (packed && gl->scratch) {
+        dsl.put(bytes(sl0));
+        dln.put(bytes(ln0));
+        const int rc = run(gl, glt, lps);
+        hipcheck(hipDeviceSynchronize(), "sync");
+        report("packed selection without scratch", sb > 0 && rc == RAD_OK &&
+               dsl.get() == hsl && dln.get() == hln, "");
+    }
+    report(fmt("dsa_token_select top=2048 window=0 T=%lld ctx=%lld (len %d)", (long long)T,
+               (long long)ctx, ((const int32_t*)hln.data())[0]),
+           olc == RAD_OK && glc == RAD_OK && sdiff == 0 && ldiff == 0,
+           fmt("orc=%d grc=%d slot byte diffs %zu length diffs %zu%s", olc, glc, sdiff, ldiff,
+               extra.c_str()));
+}
+
 /* ====================================================================== selection */
 
 /* Check each plugin independently with the engine's constraint predicate. The matching
@@ -645,15 +783,152 @@ void selection_case(const KernelPlugin& r4d, const char* op, const char* want,
 
 }  // namespace
 
+/* dsa_token_score's tiled prefill form (64+ rows at 4, 8 or 16 heads) against its per-row form,
+ * bit for bit: the same rows scored in bands of 32 (row_part), which the per-row kernel takes.
+ * Three sequences, the boundaries inside the tiled form's token blocks, and rows past the last
+ * sequence (-inf throughout). */
+void tiled_score_case(const KernelPlugin& r4d, int64_t H, int64_t window, bool perf) {
+    const RadKernelInfo* gs = (H < 16 && r4d.row("dsa_token_score_lanes_fp8"))
+                                  ? r4d.row("dsa_token_score_lanes_fp8")
+                                  : r4d.row("dsa_token_score_fp8");
+    if (!gs) { report("tiled score", false, "row missing"); return; }
+    constexpr int64_t T = 224, band = 32, crow = IDX_D + 4;
+    const std::vector<int64_t> len = { 70, 80, 41 }, ctx = { 1500, 80, 3000 };  /* 191 live rows */
+    const int64_t seqs = (int64_t)len.size(), blocks = (3000 + BS - 1) / BS, cols = blocks * BS;
+    const int64_t pages = seqs * blocks + 1;
+    std::vector<uint8_t> cache((size_t)(pages * BS * crow), 0);
+    for (int64_t sl = 0; sl < pages * BS; ++sl) {
+        uint8_t* p = cache.data() + sl * crow;
+        for (int64_t d = 0; d < IDX_D; ++d) p[d] = rad_f32_to_fp8e4m3(std::clamp(nrm() * 100.0f, -448.0f, 448.0f));
+        const float sc = std::ldexp(1.0f, -(int)(sl % 5) - 6);
+        std::memcpy(p + IDX_D, &sc, 4);
+    }
+    std::vector<int32_t> bt((size_t)(seqs * blocks));
+    for (int64_t i = 0; i < seqs * blocks; ++i) bt[(size_t)i] = (int32_t)((i * 7 + 3) % pages);
+    std::vector<uint8_t> q((size_t)(T * H * IDX_D));
+    for (auto& v : q) v = rad_f32_to_fp8e4m3(std::clamp(nrm() * 100.0f, -448.0f, 448.0f));
+    std::vector<float> qs((size_t)(T * H)), gate((size_t)(T * H));
+    for (auto& v : qs) v = std::ldexp(1.0f, -(int)(rng() % 4) - 6);
+    for (auto& v : gate) v = rad_bf16_to_f32(rad_f32_to_bf16(nrm()));
+    std::vector<int32_t> pos((size_t)T, 0), cu = { 0 };
+    for (int64_t sq = 0, r = 0; sq < seqs; ++sq) {
+        for (int64_t i = 0; i < len[(size_t)sq]; ++i, ++r)
+            pos[(size_t)r] = (int32_t)(ctx[(size_t)sq] - len[(size_t)sq] + i);
+        cu.push_back(cu.back() + (int32_t)len[(size_t)sq]);
+    }
+    std::vector<float> nan0((size_t)(T * cols), std::nanf(""));
+    Dbuf dq(q), dqs(bytes(qs)), dg(bytes(gate)), dc(cache), dbt(bytes(bt)), dp(bytes(pos)),
+        dcu(bytes(cu)), dfull(bytes(nan0)), dband(bytes(nan0));
+    auto tens = [&](int64_t rows, uint8_t* o) {
+        RadTensor none{};
+        return std::vector<RadTensor>{
+            tensor(dq.p, RAD_F8E4M3, { T * H, IDX_D }), tensor(dqs.p, RAD_F32, { T * H, 1 }),
+            tensor(dg.p, RAD_F32, { T, H }), tensor(dc.p, RAD_U8, { pages, 1, BS, crow }),
+            tensor(dbt.p, RAD_I32, { seqs, blocks }), tensor(dp.p, RAD_I32, { T }),
+            tensor(dcu.p, RAD_I32, { seqs + 1 }), tensor(o, RAD_F32, { rows, cols }), none };
+    };
+    auto params = [&](int64_t M, int64_t part) {
+        std::vector<RadParam> ps = { pint("M", M), pint("n", IDX_D), pint("heads", H),
+                                     pint("window", window), pint("block_size", BS),
+                                     pint("seqs", seqs), pstr("dtype", "fp8_e4m3") };
+        if (part >= 0) ps.push_back(pint("row_part", part));
+        return ps;
+    };
+    int rc = run(gs, tens(T, dfull.p), params(T, -1));
+    for (int64_t pt = 0; pt < T / band && rc == RAD_OK; ++pt)
+        rc = run(gs, tens(band, dband.p + pt * band * cols * 4), params(band, pt));
+    hipcheck(hipDeviceSynchronize(), "sync");
+    const auto a = dfull.get(), b = dband.get();
+    size_t diff = 0, nans = 0;
+    for (size_t i = 0; i < (size_t)(T * cols); ++i) {
+        uint32_t x, y;
+        std::memcpy(&x, a.data() + i * 4, 4);
+        std::memcpy(&y, b.data() + i * 4, 4);
+        diff += x != y;
+        nans += std::isnan(((const float*)a.data())[i]);
+    }
+    std::string extra;
+    if (perf) {
+        Timer tm;
+        const auto t = tens(T, dfull.p);
+        const auto ps = params(T, -1);
+        extra = fmt("  %.1f us", tm.us([&] { run(gs, t, ps); }, 20));
+    }
+    report(fmt("dsa_token_score tiled == per-row, heads=%lld window=%lld, 3 seqs + 33 idle rows",
+               (long long)H, (long long)window),
+           rc == RAD_OK && diff == 0 && nans == 0,
+           fmt("rc=%d differing words %zu unwritten %zu%s", rc, diff, nans, extra.c_str()));
+}
+
+
+/* Force split-select equal-key ties to span chunk 0 -> chunk 1, with NaN scores
+ * leaving only 1,500 valid entries in chunk 0 for top-2048. */
+void split_select_cross_chunk_tie_case(const KernelPlugin& r4d, const KernelPlugin& ref) {
+    const RadKernelInfo* gl = r4d.row("dsa_token_select_i32");
+    const RadKernelInfo* ol = ref.row("ref_dsa_token_select");
+    if (!gl || !ol) { report("split select cross-chunk tie", false, "row missing"); return; }
+    constexpr int64_t T = 1, ctx = 16384, blocks = ctx / BS, pages = blocks;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> score((size_t)ctx, qnan);
+    for (int64_t i = 0; i < 1000; ++i) score[(size_t)i] = 2.0f;            /* chunk 0: 1000 hi */
+    for (int64_t i = 1000; i < 1500; ++i) score[(size_t)i] = 1.0f;         /* chunk 0: 500 ties */
+    for (int64_t i = 4096; i < 8192; ++i)                                  /* chunk 1: 548+ ties + NaNs */
+        score[(size_t)i] = ((i - 4096) < 300) ? qnan : 1.0f;
+    for (int64_t i = 8192; i < 16384; ++i)                                 /* chunks 2-3: must lose ties */
+        score[(size_t)i] = (i & 1) ? 1.0f : -INFINITY;
+
+    std::vector<int32_t> bt((size_t)blocks);
+    for (int64_t b = 0; b < blocks; ++b) bt[(size_t)b] = (int32_t)((b * 13 + 5) % pages);
+    std::vector<int32_t> pos = { (int32_t)(ctx - 1) }, cu = { 0, 1 };
+    std::vector<int32_t> sl0((size_t)TOPK, 7), ln0 = { 7 };
+
+    std::vector<uint8_t> hsc = bytes(score), hbt = bytes(bt), hp = bytes(pos),
+                         hcu = bytes(cu), hsl = bytes(sl0), hln = bytes(ln0);
+    Dbuf dsc(hsc), dbt(hbt), dp(hp), dcu(hcu), dsl(hsl), dln(hln);
+    auto ltens = [&](uint8_t* sc_, uint8_t* bt_, uint8_t* p_, uint8_t* cu_, uint8_t* sl_, uint8_t* ln_) {
+        return std::vector<RadTensor>{
+            tensor(sc_, RAD_F32, { T, ctx }), tensor(bt_, RAD_I32, { 1, blocks }),
+            tensor(p_, RAD_I32, { T }), tensor(cu_, RAD_I32, { 2 }),
+            tensor(sl_, RAD_I32, { T, TOPK }), tensor(ln_, RAD_I32, { T }) };
+    };
+    const std::vector<RadParam> lps = { pint("M", T), pint("topk", TOPK), pint("window", 0),
+                                        pint("block_size", BS), pint("seqs", 1) };
+    const int olc = run(ol, ltens(hsc.data(), hbt.data(), hp.data(), hcu.data(), hsl.data(), hln.data()), lps);
+    const auto glt = ltens(dsc.p, dbt.p, dp.p, dcu.p, dsl.p, dln.p);
+    const int64_t sb = scratch_of(gl, glt, lps);
+    void* scratch = nullptr;
+    if (sb > 0) hipcheck(hipMalloc(&scratch, (size_t)sb), "tie selection scratch");
+    const int glc = run(gl, glt, lps, scratch, sb);
+    hipcheck(hipDeviceSynchronize(), "sync");
+    const bool ok = olc == RAD_OK && glc == RAD_OK && (!gl->scratch || sb > 0) &&
+                    ((const int32_t*)hln.data())[0] == TOPK &&
+                    dsl.get() == hsl && dln.get() == hln;
+    if (scratch) (void)hipFree(scratch);
+    report("dsa_token_select split cross-chunk ties + NaN filter", ok,
+           fmt("orc=%d grc=%d sb=%lld len=%d", olc, glc, (long long)sb,
+               ((const int32_t*)hln.data())[0]));
+    if (gl->scratch) {
+        dsl.put(bytes(sl0));
+        dln.put(bytes(ln0));
+        const int rc = run(gl, glt, lps);
+        hipcheck(hipDeviceSynchronize(), "sync");
+        report("dsa_token_select cross-chunk ties without scratch",
+               rc == RAD_OK && dsl.get() == hsl && dln.get() == hln, "");
+    }
+}
+
 int main(int argc, char** argv) {
-    if (argc < 4) {
-        std::fprintf(stderr, "usage: %s libr4d.dll libref.dll nano_r4d.dll [--perf]\n", argv[0]);
+    if (argc < 3) {
+        std::fprintf(stderr, "usage: %s kernel-library libref [nano_r4d] [--perf]\n", argv[0]);
         return 2;
     }
-    const bool perf = argc > 4 && !std::strcmp(argv[4], "--perf");
+    const bool with_nano = argc > 3 && std::strcmp(argv[3], "--perf") != 0;
+    const bool perf = argc > 3 && !std::strcmp(argv[argc - 1], "--perf");
     if (int skip = rad_devtest::require_hip_device(argv[1])) return skip;
-    KernelPlugin stock, r4d, ref;
-    if (!rad_devtest::open_r4d_and_ref(stock, ref, argv[1], argv[2]) || !r4d.open(argv[3])) return 1;
+    KernelPlugin stock, nano, ref;
+    if (!rad_devtest::open_r4d_and_ref(stock, ref, argv[1], argv[2])) return 1;
+    if (with_nano && !nano.open(argv[3])) return 1;
+    const KernelPlugin& r4d = with_nano ? nano : stock;
 
     std::printf("selection at the block's geometries\n");
     for (long long M : { 1LL, 2048LL }) {
@@ -671,17 +946,24 @@ int main(int argc, char** argv) {
                        { { "dtype", "bf16" } });
         selection_case(stock, "dsa_index_store", "dsa_index_store_fp8",
                        { { "M", M }, { "n", 128 }, { "block_size", 16 } }, {});
-        selection_case(r4d, "dsa_token_score", "dsa_token_score_fp8_padded",
-                       { { "M", M }, { "n", 128 }, { "heads", 8 }, { "window", 0 },
-                         { "block_size", 16 }, { "seqs", 8 } },
-                       { { "dtype", "fp8_e4m3" } });
-        selection_case(r4d, "dsa_token_score", "dsa_token_score_fp8_h4",
+        if (with_nano) {
+            selection_case(r4d, "dsa_token_score", "dsa_token_score_fp8_padded",
+                           { { "M", M }, { "n", 128 }, { "heads", 8 }, { "window", 0 },
+                             { "block_size", 16 }, { "seqs", 8 } },
+                           { { "dtype", "fp8_e4m3" } });
+            selection_case(r4d, "dsa_token_score", "dsa_token_score_fp8_h4",
+                           { { "M", M }, { "n", 128 }, { "heads", 4 }, { "window", 0 },
+                             { "block_size", 16 }, { "seqs", 8 } },
+                           { { "dtype", "fp8_e4m3" } });
+            selection_case(r4d, "dsa_token_select", "dsa_token_select_nemo_i32",
+                           { { "M", M }, { "topk", 2048 }, { "window", 0 }, { "block_size", 16 },
+                             { "seqs", 8 } }, {});
+        }
+        selection_case(stock, "dsa_token_score",
+                       stock.row("dsa_token_score_lanes_fp8") ? "dsa_token_score_lanes_fp8" : "dsa_token_score_fp8",
                        { { "M", M }, { "n", 128 }, { "heads", 4 }, { "window", 0 },
                          { "block_size", 16 }, { "seqs", 8 } },
                        { { "dtype", "fp8_e4m3" } });
-        selection_case(r4d, "dsa_token_select", "dsa_token_select_nemo_i32",
-                       { { "M", M }, { "topk", 2048 }, { "window", 0 }, { "block_size", 16 },
-                         { "seqs", 8 } }, {});
         selection_case(stock, "dsa_token_select", "dsa_token_select_i32",
                        { { "M", M }, { "topk", 2048 }, { "window", 0 }, { "block_size", 16 },
                          { "seqs", 8 } }, {});
@@ -720,21 +1002,44 @@ int main(int argc, char** argv) {
     for (const auto& c : cases) mqa_case(r4d, ref, c, perf);
     mqa_identity_case(r4d);
 
-    std::printf("Nano and Flash indexer\n");
-    indexer_case(stock, r4d, ref, 1, 5000, perf);
-    indexer_case(stock, r4d, ref, 4, 3000, false);
-    indexer_case(stock, r4d, ref, 64, 2100, false);
-    indexer_case(stock, r4d, ref, 512, 6000, perf);
-    indexer_case(stock, r4d, ref, 7, 2051, false);
-    indexer_case(stock, r4d, ref, 15, 2113, false);
-    indexer_case(stock, r4d, ref, 33, 2077, false);
-    indexer_case(stock, r4d, ref, 5, 16381, perf, 4, 2);
-    indexer_case(stock, r4d, ref, 3, 4103, false, 8);
-    select_scratch_case(r4d, ref, 4, 12288);
-    select_scratch_case(r4d, ref, 64, 16384);
-    select_scratch_case(r4d, ref, 65, 16384);
-    select_scratch_case(r4d, ref, 1, 1 << 20);
-    select_scratch_case(r4d, ref, 1, (1 << 20) + BS);
+    if (with_nano) {
+        std::printf("Nano and Flash indexer\n");
+        indexer_case(stock, r4d, ref, 1, 5000, perf);
+        indexer_case(stock, r4d, ref, 4, 3000, false);
+        indexer_case(stock, r4d, ref, 64, 2100, false);
+        indexer_case(stock, r4d, ref, 512, 6000, perf);
+        indexer_case(stock, r4d, ref, 7, 2051, false);
+        indexer_case(stock, r4d, ref, 15, 2113, false);
+        indexer_case(stock, r4d, ref, 33, 2077, false);
+        indexer_case(stock, r4d, ref, 5, 16381, perf, 4, 2);
+        indexer_case(stock, r4d, ref, 3, 4103, false, 8);
+        select_scratch_case(r4d, ref, 4, 12288);
+        select_scratch_case(r4d, ref, 64, 16384);
+        select_scratch_case(r4d, ref, 65, 16384);
+        select_scratch_case(r4d, ref, 1, 1 << 20);
+        select_scratch_case(r4d, ref, 1, (1 << 20) + BS);
+    }
+
+    std::printf("indexer (ERNIE's rows at NemoChonk's geometry)\n");
+    indexer_case(stock, ref, 1, 5000, perf);
+    indexer_case(stock, ref, 4, 3000, false);
+    indexer_case(stock, ref, 64, 2100, false);
+    indexer_case(stock, ref, 512, 6000, perf);
+    indexer_case(stock, ref, 1, 2300, false, true);
+    indexer_case(stock, ref, 300, 2600, false, true);
+    for (int64_t H : { 4, 8, 16 })
+        for (int64_t w : { 0, 7 }) tiled_score_case(stock, H, w, perf && H == 4 && w == 0);
+    indexer_case(stock, ref, 1, 159999, perf, true);
+    indexer_case(stock, ref, 4, 16381, false);
+    indexer_case(stock, ref, 5, 16387, false, true, true);
+    indexer_case(stock, ref, 6, 131136, perf, true, true);
+    indexer_case(stock, ref, 7, 16391, false, false, true);
+    indexer_case(stock, ref, 5, 16387, false, true, true, 1);
+    indexer_case(stock, ref, 6, 16387, false, true, true, 2);
+    indexer_case(stock, ref, 7, 16391, false, true, true, 4);
+    indexer_case(stock, ref, 17, 16385, false, true);
+    indexer_case(stock, ref, 64, 16384, perf);
+    split_select_cross_chunk_tie_case(stock, ref);
 
     std::printf("sdsa on the card: %d failure(s)\n", g_fails);
     return g_fails ? 1 : 0;

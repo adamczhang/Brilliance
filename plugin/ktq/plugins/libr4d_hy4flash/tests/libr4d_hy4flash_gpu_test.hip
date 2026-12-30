@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -169,7 +170,7 @@ Hy4Kernels load_plugin(const char* path) {
                           const RadKernelInfo*& dst, int expect_chain) {
         if (std::strcmp(row->name, name) == 0) {
             dst = row;
-            check(ch(idx) == expect_chain, "rad_kernel_chain matches expected for delta kernel");
+            check(ch(idx) == expect_chain, "rad_kernel_chain matches expected for kernel");
         }
     };
 
@@ -180,13 +181,10 @@ Hy4Kernels load_plugin(const char* path) {
         const RadKernelInfo* row = ka(i);
         if (!row || !row->name) continue;
         if (std::strcmp(row->name, "dsa_score_fp8") == 0 ||
-            std::strcmp(row->name, "mla_attn_paged_sink_bf16") == 0 ||
-            std::strcmp(row->name, "mla_attn_sel_sink_bf16") == 0 ||
             std::strcmp(row->name, "engram_ids_i32") == 0 ||
             std::strcmp(row->name, "ihc_pre_bf16") == 0 ||
             std::strcmp(row->name, "hy4_host_embed_lookup_q") == 0 ||
             std::strcmp(row->name, "embed_lookup_q_bf16") == 0 ||
-            std::strcmp(row->name, "ar_rmsnorm_ihc_junction_4rank") == 0 ||
             std::strcmp(row->name, "ar_rmsnorm_ihc_junction_4rank_lane") == 0) {
             ++shadow_stock;
         }
@@ -234,19 +232,29 @@ void test_dsa_query_i8_suite(const Hy4Kernels& hk) {
             }
         }
         DevBuf<uint16_t> d_x(h_x);
-        DevBuf<int8_t> d_q((size_t)M * 128);
-        DevBuf<float> d_s((size_t)M);
+        DevBuf<int8_t> d_q((size_t)M * 128), d_q_ch((size_t)M * 128);
+        DevBuf<float> d_s((size_t)M), d_s_ch((size_t)M);
         RadTensor ts[] = {
             mk_t(d_x.ptr, RAD_BF16, { c.T, c.H * 128 }),
             mk_t(d_q.ptr, RAD_I8, { M, 128 }),
             mk_t(d_s.ptr, RAD_F32, { M, 1 }),
         };
-        RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", 128), RAD_STR("dtype", "bf16") };
-        RadArgs a{ ts, 3, ps, 3, nullptr, 0 };
+        RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", 128), RAD_STR("dtype", "bf16"), RAD_INT("chain", 0) };
+        RadArgs a{ ts, 3, ps, 4, nullptr, 0 };
         check(hk.dsa_query_i8->launch(&a, nullptr) == RAD_OK, "dsa_query_i8 launch ok");
+        RadTensor ts_ch[] = {
+            mk_t(d_x.ptr, RAD_BF16, { c.T, c.H * 128 }),
+            mk_t(d_q_ch.ptr, RAD_I8, { M, 128 }),
+            mk_t(d_s_ch.ptr, RAD_F32, { M, 1 }),
+        };
+        RadParam ps_ch[] = { RAD_INT("M", M), RAD_INT("n", 128), RAD_STR("dtype", "bf16"), RAD_INT("chain", 1) };
+        RadArgs a_ch{ ts_ch, 3, ps_ch, 4, nullptr, 0 };
+        check(hk.dsa_query_i8->launch(&a_ch, nullptr) == RAD_OK, "dsa_query_i8 chain=1 launch ok");
         HIPCHECK(hipDeviceSynchronize());
         auto got_q = d_q.to_host();
         auto got_s = d_s.to_host();
+        check(got_q == d_q_ch.to_host() && got_s == d_s_ch.to_host(),
+              "dsa_query_i8 chain=0 == chain=1 bit-exact");
         int max_qdiff = 0;
         float max_srel = 0.0f;
         for (int r = 0; r < M; ++r) {
@@ -611,7 +619,37 @@ void test_hy4_kv_store_suite(const Hy4Kernels& hk) {
     check(std::memcmp(rk0.data() + 1 * brow, kv0.data() + 0 * brow, brow) == 0 &&
           std::memcmp(rk0.data() + 0 * brow, kv0.data() + 2 * brow, brow) == 0,
           "hy4_kv_store_streamed_i8 ring slots match resident blocks");
-    std::printf("  ok hy4_kv_store_streamed_i8 host mirror + ring residency parity\n");
+
+    /* 7-operand slot_block claim: blk 0 (off=0) and blk 1 (off=0) claim identity slots 0 and 1. */
+    const std::vector<int32_t> claim_slots = { 0, 1, -1, 16, 17 };
+    DevBuf<int32_t> d_csl(claim_slots);
+    DevBuf<int32_t> d_cres(std::vector<int32_t>(n_blocks, -1));
+    DevBuf<int32_t> d_csb(std::vector<int32_t>(ring_slots, -1));
+    DevBuf<uint8_t> d_crk((size_t)ring_slots * brow), d_chm((size_t)n_blocks * brow);
+    {
+        RadTensor ts[7] = {
+            mk_t(d_k.ptr, RAD_BF16, { M, 1, hd }),
+            mk_t(d_v.ptr, RAD_BF16, { M, 1, hd }),
+            mk_t(d_csl.ptr, RAD_I32, { M }),
+            mk_t(d_crk.ptr, RAD_I8, { ring_slots, 1, bs, rb }),
+            mk_t(d_cres.ptr, RAD_I32, { n_blocks }),
+            mk_t(d_chm.ptr, RAD_U8, { n_blocks, (int64_t)brow }),
+            mk_t(d_csb.ptr, RAD_I32, { ring_slots }),
+        };
+        RadParam ps[] = {
+            RAD_INT("M", M), RAD_INT("head_dim", hd), RAD_INT("n_head_kv", 1),
+            RAD_INT("block_size", bs), RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", R),
+            RAD_INT("chain", 1),
+        };
+        RadArgs a{ ts, 7, ps, (int)(sizeof(ps) / sizeof(ps[0])), nullptr, 0 };
+        check(hk.hy4_kv_store_streamed_i8->launch(&a, nullptr) == RAD_OK,
+              "hy4_kv_store_streamed_i8 7-opd slot_block claim launch ok");
+    }
+    HIPCHECK(hipDeviceSynchronize());
+    const auto cres = d_cres.to_host(), csb = d_csb.to_host();
+    check(cres[0] == 0 && cres[1] == 1 && cres[2] == -1 && csb[0] == 0 && csb[1] == 1,
+          "hy4_kv_store_streamed_i8 slot_block claims identity slots 0 and 1");
+    std::printf("  ok hy4_kv_store_streamed_i8 host mirror + ring residency + slot_block claim parity\n");
 }
 
 void test_refusals(const Hy4Kernels& hk) {

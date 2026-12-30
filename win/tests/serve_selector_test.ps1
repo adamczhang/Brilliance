@@ -1,17 +1,17 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Brilliance (BRT W1): win\serve.ps1, -Setup and the card list (win\libexec\settings.ps1) take the
+  Brilliance (BRT W1): the Python launcher, -Setup and the card list take the
   private runtime selector BRL_BRT_PRIVATE_IMPL (win\brt\brt.h) as radiance does, before they start any
   radiance process. No radiance, no HIP runtime, no card, no server, no network.
 .DESCRIPTION
   ctest runs it (win\tests\CMakeLists.txt):
     powershell -File win\tests\serve_selector_test.ps1
-  The package is a fixture: the checkout's serve.ps1, settings.ps1 and activation.ps1, a profile, and a
+  The package is a fixture: the checkout's manager, an isolated Python runtime, a profile and a
   radiance.cmd stub as radiance (-Exe) and as the card probe (BRILLIANCE_SERVE_TEST_HIP_PROBE). The stub
   writes one line per start to a log, naming its first argument and the selector it was handed, and
-  answers --list-cards with a table (the iGPU on bus 0x21, a card on bus 3). No update.ps1, so no
-  update check runs. Every serve.ps1 is a PowerShell of its own, with the selector set in its
+  answers --list-cards with a table (the iGPU on bus 0x21, a card on bus 3). Update checks are disabled.
+  Each invocation gets a new Python process with the selector set in its
   environment alone. Exit 0 when every check holds, 1 otherwise (each failure printed).
 
     handed on     unset: every start as before, the same output, and every radiance
@@ -49,7 +49,7 @@ $base = $env:RAD_TEST_TMPDIR
 if (-not $base) { $base = Join-Path (Split-Path -Parent $win) 'artifacts' }
 $tmp = Join-Path $base ("brl-serve-selector-test-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory $tmp | Out-Null
-# This process's own selector is put aside: each case sets the one its serve.ps1 gets.
+# This process's own selector is put aside: each case sets the one its process gets.
 $ambient = [Environment]::GetEnvironmentVariable($sel)
 [Environment]::SetEnvironmentVariable($sel, $null)
 
@@ -58,12 +58,10 @@ $P = Join-Path $tmp 'pkg here'
 WriteText "$P\profiles\alpha.yaml" "server:`n  host: 127.0.0.1`n  port: 18379`nmodels:`n  alpha:`n    model: C:/nonexistent/alpha.rad`n"
 WriteText "$P\profiles\carries.yaml" "# brilliance-env: $sel=reference`nserver:`n  host: 127.0.0.1`n  port: 18379`nmodels:`n  alpha:`n    model: C:/nonexistent/alpha.rad`n"
 WriteText "$P\share\radiance\kernels\k.txt" 'k'
-Copy-Item (Join-Path $win 'serve.ps1') "$P\serve.ps1"
-[void][IO.Directory]::CreateDirectory("$P\libexec\brilliance")
-foreach ($f in 'settings.ps1', 'activation.ps1') { Copy-Item (Join-Path $win "libexec\$f") "$P\libexec\brilliance\$f" }
-Copy-Item (Join-Path $win 'cmake\package.tsv') "$P\libexec\brilliance"
-$serve = "$P\serve.ps1"
-$lib = "$P\libexec\brilliance\settings.ps1"
+. (Join-Path $PSScriptRoot 'serve_fixture.ps1')
+Install-ServeFixture $P
+$python = "$P\runtime\python\python.exe"
+$manager = "$P\engine\manage.py"
 $sf = "$P\user\settings.json"
 $log = Join-Path $tmp 'starts.log'
 # The stub: one line per start (its first argument and the selector as it was handed), then radiance's
@@ -77,6 +75,9 @@ WriteText $stub ((@(
   'if "%STUB_REFUSE%"=="1" goto refuse',
   'if "%~1"=="--list-cards" goto cards',
   'if "%~1"=="--estimate-gpu-memory" goto estimate',
+  'if not defined BRILLIANCE_SERVER_HOST set "BRILLIANCE_SERVER_HOST=127.0.0.1"',
+  'if not defined BRILLIANCE_SERVER_PORT set "BRILLIANCE_SERVER_PORT=18379"',
+  'if not defined BRILLIANCE_SERVER_API_KEY set "BRILLIANCE_SERVER_API_KEY=none"',
   'echo I radiance: server host %BRILLIANCE_SERVER_HOST% (stub), port %BRILLIANCE_SERVER_PORT% (stub), api key %BRILLIANCE_SERVER_API_KEY%',
   'exit /b 0',
   ':estimate',
@@ -95,34 +96,52 @@ WriteText $stub ((@(
 $stallMark = Join-Path $tmp 'stall-ran.txt'
 $stalls = "$P\bin\stalls.cmd"
 WriteText $stalls "@echo off`r`n> `"$stallMark`" echo ran`r`nping -n 21 127.0.0.1 >nul`r`nexit /b 0`r`n"
-# The late-change driver: settings.ps1 dot-sourced into a script of its own, as serve.ps1 has it.
-$driver = Join-Path $tmp 'late.ps1'
-WriteText $driver ((@(
-  'param([string]$Lib, [string]$Exe, [string]$First, [string]$Then)',
-  '$ErrorActionPreference = ''Stop''',
-  '. $Lib',
-  'function Set-Sel([string]$v) { [Environment]::SetEnvironmentVariable(''BRL_BRT_PRIVATE_IMPL'', $(if ($v -eq ''unset'') { $null } else { $v })) }',
-  'Set-Sel $First',
-  'Assert-BrlSelector',
-  '"RESULT first ok"',
-  'Set-Sel $Then',
-  'try { $c = @(Get-BrlCards $Exe); "RESULT cards $($c.Count)" } catch { "RESULT refused $($script:BrlStartRefused) $($_.Exception.Message)" }',
-  '# radiance''s rules, exactly: case and spaces count; a refused value gets the same words as any other',
-  '$plain = Get-BrlSelectorRefusal ''zz-not-a-value''',
-  'if ((Get-BrlSelectorRefusal (''ref'' + [char]0xad + ''erence'')) -cne $plain) { throw ''selector comparison must be ordinal'' }',
-  'foreach ($v in @('''', ''reference'', ''candidate'', ''Reference'', ''REFERENCE'', '' reference'', ''reference '', ''Candidate'', ''candidate '', ''ref'', ''reference,candidate'')) {',
-  '  $why = Get-BrlSelectorRefusal $v',
-  '  $got = $(if (-not $why) { ''ok'' } elseif ($why.Contains(''=candidate names'')) { ''candidate'' } else { ''other'' })',
-  '  $shown = $(if ($got -eq ''other'' -and $why -cne $plain) { ''shown'' } else { ''hidden'' })',
-  '  "RESULT rule [$v] $got $shown"',
-  '}') -join "`r`n") + "`r`n")
+# Change the selector between validation and the real card-list code, in the same process.
+$driver = Join-Path $tmp 'late.py'
+WriteText $driver @'
+import os
+from pathlib import Path
+import sys
+
+root, exe, first, then = sys.argv[1:]
+sys.path.insert(0, root)
+from engine import cards, settings
+
+
+def select(value):
+    if value == "unset":
+        os.environ.pop("BRL_BRT_PRIVATE_IMPL", None)
+    else:
+        os.environ["BRL_BRT_PRIVATE_IMPL"] = value
+
+
+select(first)
+settings.assert_selector()
+print("RESULT first ok")
+select(then)
+try:
+    devices = cards.probe(Path(exe), setup=True)
+except ValueError as exc:
+    print("RESULT refused", exc)
+else:
+    print("RESULT cards", len(devices))
+
+plain = settings.selector_refusal("zz-not-a-value")
+if not plain or settings.selector_refusal("ref\xaderence") != plain:
+    raise AssertionError("selector comparison must be ordinal")
+for value in ("", "reference", "candidate", "Reference", "REFERENCE", " reference",
+              "reference ", "Candidate", "candidate ", "ref", "reference,candidate"):
+    why = settings.selector_refusal(value)
+    result = "ok" if not why else "other" if why == plain else "shown"
+    print(f"RESULT rule [{value}] {result}")
+'@
 
 # Guards: no radiance and no HIP runtime anywhere in the fixture, so nothing here can reach a card.
 $real = @(Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object { $_.Name -in 'radiance.exe', 'amdhip64_7.dll' })
 if ($real.Count) { throw "test error: the fixture holds $($real.Name -join ', ')" }
 
-# One PowerShell, its environment set for it alone and put back after; its output (white space kept)
-# and exit code. Every serve.ps1 names the stub as radiance (-Exe) and as the probe, except -Uninstall
+# One Python process, its environment set for it alone and put back after; its output (white space kept)
+# and exit code. Every serve command names the stub as radiance (-Exe) and as the probe, except -Uninstall
 # and -Show, which start no radiance.
 $controlled = @($sel, 'BRILLIANCE_SERVE_TEST_DEVICES', 'HIP_VISIBLE_DEVICES', 'BRILLIANCE_SERVE_HIP_TIMEOUT_S',
   'BRILLIANCE_SERVE_TEST_HIP_PROBE', 'BRILLIANCE_SERVE_TEST_NO_START', 'BRILLIANCE_SERVE_TEST_INTERACTIVE',
@@ -132,7 +151,7 @@ $controlled = @($sel, 'BRILLIANCE_SERVE_TEST_DEVICES', 'HIP_VISIBLE_DEVICES', 'B
   'RADIANCE_HOME', 'LOCALAPPDATA', 'TEMP', 'TMP', 'SELECTOR_TEST_LOG', 'STUB_REFUSE', 'STUB_ESTIMATE_EXIT')
 $probeTemp = Join-Path $tmp 'temp'
 New-Item -ItemType Directory $probeTemp | Out-Null
-function Run-Ps([string]$file, [string[]]$a, [hashtable]$envSet) {
+function Invoke-ManagerFixture([string]$file, [string[]]$a, [hashtable]$envSet) {
   $defaults = @{ BRILLIANCE_SERVE_TEST_HIP_PROBE = $stub; BRILLIANCE_NO_UPDATE_CHECK = '1'; LOCALAPPDATA = (Join-Path $tmp 'localappdata')
                  TEMP = $probeTemp; TMP = $probeTemp; SELECTOR_TEST_LOG = $log }
   # Each name as the case spells it (a lower-case selector name stays lower case in the child's block).
@@ -146,7 +165,11 @@ function Run-Ps([string]$file, [string[]]$a, [hashtable]$envSet) {
   foreach ($kv in $set) { $saved.Add(@($kv[0], [Environment]::GetEnvironmentVariable($kv[0]))); [Environment]::SetEnvironmentVariable($kv[0], $kv[1]) }
   try {
     $ErrorActionPreference = 'Continue'
-    $o = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $file @a 2>&1 | ForEach-Object { "$_" }
+    if ($file -eq "$P\serve.ps1") {
+      $o = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $file @a 2>&1 | ForEach-Object { "$_" }
+    } else {
+      $o = & $python -I -B $file @a 2>&1 | ForEach-Object { "$_" }
+    }
     $rc = $LASTEXITCODE
   } finally {
     $ErrorActionPreference = 'Stop'
@@ -158,8 +181,8 @@ function Run-Ps([string]$file, [string[]]$a, [hashtable]$envSet) {
 function Serve([string[]]$a, [hashtable]$envSet = @{}) {
   $free = ($a -contains '-Uninstall') -or ($a -contains '-Show')
   $i = [Array]::IndexOf($a, '-Exe')
-  if (-not $free -and ($i -lt 0 -or $a[$i + 1] -ne $stub)) { throw "test error: every serve.ps1 that may start radiance names the stub (-Exe): $($a -join ' ')" }
-  return Run-Ps $serve $a $envSet
+  if (-not $free -and ($i -lt 0 -or $a[$i + 1] -ne $stub)) { throw "test error: every serve command that may start radiance names the stub (-Exe): $($a -join ' ')" }
+  return Invoke-ManagerFixture $manager (@('serve') + $a) $envSet
 }
 function Show($r) { return "exit $($r.Rc); starts: $($r.Starts -join ' | ')`n$($r.Out)" }
 
@@ -260,6 +283,11 @@ try {
     $same["show$v"] = $r.Out
   }
   Check ($same['uninstall'] -ceq $same['uninstallcandidate'] -and $same['show'] -ceq $same['showcandidate']) "-Uninstall and -Show print the same with the selector set"
+  # The packaged compatibility shim must give the same answer, including its exit status.
+  $r = Invoke-ManagerFixture "$P\serve.ps1" @('-Setup', '-Show') @{ $sel = 'candidate' }
+  Check ($r.Rc -eq 0 -and $r.Out -ceq $same['show'] -and $r.Starts.Count -eq 0) "packaged shim forwards -Show unchanged: $(Show $r)"
+  $r = Invoke-ManagerFixture "$P\serve.ps1" @('alpha', '-Exe', $stub, '-Check') @{ $sel = 'candidate' }
+  Check ($r.Rc -ne 0 -and (Has $r.Out $whyCandidate) -and $r.Starts.Count -eq 0) "packaged shim preserves the refusal before probing: $(Show $r)"
 
   # ======================================================================= not carried
   $r = Serve @('carries', '-Exe', $stub, '-Bus', '3') $noStart
@@ -275,18 +303,18 @@ try {
   # ======================================================================= late
   foreach ($pair in @(@('unset', 'reference'), @('unset', 'candidate'), @('unset', 'bogus'))) {
     $what = "first $($pair[0]), then $($pair[1])"
-    $r = Run-Ps $driver @('-Lib', $lib, '-Exe', $stub, '-First', $pair[0], '-Then', $pair[1]) @{}
-    Check ((Has $r.Out 'RESULT first ok') -and (Has $r.Out 'RESULT refused True') -and
+    $r = Invoke-ManagerFixture $driver @($P, $stub, $pair[0], $pair[1]) @{}
+    Check ($r.Rc -eq 0 -and (Has $r.Out 'RESULT first ok') -and (Has $r.Out 'RESULT refused') -and
            (Has $r.Out "$sel changed in this process after the launcher first read it") -and (Has $r.Out 'Nothing more was started') -and
            (Has $r.Out 'then start again') -and $r.Starts.Count -eq 0) "${what}: the card list is refused, no probe started:`n$(Show $r)"
   }
-  $r = Run-Ps $driver @('-Lib', $lib, '-Exe', $stub, '-First', 'unset', '-Then', 'unset') @{}
-  Check ((Has $r.Out 'RESULT cards 2') -and $r.Starts.Count -eq 1 -and $r.Starts[0] -eq '--list-cards sel=unset') "unchanged: the card list runs as before:`n$(Show $r)"
+  $r = Invoke-ManagerFixture $driver @($P, $stub, 'unset', 'unset') @{}
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'RESULT cards 2') -and $r.Starts.Count -eq 1 -and $r.Starts[0] -eq '--list-cards sel=unset') "unchanged: the card list runs as before:`n$(Show $r)"
   $rules = [ordered]@{ '' = 'ok'; 'reference' = 'other'; 'candidate' = 'other' }
   foreach ($v in @('Reference', 'REFERENCE', ' reference', 'reference ', 'Candidate', 'candidate ', 'ref', 'reference,candidate')) {
-    Check ($r.Out.Contains("RESULT rule [$v] other hidden")) "the value '$v' is refused as radiance refuses it, and not repeated:`n$($r.Out)"
+    Check ($r.Out.Contains("RESULT rule [$v] other")) "the value '$v' is refused as radiance refuses it, and not repeated:`n$($r.Out)"
   }
-  foreach ($v in $rules.Keys) { Check ($r.Out.Contains("RESULT rule [$v] $($rules[$v]) hidden")) "the value '$v' is $($rules[$v]):`n$($r.Out)" }
+  foreach ($v in $rules.Keys) { Check ($r.Out.Contains("RESULT rule [$v] $($rules[$v])")) "the value '$v' is $($rules[$v]):`n$($r.Out)" }
 
   # ======================================================================= refused probe
   foreach ($c in @(@('-Bus', '3'), @())) {

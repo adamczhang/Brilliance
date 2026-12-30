@@ -3,13 +3,14 @@ import assert from "node:assert/strict";
 
 // Installed in the page before any dashboard module runs. No API request falls through to fetch.
 function installFixture({ held, finished, folder, file, monitor, files }) {
-  const f = window.__extras = { posts: [], exports: [], blocked: [], copies: [], reads: [], ready: false };
-  const offer = { kind: "versioned", automatic: false, channel: "stable", outcome: "current" };
-  const update = { app: { kind: "package", version: "1.0.0" }, desktop: true, phase: "idle", offer };
+  const activeEngine = { connected: true, root: folder, exe: folder + "/bin/radiance.exe",
+    selection: null, installation: folder, source: "packaged", reason: "", detail: "" };
+  const f = window.__extras = { posts: [], exports: [], blocked: [], copies: [], reads: [], ready: false,
+    engine: activeEngine };
   const run = { profile: "tiny", phases: ["decode"], quick: true, buses: "3", created: 1700000000 };
   const runs = [{ ...run, id: finished, phase: "done", has_result: true, can_cancel: false }];
   const catalog = { roots: [folder], drives: [], profiles: [{ profile: "tiny", title: "Tiny", recommended: true,
-    source: "Fixture", downloads: [], entries: [{ id: "tiny", configured: file, defaults: { tp: 1 } }] }] };
+    source: "Built-in", downloads: [], entries: [{ id: "tiny", configured: file, detected: file, defaults: { tp: 1 } }] }] };
 
   // Capture the actual blob referenced by the detached download link. Never activate an anchor.
   const blobs = new Map();
@@ -42,26 +43,22 @@ function installFixture({ held, finished, folder, file, monitor, files }) {
     const path = typeof input === "string" ? input : input.url;
     const method = init.method || "GET";
     if (method === "GET") {
-      if (path.startsWith("/api/chat?")) return new Response(null, { status: 204 });
-      if (path === "/api/goose/defaults") return json({ local: true, model: "" });
-      if (path === "/api/goose/history?recent=1") return json({ sessions: [] });
+      if (path === "/api/chat") return json({ messages: [], running: false, error: "" });
+      if (path === "/api/verified-models") return json({ schema: 1, models: [] });
       if (path === "/api/preferences") return json({ preferences: { theme: "dark", welcome_hidden: true },
         desktop: true, install_path: folder, agent_instructions: "", models: {}, workspaces: {} });
       if (path === "/api/model-scan") return json({ phase: "idle", folders: 0, found: 0 });
       if (path.startsWith("/api/model-file?")) return json({ plugins: { selected: "", required: false, choices: [] } });
       if (path === "/api/catalog") return json(catalog);
+      if (path === "/api/engine/selection") return json({ engine: f.engine });
       if (path === "/api/status") return json({
         stage: f.ready ? "ready" : "idle", generation: f.ready ? 17 : 16, ready: f.ready,
-        can_stop: f.ready, can_start: !f.ready, models: [], adapters: [], message: "", log: "",
+        can_stop: f.ready, can_start: !f.ready, models: [], message: "", log: "",
+        desktop: true, engine: f.engine, adapters: [{ bus: 3, name: "Fixture", bytes: 32 * 1024 ** 3 }],
         active: f.ready ? { title: "Tiny", profile: "tiny", monitor, monitor_key: "temporary",
           devices: [], requested_buses: [], port: 8111 } : null,
       });
-      if (path === "/api/update") return json({ ...update, owned: f.ready });
       if (path === "/api/benchmarks") return json({ scheduled: true, observe: false, runs });
-      if (path === "/api/browse?folder=" + encodeURIComponent(folder)) {
-        f.reads.push(path);
-        return json({ folder, parent: folder, entries: [{ name: "chosen.rad", path: file, bytes: 1024 }] });
-      }
       if (path === "/api/benchmarks/result?id=" + finished) {
         f.reads.push(path);
         return json({ combined: { decode: 42, ttft_p50: 11 }, decode: [], prefill: [], concurrency: [] });
@@ -87,23 +84,9 @@ function installFixture({ held, finished, folder, file, monitor, files }) {
           return accepted();
         case "/api/live-monitor":
           return json(body.action === "copy-key" ? { key: "fixture-copy-marker" } : { ok: true });
-        case "/api/update/preferences":
-          Object.assign(offer, { channel: body.channel, automatic: body.automatic });
-          update.notify = body.notify;
-          return json({ ...update, owned: f.ready });
-        case "/api/update/check":
-          offer.outcome = "available";
-          offer.candidate = { version: "1.1.0", asset: "fixture.zip", size: 2097152, confirmation: "offer-17" };
-          return accepted();
-        case "/api/update/install":
-          f.ready = false;
-          update.phase = "installed";
-          update.installed = { version: offer.candidate.version };
-          return accepted();
-        case "/api/update/reopen":
-          // Keep the action in flight until the test observes its disabled state.
-          await new Promise(resolve => { f.finishReopen = resolve; });
-          return accepted();
+        case "/api/engine/selection":
+          // A selection takes effect only after reopening Brilliance Desktop, so the active engine stays.
+          return json({ ok: true, engine: activeEngine }, { status: 202 });
       }
     }
     f.blocked.push(method + " " + new URL(path, location.href).pathname);
@@ -166,22 +149,17 @@ export async function runExtras({ control, page, url, wait, evalPage, go }) {
   }
 
   // The waiting job must be distinct from the already-completed run used for export.
-  await until(() => document.querySelector("#bench-profile option[value=tiny]") !== null &&
+  await until(() => document.querySelector("#bench-profile").textContent.includes("tiny") &&
     document.querySelector("#bench-results").textContent.includes("Combined decode: 42 tok/s"), "completed run");
-  await setValue("bench-profile", "tiny");
+  assert.equal(await evalPage("document.querySelector('#bench-model').title"), file);
+  assert.equal(await evalPage("document.querySelector('#bench-options').open"), false);
   await setValue("bench-buses", "3");
-  await button("bench-browse");
-  await until(() => document.querySelector("#picker").open &&
-    document.querySelector("#folder-list").textContent.includes("chosen.rad"), "model picker");
-  await click("#folder-list button");
-  await until(() => !document.querySelector("#picker").open, "picker closed");
-  assert.equal(await evalPage("document.querySelector('#bench-model').value"), file);
   await button("bench-launch");
   await until(() => document.querySelector("#bench-run-state").textContent === "Waiting for manager approval" &&
     document.querySelector("#bench-launch").disabled && document.querySelector("#bench-save-report").hidden,
     "waiting scheduler job");
   await post("benchmarks/start", { profile: "tiny", model_path: file, buses: "3", context: null,
-    parallel: null, quick: true, phases: ["decode"], ram: null, estimate: 5 });
+    parallel: null, drafting: "default", quick: true, phases: ["decode"], ram: null, estimate: 5 });
   await button("bench-cancel");
   await until(() => document.querySelector("#bench-run-state").textContent === "Cancelled" &&
     document.querySelector("#bench-cancel").hidden && !document.querySelector("#bench-launch").disabled,
@@ -196,14 +174,16 @@ export async function runExtras({ control, page, url, wait, evalPage, go }) {
   await until(() => window.__extras.exports.length === 2, "captured JSON");
   assert.deepEqual(await evalPage("window.__extras.exports"), Object.entries(files).map(([name, text]) => ({ name, text })));
   assert.deepEqual(await evalPage("window.__extras.reads"), [
-    "/api/benchmarks/result?id=" + finished, "/api/browse?folder=" + encodeURIComponent(folder),
+    "/api/benchmarks/result?id=" + finished,
     "/api/benchmarks/result?id=" + finished, "/api/benchmarks/file?id=" + finished + "&name=results.html",
     "/api/benchmarks/file?id=" + finished + "&name=results.json",
   ]);
 
   // Let the normal status poll expose Fleet. The fake clipboard stores only a match flag.
   await evalPage("window.__extras.ready = true");
-  await go("#running-model", "models");
+  await go("#models", "models");
+  await evalPage("location.hash = '#running-model'");
+  await until(() => document.querySelector("#running-model").open, "server details");
   await until(() => !document.querySelector("#open-monitor").hidden, "temporary monitor available");
   assert.equal(await evalPage("document.querySelector('#monitor-access').open"), false);
   await click("#monitor-access > summary");
@@ -217,49 +197,66 @@ export async function runExtras({ control, page, url, wait, evalPage, go }) {
   await post("live-monitor", { action: "copy-key", generation: 17 });
   assert.deepEqual(await evalPage("window.__extras.copies"), [true]);
 
-  await go("#updates", "updates");
-  await click("#update-settings > summary");
-  await setValue("update-channel", "prerelease");
-  assert.equal(await evalPage("document.querySelector('#update-notify').disabled"), true);
-  await click("#update-automatic");
-  await click("#update-notify");
-  const save = '#update-settings-form button[type="submit"]';
-  assert.equal(await inPage(sel => document.querySelector(sel).textContent.trim(), save), "Save update settings");
-  await click(save, "Save update settings");
-  await until(() => document.querySelector("#update-preference").textContent ===
-    "Prerelease channel · Automatic checks on" && !document.querySelector("#update-settings-form").dataset.changed,
-    "settings saved and rendered");
-  await post("update/preferences", { channel: "prerelease", automatic: true, notify: true });
-  assert.equal(await evalPage("document.querySelector('#update-notify').checked"), true);
-  assert.equal(await evalPage("document.querySelector('#install-update').hidden"), true);
-  await button("check-update");
-  await until(() => document.querySelector("#update-status").textContent === "Brilliance 1.1.0 is available." &&
-    !document.querySelector("#update-attention").hidden, "fresh package offer");
-  await post("update/check", {});
-  for (const choice of ["cancel-update", "confirm-update"]) {
-    await button("install-update");
-    await until(() => document.querySelector("#update-confirm").open, "confirmation dialog");
-    assert.equal(await evalPage("document.querySelector('#update-confirm-details').textContent"),
-      "Install Brilliance 1.1.0 from fixture.zip? Brilliance will stop the running model before installing.");
-    assert.deepEqual(await evalPage("window.__extras.posts"), expected, "no install before confirmation");
-    await button(choice);
-    await until(() => !document.querySelector("#update-confirm").open, "confirmation dismissed");
-    if (choice === "cancel-update") {
-      await until(() => document.activeElement.id === "install-update", "focus restored after cancellation");
-      assert.deepEqual(await evalPage("window.__extras.posts"), expected, "cancel did not install");
-    }
-  }
-  await post("update/install", { confirmation: "offer-17", drain: true });
-  await until(() => document.querySelector("#update-status").textContent ===
-    "Brilliance 1.1.0 is installed. Reopen to use it." && document.querySelector("#install-update").hidden,
-    "installed state");
-  await button("reopen-update");
-  await until(() => !!window.__extras.finishReopen && document.querySelector("#reopen-update").disabled,
-    "reopen blocked while pending");
-  await post("update/reopen", {});
-  await evalPage("window.__extras.finishReopen()");
-  await until(() => !document.querySelector("#reopen-update").disabled, "reopen request settled");
+  // Settings shows the active engine path, and Select/Clear post only the chosen root string.
+  const selected = "C:/fixture-engine";
+  const saved = "Selection saved. Reopen Brilliance Desktop for this change to take effect.";
+  const active = "Bundled engine: " + folder;
+  await click("#running-model form[method=dialog] button");
+  await button("open-settings", "open-settings");
+  await wait(() => inPage(expected => document.querySelector("#settings").open &&
+    document.querySelector("#engine-current").textContent === expected, active), "engine path in Settings");
+  assert.equal(await evalPage("document.body.dataset.engineConnected"), "true");
+  assert.equal(await evalPage("document.querySelector('#engine-disconnected').hidden"), true);
+  await setValue("engine-root-input", selected);
+  await button("engine-select", "engine-select");
+  await wait(() => inPage(expected => document.querySelector("#engine-feedback").textContent === expected, saved),
+    "engine selection saved");
+  await post("engine/selection", { root: selected });
+  assert.equal(await evalPage("document.querySelector('#engine-current').textContent"), active);
+  await button("engine-clear", "engine-clear");
+  await post("engine/selection", { root: "" });
+  assert.equal(await evalPage("document.querySelector('#engine-current').textContent"), active);
+  await click("#settings form[method='dialog'] button");
+  await until(() => !document.querySelector("#settings").open, "Settings closed");
+
+  // An idle companion can advertise can_start even while its engine is disconnected.
+  // Exercise real status refreshes, followed by independent form and BetterBench renders.
+  const refreshEngine = connected => inPage(async connected => {
+    const f = window.__extras;
+    f.ready = false;
+    f.engine = { ...f.engine, connected, detail: connected ? "" : "No local Brilliance engine is connected." };
+    await new Promise(resolve => {
+      document.addEventListener("brilliance:status", () => resolve(), { once: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+  }, connected);
+  const guarded = () => inPage(() => ["start", "review-download", "confirm-download", "estimate-memory",
+    "recover-previous", "bench-launch"].every(id => document.getElementById(id)?.disabled));
+  await refreshEngine(false);
+  await wait(() => inPage(expected => !document.querySelector("#engine-disconnected").hidden &&
+    document.querySelector("#engine-disconnected-detail").textContent === expected,
+    "No local Brilliance engine is connected."), "disconnected engine banner");
+  assert.equal(await evalPage("document.body.dataset.engineConnected"), "false");
+  await setValue("buses", "3");
+  assert(await guarded(), "editing a valid selection cannot enable disconnected controls");
+  await button("engine-open-settings", "engine-open-settings");
+  await until(() => document.querySelector("#settings").open && document.querySelector("#engine-current").textContent &&
+    document.querySelector("#start").disabled, "banner opens Settings with Load disabled");
+  await refreshEngine(false);
+  await setValue("context", "2048");
+  assert(await guarded(), "status and form refresh keep the connection guard");
+  await click("#settings form[method='dialog'] button");
+  await go("#benchmarks", "benchmarks");
+  await setValue("bench-buses", "3");
+  assert(await guarded(), "BetterBench respects the disconnect");
+  await refreshEngine(true);
+  await until(() => document.querySelector("#engine-disconnected").hidden && !document.querySelector("#start").disabled &&
+    !document.querySelector("#estimate-memory").disabled && !document.querySelector("#bench-launch").disabled &&
+    document.querySelector("#confirm-download").disabled, "reconnect restores only eligible actions");
+  assert.deepEqual(await evalPage("window.__extras.posts"), expected, "no extra actions dispatched");
+
+  assert.equal(await evalPage("Boolean(document.querySelector('a[href=\"#updates\"], #updates, #app-version, .update-icon'))"), false,
+    "embedded updater UI is absent");
   assert.deepEqual(await evalPage("window.__extras.blocked"), []);
-  assert.equal(await evalPage("location.href"), url + "#updates");
   return clicks;
 }

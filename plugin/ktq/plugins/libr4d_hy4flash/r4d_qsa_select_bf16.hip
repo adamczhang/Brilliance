@@ -20,7 +20,7 @@
 // order within the set is irrelevant. The set is exact and deterministic: ties break to the lower
 // block index by prefix count, never by atomic completion order.
 //
-// Returns a RAD status rather than throwing, for the reason given in r4d_gemm_fp8a8.hip.
+// Returns a RAD status rather than throwing, because the caller handles status codes directly.
 
 #include "r4d_args.h"
 #include "r4d_chain.h"
@@ -129,7 +129,7 @@ __device__ __forceinline__ void counts_before(const uint32_t* wsum, int lane, in
     *total  = (uint32_t)__builtin_amdgcn_readlane((int)inc, NW - 1);
 }
 
-/* `m` is a query row, not a sequence (see r4d_qsa_score_bf16.hip); `cu` maps it to its sequence's
+/* `m` is a query row, not a sequence; `cu` maps it to its sequence's
  * block table and complete-block count. The per-query bound is (pos + 1) / ratio: block b is
  * entirely in the query's past when b * ratio + ratio - 1 <= pos. At decode this equals the
  * sequence's complete count. */
@@ -211,7 +211,7 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
                 }
             }
             __syncthreads();
-            /* topk or fewer live keys: every one is taken, in block order, as libref takes them,
+            /* topk or fewer live keys: every one is taken, in block order, as the reference takes them,
              * and T = 0 says so. Only the first digit counts every live key (a later one counts
              * one bin, which holds at least `want`, often exactly), and no later digit may run:
              * it would narrow into bin 0, where a score of exactly zero lives, and turn those
@@ -327,8 +327,7 @@ void qsa_select_kernel(QSA_SELECT_PARAMS) {
  * pass is the last. A bin too large for LDS runs those digits over global memory.
  *
  * The table is bit-identical to the kernel above: the threshold (topk-th largest key and the tie
- * count) does not depend on the digit split, and the emit is the same. r4d_selftest compares the
- * two byte for byte. */
+ * count) does not depend on the digit split, and the emit is the same. */
 constexpr int kWideBits    = 12;                     /* the first digit */
 /* The first digit's shift, by key order. */
 template <bool Signed> struct WideKey;
@@ -564,7 +563,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
         /* The bin holding the topk-th largest key: the largest bin whose suffix count reaches
          * topk. A thread owns kWidePer consecutive bins, gets the count above them by a suffix
          * scan, and walks its own bins down. With topk or fewer keys live there is no search:
-         * T stays 0 and every live key is taken, in block order, as libref takes them. */
+         * T stays 0 and every live key is taken, in block order, as the reference takes them. */
         uint32_t loc[kWidePer], mine = 0;
 #pragma unroll
         for (int j = 0; j < kWidePer; ++j) { loc[j] = wide[t * kWidePer + j]; mine += loc[j]; }

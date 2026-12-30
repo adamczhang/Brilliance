@@ -13,11 +13,13 @@
 #include "brt/device_snapshot.h"
 #include "brt/live_cards.h"
 #include "brt/native_card.h"
+#include "brt/alloc_dxgi.h"
 #include "brt/card_attempt_monitor.h"
 #include "brt/card_granule.h"
 #include "plugin/registry.h"
 #include <thread>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -187,6 +189,71 @@ TEST(live_cards_one_card_current_reads_the_lower_figure_without_a_switch) {
 TEST(live_cards_dxgi_room_lower_than_hip_free_wins) {
     CHECK(room_of(hip(10 * kGiB), dx(12 * kGiB, 4 * kGiB)) == known(8 * kGiB));
     CHECK(room_of(hip(10 * kGiB), dx(20 * kGiB, 10 * kGiB)) == known(10 * kGiB));   /* equal */
+}
+
+namespace alloc_dxgi = brt::alloc_dxgi;
+
+// Replay process counters, holding the last pair until the virtual deadline.
+struct AllocReadings {
+    using Time = std::chrono::steady_clock::time_point;
+    std::vector<alloc_dxgi::Usage> samples;
+    std::size_t reads = 0;
+    Time at{};
+    Time now() const { return at; }
+    void sleep_until(Time t) { at = t; }
+    alloc_dxgi::Usage read() {
+        ++reads;
+        return reads <= samples.size() ? samples[reads - 1] : samples.back();
+    }
+};
+
+TEST(alloc_dxgi_small_missing_and_local_readings_do_not_wait) {
+    constexpr std::int64_t size = 512LL << 20;
+    AllocReadings p{{{size / 2, 0}}};
+    CHECK(!alloc_dxgi::possible_spill(p, size - 1, {0, 0}));
+    CHECK(!alloc_dxgi::possible_spill(p, size, {-1, 0}));
+    CHECK(!alloc_dxgi::possible_spill(p, size, {0, -1}));
+    CHECK_EQ(p.reads, 0u);
+    CHECK(!alloc_dxgi::possible_spill(p, size, {0, 0}));
+    CHECK_EQ(p.reads, 1u);
+    CHECK(p.at == AllocReadings::Time{});
+}
+
+TEST(alloc_dxgi_waits_for_late_local_even_after_a_shared_jump) {
+    constexpr auto half = alloc_dxgi::kMinBytes / 2;
+    AllocReadings p{{{0, half}, {half, half}}};
+    CHECK(!alloc_dxgi::possible_spill(p, 2 * half, {0, 0}));
+    CHECK_EQ(p.reads, 2u);
+    CHECK(p.at > AllocReadings::Time{});
+    CHECK(p.at < AllocReadings::Time{} + std::chrono::milliseconds(200));
+}
+
+TEST(alloc_dxgi_only_shared_growth_of_at_least_half_at_deadline_warns) {
+    constexpr std::int64_t size = (2447LL << 20) + 1;
+    constexpr alloc_dxgi::Usage before{10LL << 30, 7LL << 30};
+    AllocReadings p{{before, {before.local + size / 2, before.non_local + size / 2 + 1}}};
+    const auto delta = alloc_dxgi::possible_spill(p, size, before);
+    REQUIRE(delta.has_value());
+    CHECK_EQ(delta->local, size / 2);
+    CHECK_EQ(delta->non_local, size / 2 + 1);
+    CHECK(p.at == AllocReadings::Time{} + std::chrono::milliseconds(200));
+    AllocReadings ambiguous{{{before.local, before.non_local + size / 2}}};
+    CHECK(!alloc_dxgi::possible_spill(ambiguous, size, before));
+    AllocReadings rounded{{{before.local, before.non_local + (2448LL << 20)}}};
+    CHECK(alloc_dxgi::possible_spill(rounded, size, before).has_value());
+}
+
+TEST(alloc_dxgi_drops_missing_shrinking_or_conflicting_samples) {
+    constexpr auto size = alloc_dxgi::kMinBytes;
+    constexpr alloc_dxgi::Usage before{100, 200}, early{110, 200 + size / 2};
+    for (auto last : std::vector<alloc_dxgi::Usage>{
+             {-1, early.non_local}, {early.local, -1}, {99, early.non_local},
+             {109, early.non_local}, {early.local, early.non_local - 1},
+             {before.local + size / 2, early.non_local}, {early.local, 200 + 2 * size}}) {
+        AllocReadings p{{early, last}};
+        CHECK(!alloc_dxgi::possible_spill(p, size, before));
+        CHECK_EQ(p.reads, 2u);
+    }
 }
 
 TEST(live_cards_bus_is_hex_and_never_an_ordinal) {

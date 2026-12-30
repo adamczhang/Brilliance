@@ -1,7 +1,13 @@
 # Third-party software in the Brilliance Windows package
 
-This index records the third-party DLLs in the package's `bin\`, the evidence for what they
-contain and the files that carry their licence terms and notices.
+Use [the DLL inventory](#the-dlls) to match a binary to its licence, then
+[find the source](#where-the-source-is) and the corresponding notice below.
+Full and Server share the engine and Python runtime. Only Full bundles
+Desktop, µPi, WebView2 support, BetterBench and the optional diagnostic tools.
+The inventory covers both editions. Use your installation's manifest to
+check which files are present.
+
+Keep the following notices with the components they cover.
 
 - **Where the files are.** In the package: `share\doc\radiance\third_party`, beside this file. In
   the source tree: `win\licenses`. The build adds two more texts from what it was built against:
@@ -45,8 +51,8 @@ contexts those encoders open. Hardware decoding is configured out (`--disable-hw
 The private CPython 3.13.18 runtime comes from Astral's python-build-standalone
 20261026 Windows x64 install-only distribution. See `runtime/python/LICENSE.txt`
 for the Python Software Foundation License and bundled component terms, including
-Microsoft Distributable Code, and the notices under `runtime/python/tcl/` for Tk.
-Goose ACP 1.62.0 for Windows x64 is covered by Apache-2.0 in `tools/goose/LICENSE.txt`.
+Microsoft Distributable Code.
+µPi 0.5.15 for Windows x64 is covered by the MIT License in `tools/upi/LICENSE.txt`.
 The bundled WebView2 loader uses the installed Evergreen runtime or a private
 Fixed Version runtime supplied by the user.
 
@@ -90,9 +96,8 @@ What ships and what does not:
   decoding is patent-encumbered, and the package supplies no H.264 patent licence.
 - **The source of the package's FFmpeg.** It is built with vcpkg from the recipe in the source tree's
   `win\ffmpeg\`, as a zip pinned by its SHA-256 (`win\setup.ps1`). The zip and FFmpeg's own
-  `n8.1.3` source archive are assets of the 0.3.0-alpha.1 release
-  (https://github.com/adamczhang/Brilliance/releases/tag/v0.3.0-alpha.1); `ffmpeg.SOURCE` has
-  their addresses and SHA-256s. The recipe, the patches and those assets together meet the LGPL's
+  `n8.1.3` source archive are available from the [permanent FFmpeg archive](https://github.com/adamczhang/Brilliance/releases/tag/ffmpeg-8.1.3-win64-lgpl-20261118).
+  `ffmpeg.SOURCE` lists their addresses and SHA-256 hashes. The recipe, the patches and those assets together meet the LGPL's
   source obligation for it.
 
 ## AMD ROCm Core SDK 10.2.0 artifacts
@@ -256,14 +261,6 @@ temperature for the dashboard. They are taken from the ADL SDK's headers (`adl_s
 `atiadlxx.dll`, comes with the AMD driver and is loaded at run time from System32. AMD's newer
 ADLX is not used; its SDK licence does not allow an open-source engine to carry it.
 
-## gguf-on-radiance
-
-The Flash-Next Coder importer, architecture and opt-in GPU plugin come from
-[zzpanic/gguf-on-radiance v0.1.4](https://github.com/zzpanic/gguf-on-radiance/tree/5c1c150f6d1cac50ea624f7ad30ebc045aac07ab).
-See `gguf-on-radiance.LICENSE` (Apache-2.0), `gguf-on-radiance.NOTICE`,
-`gguf-on-radiance.radiance.NOTICE`, `gguf-on-radiance.ggml.LICENSE` (MIT)
-and `gguf-on-radiance.THIRD_PARTY.md` for copied and adapted code.
-
 ## RadianceTP4-Lab
 
 `share\radiance-tp4lab\architectures\mistrallarge5.dll`, the experimental architecture plugin for the
@@ -302,9 +299,9 @@ kernels, which upstream Radiance maintains out of tree since 2.5; `radiance-exl3
 radiance-exl3's notice and exllamav3's MIT text (Copyright (c) 2025 Turboderp,
 https://github.com/turboderp-org/exllamav3).
 
-Since 0.4.1 the package ships `ktqi` (`share\radiance\kernels\ktqi.dll`), the KTQ / EXL3-V3 trellis
+The package ships `ktqi` (`share\radiance-ktq\kernels\ktqi.dll`), the KTQ / EXL3-V3 trellis
 kernels that serve keptn's Hy4-flash EXL3 files, built from keptn42's radiance-ktq
-(https://git.radiance.stilldeadco.de/ktquant/radiance-ktq, mapped sources at tag `ktq-2.13.0-r0.7.8`, `fb096414ac03af8f3b7a5e671d82fe2584374d4d`), Apache-2.0: `radiance-ktq.LICENSE`
+(https://git.stilldeadco.de/ktquant/radiance-ktq, mapped sources at tag `ktq-2.14.0-r0.7.17`, `1d56478575b4b6163f561ad3dbb106f264d90eb4`), Apache-2.0: `radiance-ktq.LICENSE`
 and its notice `radiance-ktq.NOTICE` (Copyright 2026 keptn42 and the radiance contributors; its
 routed-expert rows derive from radiance-exl3, Copyright 2026 Dylan Johnston; its decode is a
 clean-room transcription of exllamav3's EXL3 format), with exllamav3's MIT text as
@@ -314,15 +311,16 @@ does not build that plugin, but ships the notice whole with ggml's MIT text as
 `radiance-ktq-ggml.LICENSE`.
 
 The same release supplies the architecture DLLs `qwen4_ktq.dll`, `bailing_ktq.dll`,
-`nemochonk_ktq.dll`, `museglimmer_ktq.dll` and `hyv4flash_ktq.dll` and the kernels
+`nemochonk_ktq.dll`, `museglimmer_ktq.dll`, `hyv4flash_ktq.dll`, `gemma4_ktq.dll` and
+`nemotron35_embed_ktq.dll`. Its kernel libraries include
 `libr4d_bailing.dll`, `libr4d_nemochonk.dll`, `libr4d_museglimmer.dll` and `libr4d_hy4flash.dll`.
-The V1-Next kernel `libr4d_heph.dll` comes from tag `ktq-2.13.0-r0.0.1-next`.
+The same tag also supplies `ktqi_heph`, built as `libr4d_heph.dll` for Windows.
 The same Apache-2.0 licence and notices apply. The Ling architecture also serves legacy
 `bailing_exl3` containers from `exl3-2.4.1-r3.1` (`09d77fc18ff38d6928e073b4c6503e548e6fc92a`).
 
-The optional OpenCast 6.5.0 kernel DLL and bundle tool come from Code000-211's
-RadianceOpenCast (https://github.com/Code000-211/RadianceOpenCast, `main` at
-`4e0b5bf08c81cb739bd2f2f41e8be98f5fac87e9`), Apache-2.0: `RadianceOpenCast.LICENSE` (Copyright 2026
+The optional OpenCast kernel DLL and bundle tool come from Code000-211's
+RadianceOpenCast (https://github.com/Code000-211/RadianceOpenCast, tag `v7.0.0` at
+`2c28fb31137d5d88e3ea9e16256496a0de687dcd`), Apache-2.0: `RadianceOpenCast.LICENSE` (Copyright 2026
 RadianceOpenCast Contributors). The upstream has no separate notice; `NOTICE`, one directory up,
 credits it.
 

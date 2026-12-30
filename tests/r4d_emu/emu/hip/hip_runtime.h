@@ -143,6 +143,9 @@ inline unsigned __byte_perm(unsigned x, unsigned y, unsigned s) {
     for (int i = 0; i < 4; ++i) r |= (unsigned)((d >> (8 * ((s >> (4 * i)) & 7u))) & 0xffu) << (8 * i);
     return r;
 }
+/* Synchronize just the lanes of the calling wave for wave-local LDS exchanges. */
+void emu_wave_barrier();
+#define __builtin_amdgcn_wave_barrier() emu_wave_barrier()
 /* s_barrier is the workgroup barrier. Fibers share one memory and switch only at barriers, so a
  * fence or a scheduling barrier orders nothing more. */
 #define __builtin_amdgcn_s_barrier() __syncthreads()

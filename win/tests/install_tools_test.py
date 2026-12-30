@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The install tools' Python halves, offline:
   - win/tools/recommended_quants.py --setup (libexec/brilliance/recommended.json in the package, what
-    serve.ps1 -Setup suggests): every recommended profile has a download size and a speed from
-    README's tables, the first test is MiniCPM5-2B, and each card count's suggestion is the fastest;
+    serve.ps1 -Setup suggests). README's sizes match the verified model files and its speeds match
+    SUPPORT. The first test is MiniCPM5-2B and each card count's suggestion is the fastest.
   - the first test and every recommended profile pin their model download to a full commit id;
   - win/tools/scoop_manifest.py on a fixture assets folder: the version, URL and hash, the package
     one folder down, user\\ persisted, the checkver regex finding a release in GitHub's JSON, the
@@ -45,10 +45,8 @@ data, problems = rq.setup_list(REPO)
 check(not problems, "setup_list has no problems: %s" % problems)
 check(data["first_test"]["profile"] == "minicpm5-2b-1card" and data["first_test"]["download_gib"], "the first test: %s" % data["first_test"])
 check(data["first_test"]["family"] == "MiniCPM5-2B", "the first test has a display name")
-check(data["recommended"], "there are recommended profiles")
-check([(e["tp"], e["download_gib"]) for e in data["recommended"] if e["profile"] == "qwen4-35b-1card-df2"] == [(1, 39.85)],
-      "Setup lists the single-card 32 GB suggestion exactly once with its download size")
 picks = {e["profile"]: (e["tp"], e["download_gib"]) for e in data["recommended"]}
+check(len(picks) == len(data["recommended"]) == 27, "Setup lists 27 distinct recommendations")
 # The package smoke test also names some profiles explicitly. Catch stale
 # selections here, before compiling or unpacking the release ZIP.
 with open(os.path.join(REPO, "win", "tools", "package-check.ps1"), encoding="utf-8") as f:
@@ -56,7 +54,8 @@ with open(os.path.join(REPO, "win", "tools", "package-check.ps1"), encoding="utf
 checked_picks = set(re.findall(r"'([a-z0-9][a-z0-9.-]*-[124]card[a-z0-9.-]*)'", setup_check))
 check(bool(checked_picks) and checked_picks <= picks.keys(),
       "package-check must use current Setup picks, stale: %s" % sorted(checked_picks - picks.keys()))
-for name, expected in {"nemochonk-nano-iq2r-xl-df2-1card": (1, 34.34),
+for name, expected in {"qwen4-35b-1card-df2": (1, 39.85),
+                       "nemochonk-nano-iq2r-xl-df2-1card": (1, 34.34),
                        "nemochonk-nano-ktq-next-m382-2card": (2, 50.56),
                        "nemochonk-flash-pruned-4card": (4, 160.46),
                        "deepseek41-4card-pearcenator-v2": (4, 236.20)}.items():
@@ -65,7 +64,8 @@ check("nemosand-nano-2card" not in picks, "An unmeasured file stays available wi
 keys = {(e["family"], e["tp"]) for e in data["recommended"]}
 # The support table and Setup must agree on every current recommendation.
 with open(os.path.join(REPO, "win", "SUPPORT.md"), encoding="utf-8") as f:
-    recommendations = f.read().split("### Recommended quant (one per model family)", 1)[1].split("### Speed card", 1)[0]
+    section = f.read().split("### Recommended quant (one per model family)\n", 1)[1]
+    recommendations = re.split(r"^#{1,3} ", section, maxsplit=1, flags=re.M)[0]
 support_rates = {}
 for line in recommendations.splitlines():
     if not line.startswith("| "):
@@ -76,9 +76,6 @@ for line in recommendations.splitlines():
         support_rates[name] = rates.get(picks.get(name, (0,))[0])
 check(support_rates == {e["profile"]: e["total_tok_s"] for e in data["recommended"]},
       "README, Setup and SUPPORT use the same profiles and 5,000-token rates")
-with open(os.path.join(REPO, "win", "PREVIEW.md"), encoding="utf-8") as f:
-    badges = {line.split("`")[1] for line in f if line.startswith("| `") and "**recommended**" in line.lower()}
-check(badges == set(picks), "PREVIEW recommendation labels agree with Setup: %s" % sorted(badges ^ set(picks)))
 with open(os.path.join(REPO, "README.md"), encoding="utf-8") as f:
     supported = f.read().split("## Supported models\n", 1)[1].split("\n## ", 1)[0]
 labels = set(re.findall(r"`([\w.-]+)` \(\d+[^()\n]*\brecommended\b[^()\n]*\)", supported))
@@ -88,26 +85,37 @@ for e in data["recommended"]:
     check(e["download_gib"] and e["download_gib"] > 0, "%s has a download size" % e["profile"])
     check((e["total_tok_s"] or 0) > 0, "%s has a measured speed" % e["profile"])
     check(os.path.isfile(os.path.join(REPO, "win", "profiles", e["profile"] + ".yaml")), "%s is a profile" % e["profile"])
-for k, prof in data["suggested"].items():
-    same = [e for e in data["recommended"] if str(e["tp"]) == k]
-    pick = [e for e in same if e["profile"] == prof]
-    check(len(pick) == 1, "the %s-card suggestion %s is recommended for %s cards" % (k, prof, k))
-    if pick:
-        check(pick[0]["total_tok_s"] == max(e["total_tok_s"] for e in same if e["total_tok_s"] is not None), "the %s-card suggestion is the fastest" % k)
-check(set(data["suggested"]) >= {"1", "2", "4"}, "a suggestion for 1, 2 and 4 cards: %s" % data["suggested"])
+check(set(data["suggested"]) == {"1", "2", "4"}, "Setup suggests profiles for one, two and four cards")
+for cards in (1, 2, 4):
+    rates = {name: support_rates[name] for name, (tp, _) in picks.items()
+             if tp == cards and support_rates.get(name) is not None}
+    suggestion = data["suggested"].get(str(cards))
+    check(rates and suggestion == max(rates, key=rates.get),
+          "Setup's %s-card suggestion %s ranks first by SUPPORT's 5,000-token rate" % (cards, suggestion))
 
 # Each setup profile downloads the container tested with it (the hand-joined ones aside): one model `# brilliance-fetch:` line
 # whose revision is a full commit id, never a branch such as `main` (serve.ps1 -Fetch and the desktop app
 # both download from that line).
-FETCH_LINE = re.compile(r"^\s*#\s*brilliance-fetch\s*:\s*(\S+)\s+(\S+)", re.MULTILINE)
+FETCH_LINE = re.compile(r"^\s*#\s*brilliance-fetch\s*:\s*(\S+)\s+(\S+)(?:[ \t]+(\S+))?", re.MULTILINE)
+with open(os.path.join(REPO, "win", "libexec", "verified-models.json"), encoding="utf-8") as f:
+    models = json.load(f)["models"]
+sizes = {e["profile"]: e["download_gib"] for e in [data["first_test"], *data["recommended"]]}
 smokes, smoke_problems = rq.readme_smokes(REPO)
 check(not smoke_problems and smokes, "README's recommended list reads: %s" % smoke_problems)
 for prof in sorted({r["recommended"] for r in smokes} | {data["first_test"]["profile"]}):
     with open(os.path.join(REPO, "win", "profiles", prof + ".yaml"), encoding="utf-8-sig") as f:
         lines = FETCH_LINE.findall(f.read())
     check(len(lines) == 1, "%s has one brilliance-fetch line: %s" % (prof, lines))
-    check(all(re.fullmatch(r"[0-9a-f]{40}", rev) for _, rev in lines),
-          "%s fetches at a full commit id, not a branch: %s" % (prof, lines))
+    if len(lines) != 1:
+        continue
+    repo, rev, filename = lines[0]
+    check(re.fullmatch(r"[0-9a-f]{40}", rev), "%s fetches at a full commit id" % prof)
+    # A fetch without a filename must identify just one container at that revision.
+    expected = [round(m["bytes"] / 2**30, 2) for m in models
+                if m.get("repo") == repo and m.get("revision") == rev and m.get("file")
+                and (not filename or filename == m["file"])]
+    check(expected == [sizes.get(prof)],
+          "%s lists %s GiB and its verified download sizes are %s" % (prof, sizes.get(prof), expected))
 
 # Keep the comparison profiles usable without letting them replace the suggested profiles.
 recommended = {e["profile"] for e in data["recommended"]}
@@ -157,7 +165,15 @@ tmp = tempfile.mkdtemp(prefix="brl-install-tools-", dir=base)
 try:
     assets = os.path.join(tmp, "assets-0.4.2")
     os.makedirs(assets)
-    name = "Brilliance-0.4.2-abcdef1-win64.zip"
+    stem = "Brilliance-0.4.2-abcdef1-win64"
+    for suffix in (".zip", "-server.zip", "-cpu.zip"):
+        other = stem + suffix
+        with open(os.path.join(assets, other), "wb") as f:
+            f.write(b"other package")
+        with open(os.path.join(assets, other + ".sha256"), "w", newline="\n") as f:
+            f.write("%s  %s\n" % (hashlib.sha256(b"other package").hexdigest(), other))
+    check(sm.manifest_for(assets)[0] is None, "Scoop refuses assets without Full")
+    name = stem + "-full.zip"
     body = b"PK fixture bytes"
     with open(os.path.join(assets, name), "wb") as f:
         f.write(body)
@@ -181,13 +197,17 @@ try:
     check(any("brilliance -Setup" in n for n in m["notes"]), "the notes point at -Setup")
     # checkver's regex is .NET's; Python spells a named group (?P<...>).
     rx = re.compile(m["checkver"]["regex"].replace("(?<", "(?P<"))
-    api = json.dumps({"tag_name": "v0.4.3", "assets": [{"browser_download_url": "https://github.com/adamczhang/Brilliance/releases/download/v0.4.3/Brilliance-0.4.3-1234abc-win64.zip"},
-                                                        {"browser_download_url": "https://github.com/adamczhang/Brilliance/releases/download/v0.4.3/Brilliance-0.4.3-1234abc-win64.zip.sha256"}]})
-    cm = rx.search(api)
+    prefix = "https://github.com/adamczhang/Brilliance/releases/download/v0.4.3/Brilliance-0.4.3-1234abc-win64"
+    full_url = prefix + "-full.zip"
+    release = {"tag_name": "v0.4.3", "assets": [{"browser_download_url": prefix + suffix}
+               for suffix in (".zip", "-server.zip", "-cpu.zip", "-full.zip.sha256")]}
+    check(not rx.search(json.dumps(release)), "checkver ignores bootstrap, Server, CPU and checksums")
+    release["assets"].append({"browser_download_url": full_url})
+    cm = rx.search(json.dumps(release))
     check(cm and cm.group("version") == "0.4.3" and cm.group("sha") == "1234abc", "checkver finds the release in GitHub's JSON")
     au = m["autoupdate"]["architecture"]["64bit"]
     rebuilt = au["url"].replace("$version", cm.group("version")).replace("$matchSha", cm.group("sha")) if cm else ""
-    check(rebuilt == "https://github.com/adamczhang/Brilliance/releases/download/v0.4.3/Brilliance-0.4.3-1234abc-win64.zip", "autoupdate rebuilds the URL: %s" % rebuilt)
+    check(rebuilt == full_url, "autoupdate rebuilds the Full URL: %s" % rebuilt)
     check(au["hash"] == {"url": "$url.sha256"}, "autoupdate's hash from the .sha256")
     # Refusals.
     with open(os.path.join(assets, name + ".sha256"), "w", newline="\n") as f:

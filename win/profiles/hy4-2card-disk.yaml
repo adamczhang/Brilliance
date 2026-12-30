@@ -1,0 +1,33 @@
+# Brilliance profile: Hy4 Flash IQR-V4 on two cards, disk overflow, dynamic placement.
+# Based on hy4-2card-stream.yaml.
+# Read experts beyond VRAM and the pinned pool from the original .rad file.
+# No ordinary RAM expert store. File reads can make responses much slower.
+# Live promotion can move hot experts into VRAM as demand changes.
+# The Engram table stays on disk. Expert staging shares the smaller pinned pool.
+# brilliance-fetch: keptn/hy4-flash-iqr 2a4bbd5d2c50aa63f9484b4db952080af52dc940 hy4-flash-iqr-v4-u3.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libavx
+scheduler:
+  load-timeout: 1200s
+models:
+  hy4-flash:
+    model: D:/models/hf/keptn/hy4-flash-iqr-v4/hy4-flash-iqr-v4-u3.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    max-model-len: 8192
+    max-num-seqs: 1
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 0
+    ngram-placement: disk
+    mm-max-patches: 0
+    expert-profile: hy4-expert-profile.json

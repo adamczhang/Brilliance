@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Brilliance: win\serve.ps1's answers for models this release does not serve -- a removed profile
+  Brilliance: the manager's answers for models this release does not serve -- a removed profile
   name, a deprecated container by file name, repository or .rad header, a block-FP8 checkpoint
   folder, a -Fetch line naming one -- and that the shipped profiles and a supported container are
   not touched. No card is used, and no real model file is needed.
@@ -15,7 +15,9 @@
 #>
 param([Parameter(Mandatory)][string]$Exe)
 $ErrorActionPreference = 'Stop'
-$serve = (Resolve-Path (Join-Path $PSScriptRoot '..\serve.ps1')).Path
+. (Join-Path $PSScriptRoot 'serve_fixture.ps1')
+$python = Get-ServePython
+$manager = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\engine\manage.py')).Path
 $profiles = (Resolve-Path (Join-Path $PSScriptRoot '..\profiles')).Path
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
 $script:failed = 0
@@ -28,7 +30,7 @@ function Check([bool]$ok, [string]$what) {
 function Has([string]$text, [string]$part) { return ($text -replace '\s', '').Contains(($part -replace '\s', '')) }
 $see = 'Deprecated and unsupported models'
 
-# serve.ps1 in a PowerShell of its own; its output and exit code. No card: -Cpu, HIP hidden.
+# Capture the isolated manager output and exit code. No card: -Cpu, HIP hidden.
 function Serve([string[]]$a) {
   $names = 'HIP_VISIBLE_DEVICES', 'BRILLIANCE_SERVE_TEST_DEVICES', 'BRILLIANCE_MODEL_PATH', 'BRILLIANCE_MODEL_NAME', 'TEMP', 'TMP'
   $saved = @{}
@@ -38,10 +40,10 @@ function Serve([string[]]$a) {
     [Environment]::SetEnvironmentVariable('BRILLIANCE_SERVE_TEST_DEVICES', 'none')
     [Environment]::SetEnvironmentVariable('BRILLIANCE_MODEL_PATH', $null)
     [Environment]::SetEnvironmentVariable('BRILLIANCE_MODEL_NAME', $null)
-    # serve.ps1's copy of a fleet less its dropped models goes to %TEMP%: keep it in the test's folder
+    # The manager's copy of a fleet less its dropped models goes to %TEMP%: keep it in the test's folder
     [Environment]::SetEnvironmentVariable('TEMP', $tmp); [Environment]::SetEnvironmentVariable('TMP', $tmp)
     $ErrorActionPreference = 'Continue'
-    $o = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $serve @a 2>&1 | ForEach-Object { "$_" }
+    $o = & $python -I -B $manager serve @a 2>&1 | ForEach-Object { "$_" }
     return [pscustomobject]@{ Out = ($o -join "`n"); Rc = $LASTEXITCODE }
   } finally {
     $ErrorActionPreference = 'Stop'
@@ -51,7 +53,7 @@ function Serve([string[]]$a) {
 
 # A synthetic .rad: the 232-byte header (magic, version, file_bytes, five string offsets, the
 # section offsets and counts, reserved), then the string blob, then the metadata (RadFileKV: key,
-# type 2 = string, pad, value; 24 bytes each). Only what serve.ps1 reads is filled in.
+# type 2 = string, pad, value; 24 bytes each). Only what the manager reads is filled in.
 function New-Rad([string]$path, [string]$arch, [hashtable]$meta, [uint32]$version = 2, [uint32]$magic = 0x31444152) {
   $strings = New-Object IO.MemoryStream
   $strings.WriteByte(0)                       # offset 0: the empty string
@@ -99,7 +101,7 @@ try {
   $r = Serve @('inkling2-mini-1card', '-WhatIf', '-Cpu', '-Exe', $Exe)
   Check ($r.Rc -ne 0 -and (Has $r.Out "no profile 'inkling2-mini-1card'") -and (Has $r.Out 'removed in Brilliance 0.3.2') -and
          (Has $r.Out 'StillDeadcode/inkling-2-mini-iq8r') -and (Has $r.Out 'StillDeadcode/inkling-2-mini-iq4r-v4') -and
-         (Has $r.Out '.\serve.ps1 inkling2-mini-iqr-v4-1card -Fetch') -and (Has $r.Out $see)) "0.3.1's inkling2-mini-1card:`n$($r.Out)"
+         (Has $r.Out '& ".\Brilliance Server.cmd" inkling2-mini-iqr-v4-1card -Fetch') -and (Has $r.Out $see)) "0.3.1's inkling2-mini-1card:`n$($r.Out)"
   $r = Serve @('inkling2-mini-dspark-1card', '-WhatIf', '-Cpu', '-Exe', $Exe)
   Check ($r.Rc -ne 0 -and (Has $r.Out 'gostar77/inkling2-mini-i8-dspark-radiance') -and (Has $r.Out 'inkling2-mini-iqr-v4-1card')) "0.3.1's inkling2-mini-dspark-1card:`n$($r.Out)"
   $r = Serve @('flashnext-tp4', '-WhatIf', '-Cpu', '-Exe', $Exe)

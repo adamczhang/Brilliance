@@ -12,6 +12,23 @@ sys.path.insert(0, str(ROOT / 'win/cmake'))
 import private_overlay as overlay
 
 
+class HyperConnectionTest(unittest.TestCase):
+    def test_stock_split_and_private_monolith(self):
+        # ERNIE's stock entry points call into a second unit. Qwen4 owns both halves.
+        for project, expected in (
+            ('ernie55', {'libr4d/r4d_hc_bf16.hip', 'libr4d/r4d_hc_bf16_common.h',
+                         'libr4d/r4d_hc_bf16_tiled.hip'}),
+            ('qwen4', {'plugin/qwen4/libr4d/r4d_hc_bf16.hip'}),
+        ):
+            with self.subTest(project=project):
+                home = ROOT / 'plugin' / project
+                manifest = (home / 'overlay.tsv').read_text(encoding='utf-8')
+                inputs, staged, _ = overlay.overlay_map(project, manifest)
+                self.assertIn('libr4d/r4d_hc_bf16.hip', inputs)
+                self.assertEqual({path for name, path in staged.items()
+                                  if name.startswith('r4d_hc_bf16')}, expected)
+
+
 class OverlayTest(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()

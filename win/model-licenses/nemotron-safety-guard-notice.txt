@@ -1,0 +1,8 @@
+Llama 3.1 Nemotron Safety Guard 8B v3
+Built with Llama
+
+Licensed by NVIDIA Corporation under the NVIDIA Open Model License
+
+Llama 3.1 is licensed under the Llama 3.1 Community License, Copyright © Meta Platforms, Inc. All Rights Reserved.
+
+Source: https://huggingface.co/nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3/blob/8fdc246ba3d56db9c469d534233b9f582d3afafa/README.md

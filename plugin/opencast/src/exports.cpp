@@ -14,8 +14,8 @@ namespace {
 const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "opencast",
-    "6.5.0",
-    "CAST v6.5 out-of-tree plugin: Multi-View SiLU Residual-MLP Router, Top-2 Geodesic Soft-Blending, Difficulty Value-Head",
+    "7.0.0",
+    "CAST v7.0 dual-depth probe, Multi-View SiLU Residual-MLP Router, Top-2 Geodesic Soft-Blending, Difficulty Value-Head",
     OPENCAST_BUILD_TARGET,
 };
 }  /* namespace */

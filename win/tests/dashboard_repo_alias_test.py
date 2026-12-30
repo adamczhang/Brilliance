@@ -2,8 +2,7 @@
 
 A repository its owner renamed is one model under both names. Local files and the profile list find a copy in
 either name's folder and use it where it is; a profile's download goes to the current name's folder; a missing
-companion's complete fetch counts under either name; Discover matches a profile to the Hub's repo under either
-name. Fixture files only: a small map naming a fake rename, and small fake containers. No network, no card.
+companion's complete fetch counts under either name. Fixture files only: a small map naming a fake rename, and small fake containers. No network, no card.
 """
 
 import hashlib
@@ -16,7 +15,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
 import catalog  # noqa: E402
-import discover  # noqa: E402
 import repo_aliases  # noqa: E402
 
 OLD, NEW = "brl-old/model", "brl-new/model"
@@ -154,21 +152,6 @@ class RenamedRepoTest(unittest.TestCase):
         write(self.store / OLD / ".hfget-manifest-d.rad", b"1\td.rad\n")
         missing, resolved = catalog.companion_plan(text, downloads, None, str(self.store), self.win)
         self.assertEqual((missing, resolved["draft"]), ([], drafter.resolve()))
-
-    # ------------------------------------------------------------------ Discover
-    def test_discover_matches_the_profile_under_either_name(self):
-        entry = {"profile": "glimmer", "title": "Glimmer", "source": "Built-in", "recommended": True,
-                 "downloads": [catalog.download_info("model", OLD, REV, FILE)],
-                 "entries": [{"id": "glimmer", "capability": None, "configured": f"D:/models/hf/{OLD}/{FILE}",
-                              "detected": None, "detected_bytes": None, "defaults": {"tp": "2"}}]}
-        for repo in (OLD, NEW):
-            with self.subTest(repo=repo):
-                row = discover.normalize({"id": repo, "downloads": 0, "likes": 0, "lastModified": "2026-12-01T10:00:00.000Z",
-                                          "sha": "a" * 40, "tags": [], "gated": False, "private": False,
-                                          "siblings": [{"rfilename": FILE, "size": len(BODY)}]})
-                cards = [{"bus": b, "name": "R9700", "bytes": 32 << 30, "integrated": False} for b in (3, 9)]
-                described = discover.describe(row, [entry], {"museglimmer"}, cards)
-                self.assertEqual(described["action"].get("profile"), "glimmer")
 
 
 if __name__ == "__main__":

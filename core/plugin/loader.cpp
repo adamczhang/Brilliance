@@ -16,6 +16,9 @@
 #include <cstdarg>
 #include <cstring>
 #if defined(_WIN32)
+#include "util/json.h"
+#include <filesystem>
+#include <fstream>
 #include "brt/ppc_rank_win32.h"
 #if defined(BRL_BRT_THREADED)
 #include "brt/rank_images.h"
@@ -26,6 +29,8 @@ namespace w6_trace = brl::brt::ppc_trace::detail;
 #endif
 #include "device/transport.h"
 #include <windows.h>   /* Brilliance: the PE delay-import table (missing_host_imports) */
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
 #endif
 
 namespace rad {
@@ -114,6 +119,15 @@ bool target_covers(const std::string& declared, const char* arch) {
     return false;
 }
 
+const char* param_req_name(int r) {
+    switch (r) {
+        case RAD_OPTIONAL: return "optional";
+        case RAD_REQUIRED: return "required";
+        case RAD_DERIVED:  return "derived";
+        default:           return "unknown";
+    }
+}
+
 /* Two schemas for one op are the same when every positional slot means the same thing: parameter
  * keys, types, requiredness (what the selector matches on) and roles (the core reads the first
  * registrant's: a chunk or a capacity named by one plugin applies to every plugin's rows), and
@@ -138,7 +152,7 @@ bool schema_same(const RadOpSchema& a, const RadOpSchema& b, std::string* diff) 
         }
         if (x.required != y.required) {
             *diff = fmt("parameter '%s' is %s vs %s", or_empty(x.key),
-                        x.required ? "required" : "optional", y.required ? "required" : "optional");
+                        param_req_name(x.required), param_req_name(y.required));
             return false;
         }
         if (x.role != y.role) {
@@ -333,6 +347,155 @@ void Registry::unstage_(Staged& s) {
 }
 
 /* ------------------------------------------------------------------ registration */
+#if defined(_WIN32)
+// Only the package's own index is consulted. A path from a model or profile
+// never supplies a DLL to open. Discovery and shadowing still happen first.
+struct DeferredArch {
+    std::once_flag once;
+    std::unique_ptr<Registry> loaded;
+};
+
+namespace {
+std::string sha256(std::string& bytes) {
+    unsigned char digest[32];
+    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, reinterpret_cast<PUCHAR>(bytes.data()),
+                   static_cast<ULONG>(bytes.size()), digest, sizeof digest) < 0) return {};
+    std::string hex;
+    for (unsigned char b : digest) {
+        hex += "0123456789abcdef"[b >> 4];
+        hex += "0123456789abcdef"[b & 15];
+    }
+    return hex;
+}
+
+std::string arch_digest(const std::string& path) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    const auto n = in.tellg();
+    if (n <= 0 || n > 64 * 1024 * 1024) return {};
+    std::string bytes(static_cast<size_t>(n), '\0');
+    if (!in.seekg(0).read(bytes.data(), n)) return {};
+    return sha256(bytes);
+}
+
+Json arch_record(const Plugin& p) {
+    Json claims = Json::array(), options = Json::array();
+    for (const auto& c : p.arch_claims)
+        claims.push_back(Json::array({c.arch_id, c.quant, c.serves_imports}));
+    for (const auto& o : p.options)
+        options.push_back(Json::array({o.key, o.type, o.deflt, o.values, o.help}));
+    return {{"file", p.file}, {"name", p.name}, {"version", p.version},
+            {"description", p.description}, {"target", p.build_target},
+            {"multi", p.arch_multi_instance}, {"claims", claims}, {"options", options}};
+}
+
+Json parse_arch_index(std::string_view bytes) {
+    if (bytes.empty()) return {};
+    Json index = Json::parse_container(bytes);
+    if (!index.is_object() || !index.contains("v1") || !index.at("v1").is_object() ||
+        !index.contains("checksum")) return {};
+    auto canonical = index.at("v1").dump();
+    if (index.at("checksum") != sha256(canonical)) return {};
+    return std::move(index.at("v1"));
+}
+} // namespace
+
+std::string Registry::packaged_arch_index() {
+#if defined(BRL_BRT_PPC_TRACE)
+    if (w6_trace::active) return {};
+#endif
+#if defined(BRL_BRT_THREADED)
+    if (brl::brt::rank_images::active.load()) return {};
+#endif
+    wchar_t exe[32768];
+    const DWORD n = GetModuleFileNameW(nullptr, exe, 32768);
+    if (!n || n >= 32768) return {};
+    auto root = std::filesystem::path(exe).parent_path().parent_path();
+    std::ifstream in(root / L"share" / L"architecture-index.json", std::ios::binary | std::ios::ate);
+    const auto size = in.tellg();
+    if (size <= 0 || size > 4 * 1024 * 1024) return {};
+    std::string bytes(static_cast<size_t>(size), '\0');
+    if (!in.seekg(0).read(bytes.data(), size)) return {};
+    return bytes;
+}
+
+namespace {
+std::shared_ptr<Plugin> indexed_arch(const Json& index, const std::string& path) {
+    if (index.empty()) return {};
+    const auto hash = arch_digest(path);
+    if (hash.empty() || !index.contains(hash)) return {};
+    const Json& rec = index.at(hash);
+    auto p = std::make_shared<Plugin>();
+    try {
+        p->path = path;
+        p->kind = RAD_PLUGIN_ARCH;
+        p->file = stem_of(path);
+        p->name = rec.at("name").get<std::string>();
+        p->version = rec.at("version").get<std::string>();
+        p->description = rec.at("description").get<std::string>();
+        p->build_target = rec.at("target").get<std::string>();
+        p->arch_multi_instance = rec.at("multi").get<bool>();
+        for (const auto& c : rec.at("claims")) {
+            auto id = c.at(0).get<std::string>(), quant = c.at(1).get<std::string>();
+            if (id.empty()) return {};
+            for (const auto& prev : p->arch_claims)
+                if (prev.arch_id == id && prev.quant == quant) return {};
+            p->arch_claims.push_back({id, quant, c.at(2).get<bool>()});
+        }
+        for (const auto& o : rec.at("options"))
+            p->options.push_back({o.at(0).get<std::string>(), o.at(1).get<int>(),
+                                  o.at(2).get<std::string>(), o.at(3).get<std::vector<std::string>>(),
+                                  o.at(4).get<std::string>()});
+        if (p->name.empty() || p->arch_claims.empty() || !check_option_specs(p->options).empty() ||
+            arch_record(*p) != rec) return {};
+    } catch (const Json::exception&) { return {}; }
+    p->deferred = std::make_shared<DeferredArch>();
+    return p;
+}
+} // namespace
+
+std::string Registry::make_arch_index(const std::vector<std::string>& dirs) {
+    Json records = Json::object();
+    for (const auto& dir : dirs) {
+        Registry r;
+        r.set_skip_open(true);
+        if (r.load_dir(dir, {}) != RAD_OK) return {};
+        for (const Plugin& p : r.plugins()) {
+            // Only pure declaration DLLs can skip eager registration.
+            if (p.kind != RAD_PLUGIN_ARCH || p.close || p.freed || p.code_from != p.code_to ||
+                dl_fn<RadPluginOpenFn>(p.handle, "rad_plugin_open") ||
+                GetProcAddress(static_cast<HMODULE>(p.handle), "r4d_ar_traffic_rank")) continue;
+            auto hash = arch_digest(p.path);
+            if (hash.empty()) return {};
+            records[hash] = arch_record(p);
+        }
+    }
+    if (records.empty()) return {};
+    auto canonical = records.dump();
+    Json index = {{"v1", records}, {"checksum", sha256(canonical)}};
+    return index.dump(-1, ' ', true);
+}
+#endif
+
+int Registry::check_arch_(const Plugin& p) {
+    /* The (architecture id, quantisation) pair selects the plugin, so no two plugins may claim
+     * the same pair (§2.4). Sharing an id at different quantisations is normal (qwen35_bf16
+     * and qwen35_fp8). */
+    for (const Plugin& q : set_->plugins) {
+        for (const Plugin::ArchClaim& qc : q.arch_claims) {
+            for (const Plugin::ArchClaim& pc : p.arch_claims) {
+                if (qc.arch_id == pc.arch_id && qc.quant == pc.quant) {
+                    err_("architecture id '%s' at quantisation '%s' is claimed by both '%s' "
+                         "and '%s' -- refusing the second", pc.arch_id.c_str(),
+                         pc.quant.empty() ? "(unquantised)" : pc.quant.c_str(),
+                         q.name.c_str(), p.name.c_str());
+                    return RAD_E_DUPLICATE;
+                }
+            }
+        }
+    }
+    return RAD_OK;
+}
+
 int Registry::commit_(Staged& s, int order) {
     for (const Plugin& p : set_->plugins) {
         if (p.name == s.name) {
@@ -343,6 +506,15 @@ int Registry::commit_(Staged& s, int order) {
         }
     }
 
+#if defined(_WIN32)
+    if (s.indexed) {
+        if (int rc = check_arch_(*s.indexed); rc < 0) return rc;
+        s.indexed->order = order;
+        set_->plugin_idx[s.name] = set_->plugins.size();
+        set_->plugins.push_back(std::move(*s.indexed));
+        return RAD_OK;
+    }
+#endif
     Plugin p;
     p.name         = s.name;
     p.file         = s.file;
@@ -457,22 +629,9 @@ int Registry::commit_(Staged& s, int order) {
         p.arch_encode_geom = dl_fn<int64_t (*)(int32_t, const int64_t*, int32_t*, int64_t)>(
             s.handle, "rad_arch_encode_geom");
 
-        /* The (architecture id, quantisation) pair selects the plugin, so no two plugins may claim
-         * the same pair (§2.4). Sharing an id at different quantisations is normal (qwen35_bf16
-         * and qwen35_fp8). */
-        for (const Plugin& q : set_->plugins) {
-            for (const Plugin::ArchClaim& qc : q.arch_claims) {
-                for (const Plugin::ArchClaim& pc : p.arch_claims) {
-                    if (qc.arch_id == pc.arch_id && qc.quant == pc.quant) {
-                        err_("architecture id '%s' at quantisation '%s' is claimed by both '%s' "
-                             "and '%s' -- refusing the second", pc.arch_id.c_str(),
-                             pc.quant.empty() ? "(unquantised)" : pc.quant.c_str(),
-                             q.name.c_str(), p.name.c_str());
-                        unstage_(s);
-                        return RAD_E_DUPLICATE;
-                    }
-                }
-            }
+        if (int rc = check_arch_(p); rc < 0) {
+            unstage_(s);
+            return rc;
         }
     } else if (p.kind == RAD_PLUGIN_KERNEL) {
         auto sc_n  = dl_fn<int (*)(void)>(s.handle, "rad_kernel_schema_count");
@@ -489,6 +648,12 @@ int Registry::commit_(Staged& s, int order) {
         /* All schemas are checked before any is committed, so a plugin refused on one op leaves
          * nothing registered. */
         n_declared_schemas = sc_n();
+        if (n_declared_schemas < 0) {
+            err_("kernel plugin '%s' reports a negative schema count (%d)",
+                 p.name.c_str(), n_declared_schemas);
+            unstage_(s);
+            return RAD_E_INVAL;
+        }
         for (int i = 0; i < n_declared_schemas; ++i) {
             const RadOpSchema* sch = sc_at(i);
             if (!sch || !sch->op || !sch->op[0]) {
@@ -514,6 +679,34 @@ int Registry::commit_(Staged& s, int order) {
                     ps.role > RAD_PROLE_CAPACITY) {
                     err_("kernel plugin '%s': op '%s' parameter %d has no key or an unknown role "
                          "(%d)", p.name.c_str(), sch->op, q, ps.role);
+                    unstage_(s);
+                    return RAD_E_INVAL;
+                }
+                if (ps.type != RAD_P_INT && ps.type != RAD_P_STR && ps.type != RAD_P_F64) {
+                    err_("kernel plugin '%s': op '%s' parameter '%s' has unknown type (%d)",
+                         p.name.c_str(), sch->op, ps.key, ps.type);
+                    unstage_(s);
+                    return RAD_E_INVAL;
+                }
+                if (ps.required < RAD_OPTIONAL || ps.required > RAD_DERIVED) {
+                    err_("kernel plugin '%s': op '%s' parameter '%s' has unknown requiredness (%d)",
+                         p.name.c_str(), sch->op, ps.key, ps.required);
+                    unstage_(s);
+                    return RAD_E_INVAL;
+                }
+                for (int w = 0; w < q; ++w) {
+                    if (std::strcmp(sch->params[w].key, ps.key) == 0) {
+                        err_("kernel plugin '%s': op '%s' declares parameter '%s' twice",
+                             p.name.c_str(), sch->op, ps.key);
+                        unstage_(s);
+                        return RAD_E_INVAL;
+                    }
+                }
+            }
+            for (int q = 0; q < sch->n_operands; ++q) {
+                if (sch->operands[q].role < RAD_OPD_IN || sch->operands[q].role > RAD_OPD_WTAB) {
+                    err_("kernel plugin '%s': op '%s' operand %d has unknown role (%d)",
+                         p.name.c_str(), sch->op, q, sch->operands[q].role);
                     unstage_(s);
                     return RAD_E_INVAL;
                 }
@@ -545,7 +738,14 @@ int Registry::commit_(Staged& s, int order) {
             staged_schemas.push_back(sch);
         }
 
-        for (int i = 0, n = k_n(); i < n; ++i) {
+        const int n_kernels = k_n();
+        if (n_kernels < 0) {
+            err_("kernel plugin '%s' reports a negative kernel count (%d)",
+                 p.name.c_str(), n_kernels);
+            unstage_(s);
+            return RAD_E_INVAL;
+        }
+        for (int i = 0; i < n_kernels; ++i) {
             const RadKernelInfo* k = k_at(i);
             if (!k || !k->name || !k->op || !k->op[0]) {
                 err_("kernel plugin '%s' declares a kernel with no name or op at index %d",
@@ -574,14 +774,18 @@ int Registry::commit_(Staged& s, int order) {
                 unstage_(s);
                 return RAD_E_INVAL;
             }
-            for (int c = 0; c < k->n_constraints; ++c)
-                if (!k->constraints[c].key || !k->constraints[c].key[0] ||
-                    (k->constraints[c].op == RAD_C_IN && !k->constraints[c].sval)) {
-                    err_("kernel '%s' in plugin '%s' declares constraint %d with no key, or an IN "
-                         "with no set", k->name, p.name.c_str(), c);
+            for (int c = 0; c < k->n_constraints; ++c) {
+                const RadConstraint& con = k->constraints[c];
+                if (!con.key || !con.key[0] || con.op < RAD_C_EQ || con.op > RAD_C_IN ||
+                    (con.op == RAD_C_IN && !con.sval) ||
+                    (con.op == RAD_C_DIV && con.ival <= 0)) {
+                    err_("kernel '%s' in plugin '%s' declares invalid constraint %d (missing key, "
+                         "unknown operator, missing IN set, or non-positive DIV divisor)",
+                         k->name, p.name.c_str(), c);
                     unstage_(s);
                     return RAD_E_INVAL;
                 }
+            }
             /* Every tunable axis must carry a default that is one of its own values. Untuned
              * shapes (no cache, an unmeasured shape, another card's cache) run the defaults, with
              * no other fallback (spec §15). Checked at load rather than first use so a bad axis
@@ -643,7 +847,14 @@ int Registry::commit_(Staged& s, int order) {
             return RAD_E_INVAL;
         }
         /* All checked before any is registered, as with kernel schemas. */
-        for (int i = 0, n = q_n(); i < n; ++i) {
+        const int n_quants = q_n();
+        if (n_quants < 0) {
+            err_("quantiser plugin '%s' reports a negative quantiser count (%d)",
+                 p.name.c_str(), n_quants);
+            unstage_(s);
+            return RAD_E_INVAL;
+        }
+        for (int i = 0; i < n_quants; ++i) {
             const RadQuantizerInfo* q = q_at(i);
             if (!q || !q->name || !q->name[0] || !q->encoding || !q->quantize) {
                 err_("quantiser plugin '%s' declares a quantiser with no name, no encoding hook or "
@@ -742,7 +953,6 @@ int Registry::commit_(Staged& s, int order) {
         const int chains = chainable ? chainable(sr.second) : 0;
         row.chain        = chains != 0;
         row.chain_fenced = chains == 2;
-        row.chain        = chainable && chainable(sr.second) != 0;
         row.fetches_rows = fetches && fetches(sr.second) != 0;
         set_->rows.push_back(row);
     }
@@ -1013,7 +1223,8 @@ int Registry::load_dir(const std::string& dir, const std::vector<std::string>& h
 }
 
 int Registry::load_dirs(const std::vector<std::string>& dirs,
-                        const std::vector<std::string>& hierarchy) {
+                        const std::vector<std::string>& hierarchy,
+                        [[maybe_unused]] std::string_view arch_index) {
 #if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
     if (auto* refs = w6_trace::references(set_->plugins); refs && refs->blocked()) {
         refs->result.failed = true;
@@ -1054,8 +1265,7 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
             // 16/8/4 model above stock libr4d; model_plugins.py names it for Muse Glimmer.
             if (hierarchy.empty() && (_stricmp(n.c_str(), "pearce_r4d.dll") == 0 ||
                                       _stricmp(n.c_str(), "libr4d_nemochonk.dll") == 0 ||
-                                      _stricmp(n.c_str(), "libr4d_museglimmer.dll") == 0 ||
-                                      _stricmp(n.c_str(), "q4g_kernels.dll") == 0)) continue;
+                                      _stricmp(n.c_str(), "libr4d_museglimmer.dll") == 0)) continue;
 #else
             if (n.size() < 4 || n.compare(n.size() - 3, 3, ".so") != 0) continue;
 #endif
@@ -1085,12 +1295,27 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
 #if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
     if (trace && !trace->discovered(files)) return RAD_E_STATE;
 #endif
+#if defined(_WIN32)
+    const auto index = scan_ && !dirs.empty() &&
+        std::filesystem::path(dirs.front()).filename() == "architectures"
+        ? parse_arch_index(packaged_arch_index()) : parse_arch_index(arch_index);
+#endif
     std::vector<Staged> staged;
     for (const std::string& f : files) {
 #if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
         if (trace && trace->failed) break;
 #endif
         Staged s;
+#if defined(_WIN32)
+        if ((s.indexed = indexed_arch(index, f))) {
+            s.file = s.indexed->file;
+            s.name = s.indexed->name;
+            s.path = f;
+            s.options = s.indexed->options;
+            staged.push_back(std::move(s));
+            continue;
+        }
+#endif
         int st = stage_(f, &s);
 #if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
         if (trace && st != RAD_OK) trace->reject();
@@ -1179,7 +1404,8 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
     for (size_t h = 0; h < hierarchy.size(); ++h) {
         bool hit = false;
         for (size_t i = 0; i < staged.size(); ++i) {
-            if (names(hierarchy[h], staged[i])) {
+            if (staged[i].info && staged[i].info->kind == RAD_PLUGIN_KERNEL &&
+                names(hierarchy[h], staged[i])) {
                 rank[i] = { h, 0 };
                 if (staged[i].uses_generic) last_importer = h;
                 hit = true;
@@ -1277,8 +1503,25 @@ int Registry::check_complete() {
 
 /* ------------------------------------------------------------------ lookup and teardown */
 const Plugin* Registry::plugin(std::string_view name) const {
-    for (const Plugin& p : set_->plugins)
-        if (p.name == name || p.file == name) return &p;
+    for (const Plugin& p : set_->plugins) {
+        if (p.name != name && p.file != name) continue;
+#if defined(_WIN32)
+        if (auto slot = p.deferred) {
+            // Keep the shared vector stable. The ordinary ABI, exports and
+            // registration checks still run before handing out any callback.
+            std::call_once(slot->once, [&] {
+                auto r = std::make_unique<Registry>();
+                if (r->load_plugin(p.path, p.order) == RAD_OK &&
+                    arch_record(r->plugins().front()) == arch_record(p))
+                    slot->loaded = std::move(r);
+                else
+                    RAD_ERR("architecture DLL no longer matches its declaration: %s", p.path.c_str());
+            });
+            return slot->loaded ? &slot->loaded->plugins().front() : nullptr;
+        }
+#endif
+        return &p;
+    }
     return nullptr;
 }
 
@@ -1355,6 +1598,9 @@ void Registry::close() {
 #endif
     /* Reverse load order: a later plugin may depend on state an earlier one established. */
     for (auto it = set_->plugins.rbegin(); it != set_->plugins.rend(); ++it) {
+#if defined(_WIN32)
+        it->deferred.reset();
+#endif
         if (it->freed) rad_dev_off_free(it->freed);
 #if defined(_WIN32) && defined(BRL_BRT_PPC_TRACE)
         if (refs) {

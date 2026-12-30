@@ -1,11 +1,11 @@
 import asyncio, os, sys, threading, time, unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import radiance_client
 from radiance_client import (SERVERS_ENV, ListError, ListFetcher, configured_servers, fetch_list,
-                             proxy_target)
+                             proxy_fetch, proxy_target)
 
 
 class TestProxyTarget(unittest.TestCase):
@@ -55,6 +55,51 @@ class TestProxyTarget(unittest.TestCase):
         for kind in ("", "chat", "videos", "../models"):
             with self.assertRaises(ValueError, msg=kind):
                 proxy_target(kind, "http://host:8000", "m")
+
+    def test_userinfo_and_metadata_and_bad_port_refused(self):
+        for url in (
+            "http://user:pass@127.0.0.1:8000",
+            "http://169.254.169.254/latest",
+            "http://[fe80::1]:8000",
+            "http://100.100.100.200:80",
+            "http://metadata.google.internal",
+            "http://127.0.0.1:notaport",
+            "http://127.0.0.1:8000\r\nX-Inject: 1",
+        ):
+            with self.assertRaises(ValueError, msg=url):
+                proxy_target("models", url)
+
+    def test_allowlist_restricts_hosts(self):
+        self.assertEqual(
+            proxy_target("models", "http://127.0.0.1:8000", allowed_hosts=["127.0.0.1"]),
+            "http://127.0.0.1:8000/v1/models",
+        )
+        with self.assertRaises(ValueError):
+            proxy_target("models", "http://10.0.0.5:8000", allowed_hosts=["127.0.0.1"])
+
+    def test_proxy_fetch_enforces_byte_cap(self):
+        class BigHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+            def do_GET(self):
+                body = b"x" * 2048
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = HTTPServer(("127.0.0.1", 0), BigHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/v1/models"
+            st, _ct, data = proxy_fetch(url, timeout=5.0, max_bytes=4096)
+            self.assertEqual(st, 200)
+            self.assertEqual(len(data), 2048)
+            with self.assertRaises(ValueError):
+                proxy_fetch(url, timeout=5.0, max_bytes=1024)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 class TestConfiguredServers(unittest.TestCase):
@@ -166,6 +211,13 @@ class TestFetchList(unittest.TestCase):
                 fetch_list("models", self.url)
         self.assertEqual(cm.exception.status, 500)
         self.assertIn(SERVERS_ENV, str(cm.exception))
+
+    def test_host_allowlist_can_only_narrow_the_configured_servers(self):
+        with mock.patch.dict(os.environ, {"RADIANCE_PROXY_ALLOWLIST": "127.0.0.1"}):
+            self.refused(403, self.url, "http://127.0.0.1:1")
+        with mock.patch.dict(os.environ, {"RADIANCE_PROXY_ALLOWLIST": "localhost"}):
+            self.assertIn("RADIANCE_PROXY_ALLOWLIST", self.refused(400, self.url, self.url))
+        self.assertEqual(ListStub.seen, [])
 
     def test_a_redirect_is_not_followed(self):
         base = self.url + "/redirect"

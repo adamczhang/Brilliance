@@ -17,8 +17,39 @@
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
-#include <new>
+#ifdef _OPENMP
+#if defined(_WIN32)
+#include <windows.h>
 #include <vector>
+/* Brilliance: the physical cores in this process's affinity, from the processor relationships
+ * Windows reports -- the same count the Linux path makes from sched_getaffinity and the sysfs
+ * sibling lists. One core is counted when any of its logical processors is in the process mask. */
+static inline int avx_physical_cores_in_affinity() {
+    DWORD_PTR proc = 0, sys = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys)) return 0;
+    USHORT group = 0, ngroups = 1;
+    (void)GetProcessGroupAffinity(GetCurrentProcess(), &ngroups, &group);
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    std::vector<char> buf(len);
+    auto* info = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*)buf.data();
+    if (!len || !GetLogicalProcessorInformationEx(RelationProcessorCore, info, &len)) return 0;
+    int n = 0;
+    for (DWORD off = 0; off < len;) {
+        auto* e = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*)(buf.data() + off);
+        for (WORD g = 0; g < e->Processor.GroupCount; ++g)
+            if (e->Processor.GroupMask[g].Group == group && (e->Processor.GroupMask[g].Mask & proc)) {
+                ++n;
+                break;
+            }
+        off += e->Size;
+    }
+    return n;
+}
+#else
+#include <sched.h>
+#endif
+#endif
 
 /* ================================================================== the fp8 decode tables
  *
@@ -117,6 +148,37 @@ extern "C" int avx_isa_force(int level) {
  * would run each OpenMP body on one thread only. */
 #ifdef _OPENMP
 std::atomic<int> avx_par_threads{0};
+
+int avx_physical_cores() {
+    static const int cores = [] {
+        if (const char* e = std::getenv("OMP_NUM_THREADS"); e && *e) return 0;
+#if defined(_WIN32)
+        return avx_physical_cores_in_affinity();
+#else
+        cpu_set_t set;
+        if (sched_getaffinity(0, sizeof set, &set) != 0) return 0;
+        int n = 0;
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (!CPU_ISSET(c, &set)) continue;
+            /* A CPU counts when it is the first of its core's siblings that is in the mask. */
+            char path[96];
+            std::snprintf(path, sizeof path,
+                          "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", c);
+            int first = c;
+            if (FILE* f = std::fopen(path, "r")) {
+                int v = -1;
+                if (std::fscanf(f, "%d", &v) == 1 && v >= 0 && v < CPU_SETSIZE &&
+                    CPU_ISSET(v, &set))
+                    first = v;
+                std::fclose(f);
+            }
+            n += first == c;
+        }
+        return n;
+#endif
+    }();
+    return cores;
+}
 #endif
 
 extern "C" int avx_par_force(int threads) {

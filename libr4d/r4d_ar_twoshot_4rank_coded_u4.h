@@ -133,7 +133,7 @@ __device__ __forceinline__ int4 r4d_arc_dec_fast(unsigned w0, unsigned w1, unsig
 
 template <bool PIECED, class CH = R4dUnchained>
 __global__ void twoshot_4rank_coded_u4_kernel(
-    const int4* __restrict__ in4, R4DArWidePeers<char, 3> peers, const char* __restrict__ my_base,
+    const int4* __restrict__ in4, R4DArWidePeers<char, 3> peers, const char* my_base,
     unsigned int* __restrict__ my_flags, int4* __restrict__ out4,
     unsigned int* __restrict__ seq_ctrs, ShardOff sh, long long slot_stride_bytes,
     long long base_off_bytes, long long shad_off_bytes, long long b_off_bytes, int rank, int drain, int acq,
@@ -235,8 +235,15 @@ __global__ void twoshot_4rank_coded_u4_kernel(
     for (int c = pA + wid; c < cE; c += nwarp) {
       const long long cbase = (long long)c * (kNu4 * kWave) + lane;
       uint4 pbase[NPEERS];
+      uint32_t zv = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+      asm("" : "+v"(zv));
+#endif
 #pragma unroll
-      for (int p = 0; p < NPEERS; ++p) pbase[p] = peer_base[peers.rank[p]][c];
+      for (int p = 0; p < NPEERS; ++p) {
+        const uint4* bp = (const uint4*)((const char*)(peer_base[peers.rank[p]] + c) + zv);
+        pbase[p] = *bp;
+      }
 
       auto push_u4 = [&](int u, uint4 q) {
 #pragma unroll
@@ -340,7 +347,11 @@ __global__ void twoshot_4rank_coded_u4_kernel(
       int4* dst = out4 + (size_t)sh.off[owner] * kLpg;
       for (int c = pA + wid; c < cE; c += nwarp) {
         const long long cbase = (long long)c * (kNu4 * kWave) + lane;
-        const uint4 bu = src_base[c];
+        uint32_t zv = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm("" : "+v"(zv));
+#endif
+        const uint4 bu = *(const uint4*)((const char*)(src_base + c) + zv);
         auto dec_t = [&](int t, unsigned bw, unsigned int w0, unsigned int w1, unsigned int w2) {
           const int g = c * kCg + t * kGpw + gw;
           if (g < g_len) {

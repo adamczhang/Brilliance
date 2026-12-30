@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Modified for Brilliance on Windows (LoadLibrary in place of dlopen).
-/* libr4d_bailing_claim_test.cpp -- verify ABI 52 kernel plugin exports for libr4d_bailing.so via dlopen. */
+/* libr4d_bailing_claim_test.cpp -- verify ABI 53 kernel plugin exports for libr4d_bailing.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
 

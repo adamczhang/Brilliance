@@ -4,7 +4,7 @@
  * SPDX-FileCopyrightText: Copyright 2026 keptn42
  * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 /* embed_ktqi.h -- `embed_ktqi`, the token-embedding gather from an ktqi (KTQ trellis) table, served from the
- * stored form: the record, suh and svh exactly as the container holds them (ktqimport/include/ktqi_encoding.h), no
+ * stored form: the record, suh and svh exactly as the container holds them (common/ktqimport/include/ktqi_encoding.h), no
  * load-time expansion.
  *
  * The table is what the ktqi importer writes for
@@ -14,7 +14,7 @@
  * W = diag(svh) . Hb_n . (W_hat . Hb_k) . diag(suh) in radiance's [rows = n_vocab, cols = n_embd] view, W_hat the
  * trellis (16 x 16 tiles, one 16-row strip a record row, its tiles in k order). The output Hadamard runs over 128
  * vocabulary rows, so one token's row needs the 128 rows of its block. The op's row is EXACTLY the oracle's
- * (ktqimport/common/ktqi_decode.c ktqi_decode_rows: what a load-time expansion would hold), rounded RNE to bf16:
+ * (common/ktqimport/common/ktqi_decode.c ktqi_decode_rows: what a load-time expansion would hold), rounded RNE to bf16:
  *
  *   n      = the stored row of vocabulary id tokens[m] (r16: (id % (V / 8)) / 16 * 128 + id / (V / 8) * 16 + id % 16,
  *            else id); b = n / 128, j = n % 128

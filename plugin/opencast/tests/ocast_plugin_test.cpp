@@ -470,6 +470,38 @@ void test_dlopen_plugin_abi() {
             }
         }
         setenv("OPENCAST_BUNDLE", path, 1);
+        // Valid legacy shapes must not mask a missing or inconsistent early probe.
+        const auto open_probe = [&](int gate, int projection_width) {
+            const std::string policy =
+                R"({"hc":1,"layer_range":[3,3],"cast":{"n_routes":1,"n_experts":1,"router_layer":2,)"
+                R"("ml_router":{"enabled":true,"early_layer":1,"early_probe_gate":)" +
+                std::to_string(gate) + R"(}},"token_gates":{"gates":[{"gate_layer":1,"layer_range":[3,3]}]}})";
+            const auto bytes = build_ocast(policy, {
+                {"router.mu", {{1, 4}, std::vector<float>(4)}},
+                {"router.w", {{1, 4}, std::vector<float>(4)}},
+                {"direction.3", {{1, 4}, std::vector<float>(4)}},
+                {"tgate.mu", {{1, 4}, std::vector<float>(4)}},
+                {"tgate.c", {{1, 4}, std::vector<float>(4)}},
+                {"router.mlp_p", {{1, 4}, std::vector<float>(4)}},
+                {"router.mlp_w1", {{1, 2}, {0, 0}}},
+                {"router.mlp_b1", {{1}, {0}}},
+                {"router.mlp_w2", {{1, 1}, {0}}},
+                {"router.mlp_b2", {{1}, {0}}},
+                {"router.early_mu", {{4}, std::vector<float>(4)}},
+                {"router.early_p", {{1, static_cast<uint32_t>(projection_width)}, std::vector<float>(projection_width)}}
+            }, 2u, 0x27u);
+            {
+                std::ofstream output(path, std::ios::binary);
+                output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                CHECK(output.good());
+            }
+            const int rc = open_fn();
+            close_fn();
+            return rc;
+        };
+        CHECK(open_probe(1, 4) == RAD_E_INVAL);
+        CHECK(open_probe(0, 3) == RAD_E_INVAL);
+        CHECK(open_probe(-1, 4) == RAD_OK);
         CHECK(std::remove(path) == 0);
         CHECK(open_fn() == RAD_E_INVAL);
         close_fn();
@@ -1186,6 +1218,12 @@ void test_loader_hardening_and_v1_compat() {
     auto bad_scale = build_ocast(R"({"mode":"cast","hc":1,"scale":1e300})", ts);
     CHECK(ocast::parse_bytes(bad_scale, "inf_scale.ocast", &bf_bad, &err) != 0);
 
+    for (const char* field : {R"("early_layer":256)", R"("early_layer":1.5)", R"("early_layer":1e300)",
+                              R"("early_probe_gate":-2)", R"("early_probe_gate":8)", R"("early_probe_gate":"0")"}) {
+        const std::string policy = std::string(R"({"hc":1,"cast":{"ml_router":{)") + field + "}}}";
+        CHECK(ocast::parse_bytes(build_ocast(policy, ts), "bad_probe.ocast", &bf_bad, &err) != 0);
+    }
+
     auto bad_hc = build_ocast(R"({"mode":"cast","hc":-2,"scale":1.0})", ts);
     CHECK(ocast::parse_bytes(bad_hc, "neg_hc.ocast", &bf_bad, &err) != 0);
 
@@ -1443,7 +1481,7 @@ void test_v63_plugin_options_abi() {
     if (info_fn) {
         const RadPluginInfo* info = info_fn();
         CHECK(info != nullptr);
-        if (info) CHECK(std::strcmp(info->version, "6.5.0") == 0);
+        if (info) CHECK(std::strcmp(info->version, "7.0.0") == 0);
     }
     if (opt_n_fn && opt_at) {
 #ifdef _WIN32
@@ -2952,6 +2990,193 @@ void test_v65_multiview_mlp_router_soft_blend_and_difficulty_head() {
     CHECK(pid_st[0] < 0.80f);
 }
 
+void test_v651_dual_depth_early_layer_router_probe() {
+    /* Verify v6.5.1 Dual-Depth `[L_early -> L_late]` prefill router probe:
+     *  1. Policy JSON auto-resolves `ml_router.early_layer = 14` -> `early_probe_gate = 1` (gate at L14).
+     *  2. `ocast_hc_token_gate_eval_host` at L14 (`phase == 1`) projects the last non-superseded
+     *     prefill row of slot 0 into `slot_early_proj[0, 0..dp-1]` and sets `slot_has_early[0] = 1`.
+     *  3. `ocast_hc_cast_route_host` at L18 (`phase == 1`) consumes `p_ctx = slot_early_proj[0]`
+     *     alongside `p_last` from L18, rescuing a constrained essay into `structured_format` (Route 1)
+     *     instead of abstaining (`< 0.0`), and resets `slot_has_early[0] = 0` after consumption!
+     */
+    const std::string pjson = R"({
+      "mode": "cast",
+      "hc": 1,
+      "layer_range": [23, 28],
+      "cast": {
+        "router_layer": 18,
+        "n_routes": 2,
+        "n_experts": 2,
+        "route_names": ["anti_overthink", "structured_format"],
+        "route_map": [[-1, 0, -1], [-1, 0, 1]],
+        "router_bias": [-2.0, -0.20],
+        "ml_router": {
+          "enabled": true,
+          "d_proj": 2,
+          "d_hid": 2,
+          "ctx_samples": 1,
+          "mlp_scale": 1.0,
+          "soft_topk": 1,
+          "min_active_score": 0.0,
+          "early_layer": 14
+        }
+      },
+      "token_gates": {
+        "gate_layer": 23,
+        "k_protos": 1,
+        "gates": [
+          {"name": "loop_brake", "gate_layer": 23, "layer_range": [23, 28], "tau_lo": 0.5, "tau_hi": 0.8, "phase_mask": 3},
+          {"name": "tool_irrelevance_abstain", "gate_layer": 14, "layer_range": [14, 19], "tau_lo": 0.8, "tau_hi": 0.9, "phase_mask": 4}
+        ]
+      }
+    })";
+    ocast::BundleFile bf_dual{};
+    std::string err;
+    std::vector<uint8_t> raw_dual = build_ocast(
+        pjson,
+        {
+            { "router.mu",       { { 4 },    { 0, 0, 0, 0 } } },
+            { "router.w",        { { 2, 4 }, { 0, 0, 0, 0,  0, 0, 0, 0 } } },
+            { "router.early_mu", { { 4 },    { 0, 0, 0, 0 } } },
+            { "router.early_p",  { { 2, 4 }, { 0, 0, 1, 0,  0, 0, 0, 1 } } },
+        },
+        2u,
+        0x27u);
+    CHECK(ocast::parse_bytes(std::move(raw_dual), "dual_depth_test", &bf_dual, &err) == 0);
+    CHECK(bf_dual.policy.ml_router.early_layer == 14);
+    CHECK(bf_dual.policy.ml_router.early_probe_gate == 1);
+
+    const int64_t n = 4, hc = 1, n_routes = 2, n_gates = 2, ms = 4;
+    const int32_t dp = 2, dh = 2;
+
+    std::vector<float> early_t;
+    CHECK(!ocast::pack_early_router_table(bf_dual, n * hc, dp + 1, &early_t));
+    CHECK(!ocast::pack_early_router_table(bf_dual, n * hc + 1, dp, &early_t));
+    CHECK(ocast::pack_early_router_table(bf_dual, n * hc, dp, &early_t));
+    CHECK(early_t.size() == (size_t)((1 + dp) * n));
+
+    std::vector<float> rtbl((size_t)((1 + n_routes) * n + n_routes), 0.0f);
+    /* Linear bias at L18 starts slightly negative (-0.20 < 0.0 -> would ABSTAIN without L14 probe!). */
+    rtbl[(1 + n_routes) * n + 0] = -2.0f;
+    rtbl[(1 + n_routes) * n + 1] = -0.20f;
+
+    /* Late P_L18 [2, 4] reads dims (0, 1); Early P_L14 [2, 4] reads dims (2, 3)! */
+    std::vector<float> P_late  = { 1, 0, 0, 0,   0, 1, 0, 0 };
+    /* W1 [2, 4] over [p_last(0..1), p_early(0..1)]: u0 = SiLU(4 * p_early[0])! */
+    std::vector<float> W1 = {
+        0, 0,   4.0f, 0,
+        0, 0,   0,    0,
+    };
+    std::vector<float> b1 = { 0.0f, 0.0f };
+    std::vector<float> W2 = {
+        0.0f, 0.0f,
+        0.5f, 0.0f,              /* +0.5 * u0 lifts Route 1 well above 0.0! */
+    };
+    std::vector<float> b2 = { 0.0f, 0.0f };
+    std::vector<float> val_w = { 0.0f, 0.0f };
+    float val_b = 0.0f;
+    std::vector<float> short_pen = { 0.0f, 0.0f };
+
+    std::vector<float> mlp_tbl;
+    mlp_tbl.insert(mlp_tbl.end(), P_late.begin(), P_late.end());
+    mlp_tbl.insert(mlp_tbl.end(), W1.begin(), W1.end());
+    mlp_tbl.insert(mlp_tbl.end(), b1.begin(), b1.end());
+    mlp_tbl.insert(mlp_tbl.end(), W2.begin(), W2.end());
+    mlp_tbl.insert(mlp_tbl.end(), b2.begin(), b2.end());
+    mlp_tbl.insert(mlp_tbl.end(), val_w.begin(), val_w.end());
+    mlp_tbl.push_back(val_b);
+    mlp_tbl.insert(mlp_tbl.end(), short_pen.begin(), short_pen.end());
+
+    std::vector<float>   gtbl((size_t)(2 * n_gates * n), 0.0f);
+    std::vector<float>   gcfg = { 0.5f, 0.8f, 1.0f, 1.0f, 3.0f,  0.8f, 0.9f, 1.0f, 1.0f, 4.0f };
+    std::vector<float>   slot_eproj((size_t)OPENCAST_MAX_PLUGIN_SLOTS * OPENCAST_MLP_MAX_PROJ, 0.0f);
+    std::vector<int32_t> slot_hearly(OPENCAST_MAX_PLUGIN_SLOTS, 0);
+    std::vector<int32_t> slot_rt(OPENCAST_MAX_PLUGIN_SLOTS, -1);
+
+    ocast::BoundOpInstance bi{};
+    bi.d_rtbl               = rtbl.data();
+    bi.d_gtbl               = gtbl.data();
+    bi.d_gcfg               = gcfg.data();
+    bi.has_ml_router        = 1;
+    bi.mlp_d_proj           = dp;
+    bi.mlp_d_hid            = dh;
+    bi.mlp_ctx_samples      = 1;
+    bi.mlp_soft_topk        = 1;
+    bi.mlp_has_min_active   = 1;
+    bi.mlp_min_active_score = 0.0f;
+    bi.mlp_scale            = 1.0f;
+    bi.d_mlp_tbl            = mlp_tbl.data();
+    bi.d_slot_route         = slot_rt.data();
+    bi.has_early_router     = 1;
+    bi.early_probe_gate     = 1;
+    bi.d_early_rtbl         = early_t.data();
+    bi.d_slot_early_proj    = slot_eproj.data();
+    bi.d_slot_has_early     = slot_hearly.data();
+
+    /* Step 1: L14 `hc_token_gate_eval` on 2-row prefill for slot 0 (row 0 superseded, row 1 has dim 2 = 1.0!). */
+    std::vector<float> h_l14 = {
+        0.0f, 0.0f, -1.0f, 0.0f,  /* superseded earlier token */
+        0.0f, 0.0f,  1.0f, 0.0f,  /* final prefill token at L14 carrying constraint signal! */
+    };
+    std::vector<int32_t> on_pf(2, (0 << 8) | 1);
+    std::vector<float> rg_out(2 * n_gates, -9.0f);
+    RadParam ep[] = {
+        pi("M", 2), pi("n", n), pi("hc", hc), pi("n_gates", n_gates),
+        pi("eval_mask", (1 << 1)), pi("raw_mode", 1), ps("dtype", "f32"),
+    };
+    {
+        RadTensor ts[] = {
+            make_t(h_l14.data(), RAD_F32, 2, n),
+            make_t(gtbl.data(), RAD_F32, (int64_t)gtbl.size()),
+            make_t(gcfg.data(), RAD_F32, n_gates, 5),
+            make_t(on_pf.data(), RAD_I32, 2),
+            make_t(rg_out.data(), RAD_F32, 2, n_gates),
+        };
+        RadArgs a{}; a.t = ts; a.n_t = 5; a.p = ep; a.n_p = 7; a.instance = &bi;
+        CHECK(ocast_hc_token_gate_eval_host(&a, nullptr) == RAD_OK);
+    }
+    CHECK(slot_hearly[0] == 1);
+    CHECK_NEAR(slot_eproj[0], 1.0f, 1e-5);
+    CHECK_NEAR(rg_out[1 * n_gates + 1], 0.0f, 1e-6);
+
+    /* Step 2: L18 `hc_cast_route` where L18 hidden state ONLY has dim 0 = 1.0 (zero dim 2!).
+     * Dual-depth L14 projection lifts Route 1 (`structured_format`) from -0.20 to +1.76 > 0.0! */
+    std::vector<float> h_l18 = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+    };
+    std::vector<int32_t> sr(ms, -2);
+    RadParam rp[] = {
+        pi("M", 2), pi("n", n), pi("hc", hc), pi("n_routes", n_routes),
+        pi("max_slots", ms), pf("min_margin", 0.0), ps("dtype", "f32"),
+    };
+    {
+        RadTensor ts[] = {
+            make_t(h_l18.data(), RAD_F32, 2, n),
+            make_t(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            make_t(on_pf.data(), RAD_I32, 2),
+            make_t(sr.data(), RAD_I32, ms),
+        };
+        RadArgs a{}; a.t = ts; a.n_t = 4; a.p = rp; a.n_p = 7; a.instance = &bi;
+        CHECK(ocast_hc_cast_route_host(&a, nullptr) == RAD_OK);
+    }
+    CHECK(sr[0] == 1);
+    CHECK(slot_hearly[0] == 0); /* Consumed & cleared! */
+
+    /* The next route has no early sample. Its early input is zero, so it abstains. */
+    {
+        RadTensor ts[] = {
+            make_t(h_l18.data(), RAD_F32, 2, n),
+            make_t(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            make_t(on_pf.data(), RAD_I32, 2),
+            make_t(sr.data(), RAD_I32, ms),
+        };
+        RadArgs a{}; a.t = ts; a.n_t = 4; a.p = rp; a.n_p = 7; a.instance = &bi;
+        CHECK(ocast_hc_cast_route_host(&a, nullptr) == RAD_OK);
+    }
+    CHECK(sr[0] == -1);
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -2977,6 +3202,7 @@ int main(int argc, char** argv) {
     test_v64_rollback_exact_ema_and_hysteresis();
     test_v64_dual_think_router_guards_and_gate_inhibition();
     test_v65_multiview_mlp_router_soft_blend_and_difficulty_head();
+    test_v651_dual_depth_early_layer_router_probe();
 
     if (argc > 1 && argv[1] && argv[1][0]) {
         test_multiband_bundle_and_device_schedule(argv[1]);

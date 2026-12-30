@@ -194,14 +194,24 @@ TEST(unwritable_home_falls_back_to_tmpdir) {
 
     TempDir ro_home;
     TempDir wr_tmp;
+    const std::string uid_sub = "/radiance-" + std::to_string((unsigned long)::geteuid()) + "/hf";
     CHECK_EQ(::chmod(ro_home.path.c_str(), 0555), 0);
     unsetenv("XDG_CACHE_HOME");
     setenv("HOME", ro_home.path.c_str(), 1);
     setenv("TMPDIR", wr_tmp.path.c_str(), 1);
-    CHECK_EQ(hf_default_download_dir(), wr_tmp.path + "/radiance/hf");
+    CHECK_EQ(hf_default_download_dir(), wr_tmp.path + uid_sub);
 
     setenv("HOME", "/", 1);
-    CHECK_EQ(hf_default_download_dir(), wr_tmp.path + "/radiance/hf");
+    CHECK_EQ(hf_default_download_dir(), wr_tmp.path + uid_sub);
+
+    /* A symlinked UID root under TMPDIR must be refused rather than followed. */
+    TempDir link_tmp;
+    TempDir target_dir;
+    const std::string link_root =
+        link_tmp.path + "/radiance-" + std::to_string((unsigned long)::geteuid());
+    fs::create_symlink(target_dir.path, link_root);
+    setenv("TMPDIR", link_tmp.path.c_str(), 1);
+    CHECK_EQ(hf_default_download_dir(), std::string("/.cache/radiance/hf"));
 
     ::chmod(ro_home.path.c_str(), 0755);
     if (x) setenv("XDG_CACHE_HOME", sx.c_str(), 1);
@@ -226,11 +236,8 @@ std::string hfget_beside_this_binary() {
     return (exe.parent_path() / ".." / "libexec" / "radiance" / "hfget.sh").lexically_normal().string();
 }
 #if defined(_WIN32)
-/* Brilliance: these cases drive hfget.sh under sh with a fake curl first on PATH. Windows fetches
- * with win/libexec/hfget.ps1, which calls System32's curl.exe by its full path, so a fake on PATH
- * would not answer for the hub; its own cases, against a stand-in hub through HF_ENDPOINT, are
- * the win_ tests at the end of this file. */
-#define NEED_HFGET() SKIP("these cases fake curl for hfget.sh; Windows fetches with hfget.ps1 (the win_ cases)")
+/* Brilliance: the Windows fetcher uses a loopback hub in the win_ cases below. */
+#define NEED_HFGET() SKIP("these cases fake curl for hfget.sh; see the win_ cases for manage.py hfget")
 #else
 #define NEED_HFGET() NEED_ARTIFACT(hfget_beside_this_binary())
 #endif
@@ -560,17 +567,15 @@ TEST(a_repo_id_with_nowhere_to_fetch_to_is_refused) {
 }
 
 #if defined(_WIN32)
-/* ================================================================== Brilliance: hfget.ps1's twins
+/* ============================================================ Brilliance: Windows hfget
  *
- * The cases above fake curl on PATH for hfget.sh. Windows fetches with win/libexec/hfget.ps1, which
- * lists with Invoke-WebRequest and downloads with System32's curl.exe by its full path, so the
- * stand-in here is a real hub on loopback (cpp-httplib), reached through HF_ENDPOINT: the same
- * questions, asked of the script Windows runs. Each case starts its own hub on a free port. */
+ * Each case points the Python fetcher at its own stand-in hub on loopback via HF_ENDPOINT. */
 #include "httplib.h"
+#include "os/os.h"
 #include <functional>
 #include <optional>
 #include <thread>
-#include <windows.h>
+#include <vector>
 namespace {
 
 using Handler = std::function<void(const httplib::Request&, httplib::Response&)>;
@@ -617,35 +622,20 @@ Handler fails() {
     return [](const httplib::Request&, httplib::Response& r) { r.status = 500; };
 }
 
-std::string exe_dir() {
-    char b[MAX_PATH] = {};
-    GetModuleFileNameA(nullptr, b, MAX_PATH);
-    return fs::path(b).parent_path().string();
-}
-
-/* hfget.ps1 where the build puts it for the engine (core/hf_model.cpp, hfget_path): libexec\brilliance
- * beside the directory of this binary's directory. */
-std::string hfget_ps1() {
-    return (fs::path(exe_dir()) / ".." / "libexec" / "brilliance" / "hfget.ps1").lexically_normal().string();
-}
-
-/* Runs hfget.ps1 <repo> <dest> [rev]; its exit status, with stderr in *err. */
-int run_hfget(const std::string& dest, std::string* err, const char* rev = nullptr) {
-    char sys[MAX_PATH] = {};
-    GetSystemDirectoryA(sys, MAX_PATH);
-    const std::string errf = dest + "\\..\\hfget-err.txt";
-    std::string cmd = std::string("\"\"") + sys + "\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -ExecutionPolicy Bypass -File \"" +
-                      hfget_ps1() + "\" radiance-test-owner/radiance-test-model \"" + dest + "\"" +
-                      (rev ? std::string(" ") + rev : std::string()) + " >nul 2>\"" + errf + "\"\"";
-    const int rc = std::system(cmd.c_str());
-    err->clear();
-    if (FILE* e = std::fopen(errf.c_str(), "r")) {
-        char buf[512];
-        size_t n;
-        while ((n = std::fread(buf, 1, sizeof buf - 1, e)) > 0) { buf[n] = '\0'; *err += buf; }
-        std::fclose(e);
-    }
-    return rc;
+/* Direct CLI cases need the fetcher's own diagnostics. rad_suite_format keeps the real
+ * source path in __FILE__. The restart, revision and alias cases exercise native discovery. */
+int run_hfget(const std::string& dest, std::string* output) {
+    const fs::path root = fs::path(__FILE__).parent_path().parent_path();
+    const fs::path python = root / ".toolchain/python/python.exe";
+    const fs::path manager = root / "win/engine/manage.py";
+    std::vector<std::string> env;
+    for (char** e = _environ; e && *e; ++e) env.emplace_back(*e);
+    os::Captured child;
+    if (!child.start({python.string(), "-I", "-B", manager.string(), "hfget",
+                      "radiance-test-owner/radiance-test-model", dest}, env)) return -1;
+    output->clear();
+    if (!child.read_all(output, -1)) return -1;
+    return child.wait();
 }
 
 /* A port nothing listens on: bound once and released. */
@@ -656,13 +646,9 @@ int closed_port() {
     return p;
 }
 
-#define NEED_HFGET_PS1() \
-    if (!fs::exists(hfget_ps1())) SKIP("no libexec\\brilliance\\hfget.ps1 beside this build")
-
 }  /* namespace */
 
 TEST(win_a_restart_serves_the_complete_copy_when_the_hub_cannot_be_reached) {
-    NEED_HFGET_PS1();
     TempDir root;
     REQUIRE(!root.path.empty());
     const std::string repo = "radiance-test-owner/radiance-test-model";
@@ -681,7 +667,7 @@ TEST(win_a_restart_serves_the_complete_copy_when_the_hub_cannot_be_reached) {
     std::string model, log;
     std::optional<HubAddress> closed(closed_port());
     CHECK(!resolve(&model, &log));                          /* no manifest: refused */
-    CHECK(has(log, "exit 3"));
+    CHECK(has(log, "manage.py hfget exit 3"));
     if (FILE* f = std::fopen((dest + "/.hfget-manifest").c_str(), "w")) {
         std::fputs("0\tm.rad\n", f);
         std::fclose(f);
@@ -691,16 +677,26 @@ TEST(win_a_restart_serves_the_complete_copy_when_the_hub_cannot_be_reached) {
     CHECK(has(log, "serving the copy fetched before"));
     closed.reset();
     {
-        /* A hub that lists a file and then fails to send it: a file may be partial (exit 1). curl
-         * retries five times five seconds apart first. */
+        /* A hub that lists a file and then fails to send it: a file may be partial (exit 1). */
         StandInHub hub(listing(R"([{"type":"file","path":"new.bin","size":5}])"), fails());
         CHECK(!resolve(&model, &log));
-        CHECK(has(log, "exit 1"));
+        CHECK(has(log, "manage.py hfget exit 1"));
     }
 }
 
+TEST(win_control_vectors_use_the_same_fetcher_without_a_resolved_note) {
+    TempDir root;
+    REQUIRE(!root.path.empty());
+    StandInHub hub(listing(R"([{"type":"file","path":"vector.bin","size":3}])"), sends("abc"));
+    Config c;
+    c.download_dir = root.path + "/cache & vectors";
+    std::string dir;
+    REQUIRE(hf_fetch_vectors(c, &dir));
+    CHECK_EQ(dir, c.download_dir + "/" + kHfVectorsRepo);
+    CHECK(fs::exists(dir + "/vector.bin"));
+}
+
 TEST(win_a_pth_that_is_not_the_weights_again_is_fetched_beside_the_safetensors) {
-    NEED_HFGET_PS1();
     TempDir root;
     REQUIRE(!root.path.empty());
     StandInHub hub(listing(R"([{"type":"file","path":"model.safetensors","size":3},)"
@@ -719,10 +715,9 @@ TEST(win_a_pth_that_is_not_the_weights_again_is_fetched_beside_the_safetensors) 
 }
 
 TEST(win_a_listing_naming_a_path_outside_the_destination_is_refused) {
-    NEED_HFGET_PS1();
     /* `..`, the two spellings only Windows reads as somewhere else (a drive and a backslash), and a
-     * '#' or '?', where curl would end the URL path and fetch another object under this name
-     * (upstream 444b851, carried into hfget.ps1). */
+     * '#' or '?', where the URL path would end and fetch another object under this name
+     * (upstream 444b851). */
     for (const char* bad : { "../escape.bin", "C:/escape.bin", "sub\\\\escape.bin", "model.bin#x",
                              "model.bin?x=1" }) {
         TempDir root;
@@ -739,7 +734,6 @@ TEST(win_a_listing_naming_a_path_outside_the_destination_is_refused) {
 }
 
 TEST(win_an_lfs_file_that_does_not_hash_to_its_oid_is_not_kept) {
-    NEED_HFGET_PS1();
     TempDir root;
     REQUIRE(!root.path.empty());
     std::string err;
@@ -767,7 +761,6 @@ TEST(win_an_lfs_file_that_does_not_hash_to_its_oid_is_not_kept) {
 }
 
 TEST(win_the_pinned_revision_is_the_revision_fetched) {
-    NEED_HFGET_PS1();
     TempDir root;
     REQUIRE(!root.path.empty());
     StandInHub hub(
@@ -798,7 +791,6 @@ TEST(win_the_pinned_revision_is_the_revision_fetched) {
 /* The hub pages its listing (Link: <...>; rel="next"); every page is followed, or a checkpoint
  * would arrive missing the files of the later pages with every size check passing. */
 TEST(win_every_page_of_the_listing_is_fetched) {
-    NEED_HFGET_PS1();
     TempDir root;
     REQUIRE(!root.path.empty());
     int port = 0;
@@ -872,7 +864,6 @@ Handler listing_hello() {
 }  /* namespace */
 
 TEST(win_renamed_repo_old_folder_is_served_in_place_by_either_name) {
-    NEED_HFGET_PS1();
     RenamedRepo t;
     REQUIRE(!t.root.path.empty());
     t.put(kOldRepo, "hello");
@@ -891,7 +882,6 @@ TEST(win_renamed_repo_old_folder_is_served_in_place_by_either_name) {
 }
 
 TEST(win_renamed_repo_current_folder_wins_and_a_new_download_goes_there) {
-    NEED_HFGET_PS1();
     RenamedRepo t;
     REQUIRE(!t.root.path.empty());
     std::string paths;
@@ -911,5 +901,17 @@ TEST(win_renamed_repo_current_folder_wins_and_a_new_download_goes_there) {
     CHECK(paths.empty());
 }
 #endif
+
+TEST(hf_served_path_allows_null_why_on_error_paths) {
+    CHECK_EQ(hf_served_path("/nonexistent/radiance_hf_dir_xyz", nullptr), std::string());
+    TempDir t;
+    t.touch("a.rad");
+    t.touch("b.rad");
+    CHECK_EQ(hf_served_path(t.path, nullptr), std::string());
+    TempDir m;
+    m.touch("a.rad");
+    m.touch("w.safetensors");
+    CHECK_EQ(hf_served_path(m.path, nullptr), std::string());
+}
 
 RAD_TEST_MAIN()

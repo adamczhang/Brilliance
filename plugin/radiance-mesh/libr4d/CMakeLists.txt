@@ -1,5 +1,5 @@
 # libr4d_mesh: the libr4d units radiance-mesh's arch/mistrallarge5 needs, as a delta library beside it. The
-# common headers and the unchanged r4d_keyed unit come from this tree's libr4d (../UPSTREAM.md).
+# common headers and three unchanged HIP units come from this tree's libr4d (../UPSTREAM.md).
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
   project(libr4d_mesh LANGUAGES CXX)
@@ -23,8 +23,8 @@ rad_add_plugin(libr4d_mesh kernels
   SOURCES r4d_rows.cpp
   HIP_SOURCES r4d_gdp.hip
               r4d_nemochonk_elem_bf16.hip
-              r4d_attn_mqa_sparse_h256.hip
-              r4d_quant_pow2_e4m3.hip
+              ${CMAKE_CURRENT_SOURCE_DIR}/../../../libr4d/r4d_attn_mqa_sparse_h256.hip
+              ${CMAKE_CURRENT_SOURCE_DIR}/../../../libr4d/r4d_quant_pow2_e4m3.hip
               ${CMAKE_CURRENT_SOURCE_DIR}/../../../libr4d/r4d_keyed.hip
   INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
            ${CMAKE_CURRENT_SOURCE_DIR}/../../../libr4d

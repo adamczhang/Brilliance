@@ -22,49 +22,41 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-from attachments import GooseError, media_urls
+from attachments import image_urls
 from benchmarks import Benchmarks
+import desktop_engine
 import repo_aliases
-from catalog import canonical_profile, canonical_profile_map
-from catalog import (WAIT_FOR_BUDGET, Catalog, Profile, SWA_KV_PLUGINS, browse, companion_plan, download_info,
-                     local_path, machine_snapshot, safe_size, utc_stamp, windows_adapters)
-from discover import Discovery, best_profile, family, profile_fit, scale, shipped_plugins
+from catalog import MODEL_PROVIDERS, canonical_profile, canonical_profile_map
+from catalog import (WAIT_FOR_BUDGET, Catalog, Profile, SWA_KV_PLUGINS, browse, companion_plan,
+                     download_target, local_path, machine_snapshot, safe_size, utc_stamp, windows_adapters)
+from profile_fit import best_profile, family, profile_fit, scale, shipped_plugins
 from load_failures import COMMIT_PLAN, ENGINE_ERROR, explain as explain_failure, pool_refusal
-from goose_chat import GooseChat, goose_command
-from goose_composer import register_composer
-from goose_context import register as register_goose_context
-from goose_models import LOCAL_PROVIDER, PROVIDER_COMPLETIONS, PROVIDER_ROOT, ModelRoutes, Selection, validate_transition
-from goose_tools import register as register_goose_tools
-from goose_conversation import register as register_goose_conversation
-from goose_extensions import AGENT_MODE, CHAT_MODE
-from goose_recipes import register_recipes
-from goose_recipe_runs import register_recipe_runs
-from goose_schedules import register_schedules
-from goose_runtime_contract import EngineReadiness, SchedulerPaths, SchedulerRuntime
-from goose_scheduler_relay import SCHEDULER_RADIANCE_PATH, SchedulerRadianceRelay
-from goose_scheduler_runtime import GooseSchedulerRuntime
-from history import History
-from goose_history import register as register_chat_history
+import upi_chat
+import verified_models
 import model_plugins
 from model_scan import ModelScan, header_stream
-from updates import Updates
 from user_data import UserData, atomic_bytes, disk_lock, load_json, store_json
+from engine import processes
+from engine.model_files import SWITCH_CHECK_OK, SWITCH_MISSING_COMPANION
+from engine.settings import read_settings, user_dir
 
 
 HERE = Path(__file__).resolve().parent
 WIN = HERE.parent
 NATIVE_PROFILE = "native-local"
 LOOPBACK = "127.0.0.1"
+LOG_TAIL_LIMIT = 10_000
+VERSION_TEXT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,47}")
 KEY_NAME = "BRILLIANCE_DASHBOARD_ENGINE_KEY"
 ASSETS = {"/": ("index.html", "text/html"), "/dashboard.css": ("dashboard.css", "text/css"),
           "/dashboard.js": ("dashboard.js", "text/javascript"),
-          "/goose.js": ("goose.js", "text/javascript"), "/updates.js": ("updates.js", "text/javascript"),
+          "/desktop_engine.js": ("desktop_engine.js", "text/javascript"),
+          "/chat.js": ("chat.js", "text/javascript"), "/chat.css": ("chat.css", "text/css"),
           "/benchmarks.js": ("benchmarks.js", "text/javascript"), "/markdown.js": ("markdown.js", "text/javascript"),
-          "/discover.js": ("discover.js", "text/javascript"), "/discover.css": ("discover.css", "text/css"),
           "/glossary.js": ("glossary.js", "text/javascript")}
 MAX_BODY = 1024 * 1024
 MAX_PROMPT_BODY = 7 * MAX_BODY
-# After stop-server.ps1's own wait (120 s) the engine may still be draining: the app keeps waiting, with no
+# After the manager's stop wait (120 s) the engine may still be draining: the app keeps waiting, with no
 # second Ctrl-Break. On close, an engine already stopping gets STOP_WAIT_S more before the close gives up.
 STILL_STOPPING = "The engine is finishing its work and freeing the cards."
 STOP_WAIT_S = 120
@@ -114,11 +106,16 @@ WELCOME_DOCUMENTS = {
     "/api/guide/server": ("docs/SERVER.md", "SERVER.md"),
     "/api/guide/dashboard": ("docs/DASHBOARD.md", "DASHBOARD.md"),
     "/api/guide/support": ("docs/SUPPORT.md", "SUPPORT.md"),
+    "/api/guide/performance": ("docs/PERFORMANCE.md", "PERFORMANCE.md"),
+    "/api/guide/troubleshooting": ("docs/TROUBLESHOOTING.md", "TROUBLESHOOTING.md"),
+    "/api/guide/nemochonk": ("docs/NEMOCHONK.md", "../docs/NEMOCHONK.md"),
+    "/api/guide/loop": ("docs/LOOP.md", "../docs/LOOP.md"),
+    "/api/guide/hc-cascade": ("docs/HC-CASCADE.md", "../docs/HC-CASCADE.md"),
     "/api/guide/preview": ("docs/PREVIEW.md", "PREVIEW.md"),
-    "/api/guide/memory": ("docs/MEMORY.md", "MEMORY.md"),
+    "/api/guide/memory": ("docs/SUPPORT.md", "SUPPORT.md"),
     "/api/guide/reference": ("docs/REFERENCE.md", "../REFERENCE.md"),
     "/api/guide/service": ("docs/SERVICE.md", "SERVICE.md"),
-    "/api/guide/support-uploads": ("docs/SUPPORT-UPLOADS.md", "SUPPORT-UPLOADS.md"),
+    "/api/guide/support-uploads": ("docs/TROUBLESHOOTING.md", "TROUBLESHOOTING.md"),
     "/api/guide/terms-of-use": ("docs/TERMS-OF-USE.md", "TERMS-OF-USE.md"),
 }
 
@@ -127,14 +124,6 @@ def welcome_document(route):
     packaged, source = WELCOME_DOCUMENTS[route]
     file = WIN / packaged
     return file if file.is_file() else WIN / source
-
-
-def user_dir(win):
-    if win.name in ("current", "current.old") and (win.parent / "versions").is_dir():
-        return win.parent / "user"
-    if win.parent.name == "versions" and (win / "MANIFEST.json").is_file():
-        return win.parent.parent / "user"
-    return win / "user"
 
 
 def portable_root(win):
@@ -177,6 +166,11 @@ def integer(value, label, maximum):
     if type(value) is not int or not 1 <= value <= maximum:
         raise ValueError(f"{label} must be between 1 and {maximum:,}.")
     return value
+
+
+def release_version(value):
+    """Bounded release identifier safe to display; never a path or free-form text."""
+    return value if isinstance(value, str) and VERSION_TEXT.fullmatch(value) else None
 
 
 def model_file(raw):
@@ -225,13 +219,24 @@ def check_local_preset(path, detected):
         raise ValueError("This file and the preset’s detected model have different architectures. Choose another preset.")
 
 
-def plugin_choice(body, path, source):
+def plugin_choice(body, path, source, win=None, *, effective=False):
+    # Provider is a constraint on the resolved model, never a replacement for
+    # a preset's kernel order or its required extension. Keep legacy overrides.
+    if "provider" in body and body["provider"] not in MODEL_PROVIDERS:
+        raise ValueError("Choose radiance or ktq as the model provider.")
     plugin = body.get("plugin", "")
     if "plugin" in body and (not isinstance(plugin, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", plugin)):
         raise ValueError("Choose a valid plugin ID, auto or off.")
     if path is not None:
-        model_plugins.validate(path, source, WIN, plugin)
-    elif plugin not in ("", "auto", "off"):
+        decision = model_plugins.validate(path, source, win or WIN, plugin)
+        if decision is None and (effective or "provider" in body):
+            # Older packaged resolvers validate by raising and return no decision.
+            decision = model_plugins.resolve(path, source, win or WIN, plugin)[0]
+        if "provider" in body and (not decision or decision.get("provider") != body["provider"]):
+            raise ValueError("The model provider does not match this file and preset. Check the selection again.")
+        if effective:
+            return decision["selected"]
+    elif plugin not in ("", "auto", "off") or "provider" in body:
         raise ValueError("Download the model before choosing a specific plugin.")
     return plugin
 
@@ -243,6 +248,25 @@ def check_engine_port(requested_port):
         except OSError as error:
             raise ValueError(f"Engine port {requested_port} is unavailable. "
                              "Choose another Engine port in Advanced, then try again.") from error
+
+
+def _legacy_switch_missing_companion(stdout):
+    """Older managers reported missing files only in English warnings on stdout."""
+    return re.search(rb"^serve: WARNING: .* (?:is missing:|has no .* beside it; the Looper reads both)",
+                     stdout, re.MULTILINE) is not None
+
+
+def validate_switch_result(returncode, stdout):
+    """Honor the manager's exit status and exact success marker before consulting legacy output."""
+    if returncode == 0 and SWITCH_CHECK_OK.encode() not in stdout.splitlines():
+        if _legacy_switch_missing_companion(stdout):
+            returncode = SWITCH_MISSING_COMPANION
+    if returncode == SWITCH_MISSING_COMPANION:
+        raise ValueError("The replacement profile is missing a drafter, sidecar, template or adapter file. "
+                         "Restore the file or turn off drafting for a missing drafter.")
+    if returncode:
+        raise ValueError("The replacement profile failed validation. Check the selected GPUs and saved PCI "
+                         "buses, or run Brilliance Server.cmd with -Check -SwitchCheck and the same options.")
 
 
 def file_identity(path):
@@ -266,8 +290,9 @@ def plan_refused(run, plan, returncode):
     # A refusal before placement, such as malformed YAML, can precede the figures file.
     stderr = tail(run / "plan.stderr.log")
     log_error = re.search(r"(?m)^E(?:\[[^\]\r\n]*\])? +([^\r\n]+)", stderr)
-    launcher_error = re.search(r"(?m)^([^\r\n]+)\r?\nAt .+:\d+ char:\d+",
-                               tail(run / "launcher.log"))
+    launcher = tail(run / "launcher.log")
+    launcher_error = (re.search(r"(?m)^Brilliance: ([^\r\n]+)", launcher)
+                      or re.search(r"(?m)^([^\r\n]+)\r?\nAt .+:\d+ char:\d+", launcher))
     pool = pool_refusal(stderr.splitlines())
     detail = pool or next((m[1] for m in (log_error, launcher_error) if m), reason)
     # An older engine can append generic card advice to a precise host refusal.
@@ -686,14 +711,14 @@ FIRST_START_FILE = "first-start.json"
 def first_start_state(path):
     """The launcher's first-start decision for one load, or None until it is there and whole.
 
-    serve.ps1 -Background writes it to the file BRILLIANCE_FIRST_START_STATE names, in the load's own new
-    folder, just before the engine starts (win/libexec/settings.ps1, "the first start"). Whether a start is
+    The manager writes it to the file BRILLIANCE_FIRST_START_STATE names, in the load's own new
+    folder, just before the engine starts. Whether a start is
     the first of this unpacked copy, the silence before the note and the note's wording are the launcher's;
     the companion only follows them. A file left by an earlier load is never read: each load has a new folder.
     """
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if (not isinstance(data, dict) or data.get("schema") != 1 or type(data.get("first_start")) is not bool
             or type(data.get("quiet_s")) is not int or data["quiet_s"] < 1
@@ -711,7 +736,7 @@ def first_start_note(state, stage, said, reading):
 
 
 def record_first_start(state, user):
-    """Once a first start's model is ready, the launcher's marker names this copy, as serve.ps1 writes it
+    """Once a first start's model is ready, the launcher's marker names this copy
     (user/first-start.txt), so later starts say nothing. Returns whether it was written."""
     if not state or not state["first_start"] or not state["copy"]:
         return False
@@ -732,10 +757,7 @@ def client_api_key(user, source):
     """Resolve a user-managed reference without sending its value to the renderer."""
     if not source:
         try:
-            settings = json.loads((user / "settings.json").read_text(encoding="utf-8-sig"))
-            source = settings.get("api_key") if isinstance(settings, dict) else ""
-        except FileNotFoundError:
-            source = ""
+            source = read_settings(user / "settings.json").data.get("api_key")
         except (OSError, ValueError) as error:
             raise ValueError("Could not read user\\settings.json. Enter a key reference for this load.") from error
     if isinstance(source, str) and re.fullmatch(r"env:[A-Za-z_][A-Za-z0-9_]*", source):
@@ -791,20 +813,23 @@ def launch_identity(log, pid, generation):
         with log.with_name("server.log.identity.json").open("rb") as stream:
             raw = stream.read(16385)
         if len(raw) > 16384:
-            return "", ""
+            return "", "", ""
         report = json.loads(raw.decode("utf-8-sig"))
         if (not isinstance(report, dict) or type(report.get("pid")) is not int or report["pid"] != pid
                 or type(report.get("generation")) is not int or report["generation"] != generation):
-            return "", ""
+            return "", "", ""
         path, plugin = report.get("model_path"), report.get("plugin")
         if (not isinstance(path, str) or any(c in path for c in "\0\r\n") or
                 not Path(path).is_absolute() or Path(path).suffix.lower() != ".rad"):
-            return "", ""
+            return "", "", ""
+        provider = report.get("provider")
+        if provider not in MODEL_PROVIDERS:
+            provider = ""
         if not isinstance(plugin, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", plugin):
-            return path, ""
-        return path, plugin
+            return path, "", provider
+        return path, plugin, provider
     except (OSError, ValueError, RecursionError):
-        return "", ""
+        return "", "", ""
 
 
 class EngineProcess:
@@ -821,10 +846,15 @@ class EngineProcess:
             raise OSError("The server exited during startup. See the server log.")
 
     def running(self):
-        return self.kernel.WaitForSingleObject(self.handle, 0) == 258  # WAIT_TIMEOUT
+        # Only WAIT_OBJECT_0 confirms exit. A failed wait must not release ownership.
+        return self.kernel.WaitForSingleObject(self.handle, 0) != 0
 
     def close(self):
         self.kernel.CloseHandle(self.handle)
+
+
+class InvalidModelList(ValueError):
+    """The server answered, but did not supply a usable model list."""
 
 
 class DownloadRun:
@@ -835,7 +865,12 @@ class DownloadRun:
         self.cancelled = False
 
     def can_cancel(self):
-        return not self.gate.exists()
+        try:
+            return not self.gate.exists()
+        except OSError:
+            # Ask before closing if the gate cannot be read. Only an exclusive
+            # create in cancel() can decide which side won.
+            return True
 
     def cancel(self):
         if self.cancelled:
@@ -860,56 +895,19 @@ class DownloadRun:
         return state
 
 
-class CompletionMetrics:
-    """Read only the usage and timings already sent by Radiance."""
-
-    def __init__(self, stream):
-        self.stream = stream
-        self.buffer = bytearray()
-        self.discarding = False
-        self.latest = None
-
-    def feed(self, chunk):
-        if self.discarding and b"\n" in chunk:
-            self.discarding = False
-            chunk = chunk.split(b"\n", 1)[1]
-        if self.discarding:
-            return
-        self.buffer.extend(chunk)
-        if self.stream and b"\n" in self.buffer:
-            lines = self.buffer.split(b"\n")
-            self.buffer = lines.pop()
-            for line in lines:
-                if line.startswith(b"data:"):
-                    self.read(line[5:])
-        if len(self.buffer) > MAX_BODY:
-            self.buffer.clear()
-            self.discarding = True
-
-    def read(self, body):
-        if b'"usage"' not in body:
-            return
-        try:
-            data = json.loads(body)
-            usage = data.get("usage")
-            if not isinstance(usage, dict):
-                return
-            timings = data.get("timings") or {}
-            metrics = {"prompt": usage.get("prompt_tokens"), "completion": usage.get("completion_tokens"),
-                       "decode": timings.get("predicted_per_second")}
-            self.latest = {key: value for key, value in metrics.items()
-                           if type(value) in (int, float) and 0 <= value < 1_000_000_000}
-        except (UnicodeError, ValueError, AttributeError):
-            pass
-
-
 class Dashboard:
     def __init__(self, options):
         self.user = getattr(options, "user_dir", None) or user_dir(WIN)
         self.desktop = getattr(options, "desktop", False)
-        packaged = WIN / "bin/radiance.exe"
-        engine = options.exe or (packaged if packaged.is_file() else WIN.parent / "build-win/hip/bin/radiance.exe")
-        self.catalog = Catalog(WIN, self.user, options.model_dir, desktop=self.desktop, exe=engine)
+        desktop_manifest = desktop_engine._manifest_data(WIN / desktop_engine.MANIFEST_NAME) or {}
+        self.desktop_version = release_version(desktop_manifest.get("brilliance"))
+        self.engine_info = desktop_engine.resolve_engine(options, WIN, self.user)
+        self.engine_root = Path(self.engine_info["root"]) if self.engine_info["connected"] else None
+        self.engine_installation = Path(self.engine_info["installation"]) if self.engine_info["installation"] else WIN
+        engine = options.exe or (Path(self.engine_info["exe"]) if self.engine_info["exe"] else None)
+        self.catalog = Catalog(self.engine_root or WIN, self.user, options.model_dir, desktop=self.desktop,
+                               exe=engine, checkout=self.engine_info["source"] == "source")
+        repo_aliases.bind(self.engine_root)
         self.root = options.state_dir
         self.exe = options.exe
         self.engine_port = options.observe or options.engine_port
@@ -936,11 +934,12 @@ class Dashboard:
         # The engine generation that has been ready at least once, and when the current launch began.
         self.ready_generation = None
         self.launch_started = None
-        # A stop: when it began, the engine the one Ctrl-Break went to, and whether stop-server.ps1 gave up
+        # A stop: when it began, the engine the one Ctrl-Break went to, and whether the manager gave up
         # waiting (exit 3) while the engine still drains. A second Ctrl-Break would end the engine at once
         # (the default console handler), so none is ever sent to that engine.
         self.stop_started = None
         self.break_sent = None
+        self.check_ranks = False
         self.stop_waiting = False
         # The first start of this unpacked copy, as the launcher decided it for the current load (Windows
         # Security checks the new files; slow once): the decision file in the load's folder, the decision once
@@ -955,6 +954,7 @@ class Dashboard:
         self.profile_name = ""
         self.loaded_model_path = ""
         self.loaded_plugin = ""
+        self.loaded_provider = ""
         self.completed_download = None
         self.profile_model = ""
         self.profile_title = ""
@@ -964,9 +964,8 @@ class Dashboard:
         self.logs = None
         self.closing = False
         self.generation = 0
-        chat_data = self.user / "dashboard"
-        self.data = UserData(chat_data)
-        self.stores_file = chat_data / "download-stores.json"
+        self.data = UserData(self.user / "dashboard")
+        self.stores_file = self.data.folder / "download-stores.json"
         if self.desktop:
             try:
                 saved = load_json(self.stores_file, {}).get("profiles")
@@ -975,130 +974,22 @@ class Dashboard:
             except (OSError, ValueError):
                 pass
         self.model_scan = ModelScan(self.data, self.catalog.roots)
-        self.discovery = Discovery(chat_data)
         self.catalog.model_scan = self.model_scan
-        self.chat = GooseChat(goose_command(options.goose, WIN / "tools/goose"),
-                              chat_data / "goose", f"http://{LOOPBACK}:{options.port}", History(chat_data))
-        self.scheduler_paths = SchedulerPaths(chat_data / "goose" / "scheduler",
-                                              chat_data / "goose" / "scheduler-workspace",
-                                              chat_data / "goose" / "scheduler-owner.lock")
-        self.scheduler: SchedulerRuntime | None = None
-        self.scheduler_relay = None
-        self.feature_routes = {}
-        self.assets = ASSETS.copy()
-        register_composer(self, lambda: working_folder(self.data.read()["workspaces"]["selected"]), MAX_PROMPT_BODY)
-        register_goose_context(self)
-        register_goose_tools(self)
-        register_goose_conversation(self)
-        register_recipes(self)
-        register_chat_history(self)
-        self.register_feature_asset("goose_settings_forms.js")
-        self.register_feature_asset("goose_settings_forms.css")
-        self.register_feature_route("GET", "/api/goose/extensions", self.chat_extensions)
-        self.register_feature_route("POST", "/api/goose/extensions", self.chat_extensions)
-        self.register_feature_route("GET", "/api/goose/custom-providers", self.custom_providers)
-
-        self.model_routes = ModelRoutes(self)
-        register_recipe_runs(self, working_folder)
-        register_schedules(self)
-        self.updates = Updates(self, WIN, getattr(options, "desktop", False))
+        upi = getattr(options, "upi", None) or WIN / "tools/upi/upi.exe"
+        self.chat = upi_chat.Chat(exe=Path(upi).resolve(), user=self.user)
+        self.chat_revision = 0
         self.benchmarks = Benchmarks(self, WIN)
 
-    def chat_extensions(self, query, body):
-        if self.closing:
-            raise ValueError("Brilliance is closing.")
-        return self.chat.extension_action(body.get("session") if body else query.get("session", [None])[0],
-                                          body or None)
-
-    def custom_providers(self, query, _body):
-        provider_id = query.get("id", [None])[0]
-        template_id = query.get("template", [None])[0]
-        providers = self.chat.settings.custom_providers
-        with self.chat.settings.client() as acp:
-            if provider_id is not None:
-                return providers.public(acp, provider_id)
-            if template_id is not None:
-                return providers.template(acp, template_id)
-            return {"templates": providers.catalog(acp)}
-
-    def goose_workspace(self):
-        with self.chat.lock:
-            if self.chat.current:
-                return self.chat.current.selected_workspace
-        return working_folder(self.data.read()["workspaces"]["selected"])
-
-    def update_goose_settings(self, body, workspace):
-        action = body.get("action")
-        if action == "mode":
-            return self.chat.update_approval(body)
-        with self.chat.lock:
-            active = self.chat.current
-            using_provider = (active and isinstance(body.get("id"), str) and active.provider == body["id"])
-        if action == "custom-provider-remove" and using_provider:
-            raise ValueError("Switch providers or close the current chat before removing this provider.")
-        if action == "custom-provider-save" and using_provider:
-            def save_and_refresh(session):
-                self.chat.settings.update(body, workspace)
-                session.refresh_provider_registry(force=True)
-            self.chat.idle(save_and_refresh, chat_id=active.id)
-        else:
-            return self.chat.settings.update(body, workspace)
-
-    def register_goose_runtime(self, runtime, *, on_demand=False):
-        # Register during companion startup, before the HTTP loop is accepting work.
-        if self.scheduler is not None or self.closing:
-            raise ValueError("A recipe scheduler is already registered or Brilliance is closing.")
-        self.scheduler = runtime
-        if on_demand:
-            runtime.prepare()
-        else:
-            runtime.start()
-
-    def register_feature_route(self, method, path, handler, *, body_limit=MAX_BODY):
-        """Register exact paths under the shared loopback request checks."""
-        key = (method, path)
-        if (method not in ("GET", "POST") or not re.fullmatch(r"/api/goose/[a-z][a-z0-9/-]{0,100}", path)
-                or path in ("/api/goose/defaults", "/api/goose/settings") or key in self.feature_routes):
-            raise ValueError("Invalid or duplicate Sandbox feature route.")
-        self.feature_routes[key] = handler, body_limit
-
-    def register_feature_asset(self, name):
-        if not re.fullmatch(r"goose_[a-z][a-z0-9_]*\.(js|css)", name) or "/" + name in self.assets:
-            raise ValueError("Invalid or duplicate Sandbox asset.")
-        media = "text/javascript" if name.endswith(".js") else "text/css"
-        self.assets["/" + name] = name, media
-
-    def scheduler_engine_readiness(self, model):
-        # A scheduler can only send inference to a resident model in this generation.
-        with self.lock:
-            self.refresh()
-            generation, key, port = self.generation, self.key, self.engine_port
-            running = not self.closing and (self.observe or self.process is not None) and self.stage != "stopping"
-        cards = None
-        if running:
-            try:
-                cards = self.model_cards(self.read_engine("/v1/models", key, port))
-            except (ValueError, PermissionError):
-                pass
-        with self.lock:
-            ready = generation == self.generation and not self.closing and model in self.chat_ids(cards)
-            return EngineReadiness(self.generation, model, ready)
-
-    def start_scheduler(self, port):
-        disabled = None if self.desktop and not self.observe else "Schedules require the packaged Brilliance Desktop app."
-        command = self.chat.command if disabled is None else None
-        lean = Path(command[0]) if command and len(command) == 1 else None
-        relay = self.scheduler_relay = SchedulerRadianceRelay(self, port) if lean else None
-        runtime = GooseSchedulerRuntime(lean, self.scheduler_paths, relay=relay, disabled=disabled)
-        self.register_feature_route("GET", "/api/goose/scheduler-runtime", lambda _query, _body: runtime.snapshot())
-        self.register_goose_runtime(runtime, on_demand=True)
+    def require_engine(self):
+        """Guard every managed engine action; a disconnected Desktop never uses a relative engine."""
+        if self.engine_root is None:
+            raise ValueError(self.engine_info.get("detail") or "No local Brilliance engine is connected.")
+        return self.engine_root
 
     def advance_engine_generation(self):
         self.generation += 1
         self.launch_settings = None
         self.requested_limits = None
-        if self.scheduler_relay:
-            self.scheduler_relay.invalidate()
 
     def set_tray(self, enabled):
         return self.tray_request(f"TRAY {int(enabled)}")
@@ -1125,7 +1016,7 @@ class Dashboard:
         """The named profile; its memory figures use `budget`, by default the machine reading (Catalog.budget)."""
         if name != NATIVE_PROFILE:
             return self.catalog.profiles(budget=budget).get(canonical_profile(name))
-        for folder in (WIN / "libexec/brilliance", WIN / "libexec"):
+        for folder in (self.require_engine() / "libexec/brilliance", self.engine_root / "libexec"):
             path = folder / "native-local.yaml"
             if path.is_file():
                 return Profile(path, "Local .rad file", "Built-in", None,
@@ -1150,16 +1041,21 @@ class Dashboard:
         if len(info["entries"]) != 1:
             raise ValueError("Choose a single-model profile.")
         if info.get("pipeline"):
-            raise ValueError("This is a pipeline profile. Start it with tools\\serve-pipe.ps1, not from Desktop.")
+            raise ValueError("This is a pipeline profile. In the active Server folder, run runtime\\python\\python.exe -I -B engine\\manage.py pipeline with the profile.")
         if name == NATIVE_PROFILE and (info["entries"][0]["id"] != "local-model" or info["gpus"] != 1):
             raise ValueError("The local model profile is invalid.")
         return profile, source, info
 
     def launch_options(self, body):
+        self.require_engine()
         name = canonical_profile(body.get("profile"))
         profile, source, info = self.profile_details(name)
-        if name == NATIVE_PROFILE and (body.get("discover") is not None or body.get("confirmation") is not None):
+        if name == NATIVE_PROFILE and body.get("confirmation") is not None:
             raise ValueError("Choose a local .rad file. This profile cannot download a model.")
+        if "verified_id" in body:
+            verified_models.require_download(self.engine_root, body["verified_id"], name, source, info["downloads"])
+            info["verified_id"] = body["verified_id"]
+        info["download_choices"] = {key: body[key] for key in ("plugin", "provider") if key in body}
         buses = get_buses(body.get("buses", ""))
         cards = int(info["entries"][0]["defaults"].get("tp", "1") or 1)
         if buses and len(buses.split(",")) != cards:
@@ -1180,18 +1076,14 @@ class Dashboard:
         swa_kv = body.get("swa_kv", False)
         if type(swa_kv) is not bool:
             raise ValueError("Choose whether to enable BF16 sliding-window KV.")
-        if body.get("discover") is not None:
-            drafting = self.community_source(body["discover"], name, profile, info)
-        if swa_kv and (info.get("community") or
-                       info["entries"][0].get("swa_kv_plugin") not in SWA_KV_PLUGINS):
+        if swa_kv and info["entries"][0].get("swa_kv_plugin") not in SWA_KV_PLUGINS:
             raise ValueError("BF16 sliding-window KV is available only for eligible Muse Glimmer profiles "
                              "with INT8 KV and no existing plugin options.")
         return (name, profile, source, info, buses, context, parallel, drafting, requested_port,
                 api_enabled, api_source, swa_kv)
 
     def catalog_view(self):
-        """The catalog with each profile's fit hint, the same one Discover shows. It never waits on the
-        machine reading: until that finishes, memory figures are host estimates and "memory_reading" says so."""
+        """Use host estimates until the machine reading is ready. Never wait on that reading here."""
         budget, reading = self.catalog.read_budget()
         data = self.catalog.list(budget, reading)
         adapters = self.cached_adapters(catalog=True)
@@ -1210,16 +1102,22 @@ class Dashboard:
         for item in data["profiles"]:
             item["fit"] = profile_fit(item, adapters, host_total)
         # A file several profiles use (a -16g layout and the full one) opens the one that suits this PC.
-        by_file = {}
+        by_file, by_release = {}, {}
         for item in data["profiles"]:
-            configured = item["entries"][0]["configured"].replace("\\", "/").rsplit("/", 1)[-1].casefold()
-            if configured.endswith(".rad"):
+            entry = item["entries"][0]
+            configured = entry["configured"].replace("\\", "/").rsplit("/", 1)[-1].casefold()
+            if item.get("revision_sensitive"):
+                if entry["detected"]:
+                    by_release.setdefault(Path(entry["detected"]), []).append(item)
+            elif configured.endswith(".rad"):
                 by_file.setdefault(configured, []).append(item)
         preferred = {name: best_profile(items, adapters, host_total) for name, items in by_file.items()}
         # Use the same hardware-aware suggestion for directly opened files as for scanned ones.
         data["preferred_profiles"] = {name: item["profile"] for name, item in preferred.items() if item}
         for name, items in by_file.items():
             chosen = preferred[name]
+            if not chosen:
+                continue
             fit = chosen["fit"]
             unknown_pin = fit["state"] == "unknown" and fit.get("pin_unknown")
             if not chosen["profile"].endswith("-16g") or not (fit["state"] == "fits" or unknown_pin):
@@ -1230,12 +1128,13 @@ class Dashboard:
                 for item in siblings:
                     item["recommended"] = item is chosen
         for model in data["local_models"]:
-            chosen = preferred.get(model["name"].casefold())
+            release = by_release.get(Path(model["path"]))
+            chosen = best_profile(release, adapters, host_total) if release else preferred.get(model["name"].casefold())
             model["profile"] = chosen["profile"] if chosen else None
-        # Reuse Discover's name hints without consulting the Hub or reading files during a scan.
+        # Match local filenames without opening model files during a scan.
         unmatched = [model for model in data["local_models"] if not model["profile"]]
         if unmatched:
-            plugins = shipped_plugins(WIN)
+            plugins = shipped_plugins(self.engine_root) if self.engine_root else None
             for item in data["profiles"]:
                 text = (item["profile"] + " " + Path(item["entries"][0]["configured"]).name).lower()
                 hint = family(text)
@@ -1250,40 +1149,6 @@ class Dashboard:
         data["load_settings"] = self.data.load_settings()
         return data
 
-    def discover_context(self):
-        adapters = windows_adapters()
-        with self.lock:
-            self.adapters = adapters
-        return self.catalog.list()["profiles"], shipped_plugins(WIN), adapters, (host_memory() or {}).get("total")
-
-    def discover(self, force=False):
-        """Discover's lists. The Hub is asked only here: when the section opens or Refresh is pressed."""
-        if self.closing:
-            raise ValueError("Brilliance is closing.")
-        if self.data.read()["preferences"].get("discover_hidden") is True:
-            return {"hidden": True}
-        snapshot = self.discovery.snapshot(force=force)
-        return {"hidden": False, **self.discovery.view(snapshot, *self.discover_context())}
-
-    def community_source(self, choice, name, profile, info):
-        """Swap a shipped profile's model download for a Discover row's community container.
-        Only a row in Discover's cache, with this profile as its pairing, is accepted; drafting is off."""
-        if (not isinstance(choice, dict) or choice.keys() != {"repo", "file"}
-                or self.data.read()["preferences"].get("discover_hidden") is True):
-            raise ValueError("Choose a model from Discover again.")
-        row = self.discovery.community_row(choice["repo"], choice["file"], *self.discover_context())
-        if row is None or row["action"]["profile"] != name or profile.source != "Built-in" or not info["downloads"]:
-            raise ValueError("That Discover choice changed. Refresh Discover and choose the model again.")
-        source = download_info("model", row["id"], row["sha"], row["file"])
-        info["downloads"] = [source, *(d for d in info["downloads"] if d["kind"] in ("template", "sidecar", "adapter"))]
-        info["generated_fetch"] = f"# brilliance-fetch: {row['id']} {row['sha']} {row['file']}"
-        info["download_gib"] = None if row["bytes"] is None else round(row["bytes"] / 2**30, 2)
-        info["entries"][0]["detected"] = None
-        info["entries"][0]["detected_bytes"] = None
-        info["community"] = {"repo": row["id"], "file": row["file"], "bytes": row["bytes"], "parts": row["parts"],
-                             "profile": name, "title": info["title"]}
-        return "off"
-
     def estimate_running(self):
         # The caller holds self.lock. A timed-out launcher can still own a HIP child.
         if self.lingering_estimate and self.lingering_estimate.poll() is not None:
@@ -1294,10 +1159,11 @@ class Dashboard:
         return any(Path(item["path"]) == path for item in self.model_scan.catalog())
 
     def estimate(self, body):
+        self.require_engine()
         if not self.desktop or self.observe:
             raise ValueError("GPU memory estimates are available in managed Brilliance Desktop.")
         if body.keys() - {"profile", "model_path", "buses", "context", "parallel", "drafting", "generation",
-                          "plugin", "swa_kv"}:
+                          "provider", "plugin", "swa_kv"}:
             raise ValueError("GPU memory estimates take only local model and GPU settings.")
         name, profile, source, info, buses, context, parallel, drafting, _, _, _, swa_kv = self.launch_options(body)
         entry = info["entries"][0]
@@ -1310,9 +1176,9 @@ class Dashboard:
         scanned = not entry["detected"] or path != model_file(entry["detected"])
         if scanned:
             if not self.scanned_file(path):
-                raise ValueError("Use the detected file or choose a scanned model in My models to estimate GPU memory.")
+                raise ValueError("Use the detected file or choose a scanned model in Models → Installed to estimate GPU memory.")
             check_local_preset(path, entry["detected"])
-        plugin = plugin_choice(body, path, source)
+        plugin = plugin_choice(body, path, source, self.engine_root)
         if not buses or "," in buses:
             raise ValueError("Select one discrete PCI bus explicitly before estimating GPU memory.")
         bus = int(buses)
@@ -1335,8 +1201,24 @@ class Dashboard:
             with self.lock:
                 self.estimating = False
 
+    def model_arguments(self, config, path, buses, plugin, drafting):
+        """Apply the same model and device choices to estimate, switch check and launch."""
+        args = ["-Profile", str(config)]
+        if path:
+            args += ["-Model", str(path)]
+        if buses:
+            args += ["-Bus", buses]
+        if plugin:
+            args += ["-Plugin", plugin]
+        if drafting == "off":
+            args += ["-Draft", "off"]
+        if self.exe:
+            args += ["-Exe", str(self.exe)]
+        return args
+
     def run_estimate(self, name, profile, source, path, bus, context, parallel, drafting, generation, *,
                      scanned=False, plugin="", defaults=None, swa_kv=False):
+        self.require_engine()
         adapters = windows_adapters()
         with self.lock:
             self.adapters = adapters
@@ -1344,27 +1226,20 @@ class Dashboard:
         if len(match) != 1 or match[0]["integrated"]:
             raise ValueError("Select a detected discrete GPU with a unique PCI bus.")
         identity = file_identity(path)
-        settings = self.user / "settings.json"
+        # The manager reads its own settings, even when Desktop has a different user directory.
+        settings = user_dir(self.engine_root) / "settings.json"
         settings_identity = file_identity(settings) if settings.is_file() else None
         run = self.root / secrets.token_hex(8)
         run.mkdir(parents=True)
-        config = profile.path
-        if context is not None or parallel is not None or swa_kv:
-            config = run / profile.path.name
-            config.write_text(profile.tuned(source, context, parallel, swa_kv=swa_kv), encoding="utf-8")
-        args = ["-Profile", str(config), "-Model", str(path), "-Bus", str(bus), "-EstimateDir", str(run)]
-        if plugin:
-            args += ["-Plugin", plugin]
-        if drafting == "off":
-            args += ["-Draft", "off"]
-        if self.exe:
-            args += ["-Exe", str(self.exe)]
+        config = profile.launch_path(run, source, context, parallel, swa_kv)
+        args = self.model_arguments(config, path, str(bus), plugin, drafting)
+        args += ["-EstimateDir", str(run)]
         with (run / "launcher.log").open("wb") as log:
-            launcher = subprocess.Popen(self.serve_command(args), cwd=WIN,
+            launcher = subprocess.Popen(self.serve_command(args), cwd=self.engine_root,
                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                         env=self.serve_environment(name), creationflags=subprocess.CREATE_NO_WINDOW)
             try:
-                # Allow serve.ps1 its four minutes plus cooperative shutdown.
+                # Allow the estimate its four minutes plus cooperative shutdown.
                 returncode = launcher.wait(timeout=295)
             except subprocess.TimeoutExpired:
                 with self.lock:
@@ -1446,6 +1321,7 @@ class Dashboard:
         return {"generation": generation, "snapshot": snapshot}
 
     def review_download(self, options, folder=None, *, resolve_sizes=False):
+        self.require_engine()
         if self.closing:
             raise ValueError("Brilliance is closing.")
         name, _, source, info, buses, context, parallel, drafting, requested_port, api_enabled, api_source, swa_kv = options
@@ -1453,20 +1329,25 @@ class Dashboard:
             raise ValueError("This profile has no available automatic download.")
         if folder is not None and (not isinstance(folder, str) or not folder.strip()):
             raise ValueError("Enter an absolute local download folder.")
-        path = local_path(folder.strip()) if folder is not None else local_path(self.catalog.store_for(name), WIN)
+        path = (local_path(folder.strip()) if folder is not None
+                else local_path(self.catalog.store_for(name), self.require_engine()))
         existing = next((parent for parent in (path, *path.parents) if parent.exists()), None)
         if existing is None or not existing.is_dir():
             raise ValueError("Choose a folder on an available local drive.")
         free = shutil.disk_usage(existing).free
         destination = str(path)
         entry = info["entries"][0]
-        model = model_file(entry["detected"]) if entry["detected"] and not info.get("community") else None
+        model = model_file(entry["detected"]) if entry["detected"] else None
         primary = next(d for d in info["downloads"] if d["kind"] == "model")
         # A new model can already have a template or a sidecar beside its eventual path.
-        # A new download goes to the current name's folder of a renamed repository (repo_aliases).
-        model_folder = model.parent if model else path / repo_aliases.canonical(primary["repo"]) / Path(primary["file"] or "").parent
-        missing, resolved = companion_plan(source, info["downloads"], model_folder, path, WIN, drafting)
-        files = missing if model else [primary, *missing]
+        target = None if model else download_target(self.engine_root, path, primary, strict=True)
+        model_folder = model.parent if model else target.path.parent
+        missing, resolved = companion_plan(source, info["downloads"], model_folder, path, self.engine_root, drafting)
+        # Bind each destination to the review, including old repository names and release subfolders.
+        files = [] if model else [dict(primary, dest=str(target.dest))]
+        for item in missing:
+            dest = download_target(self.engine_root, path, item, strict=True).dest
+            files.append(dict(item, dest=str(dest)))
         if model:
             resolved["model"] = model
         # Bind file identity even when substitution would leave exactly the same download list.
@@ -1480,13 +1361,15 @@ class Dashboard:
         for transfer in files:
             if transfer.get("unavailable"):
                 raise ValueError(transfer["unavailable"])
-        proof = json.dumps([name, source, entry["id"], info["generated_fetch"], plan, identities, buses, context,
+        proof = json.dumps([name, source, entry["id"], info["generated_fetch"], info.get("verified_id"),
+                            info.get("download_choices"), plan, identities, buses, context,
                             parallel, drafting, requested_port, api_enabled, api_source, swa_kv])
         review = {"destination": destination, "free_bytes": free, "files": files,
                   "companions_only": bool(model and missing),
-                  "model_gib": None if model else info["download_gib"], "community": info.get("community"),
+                  "model_gib": None if model else info["download_gib"],
                   # The desktop default (user/models) is inside the portable folder: deleting it deletes the models.
-                  "inside_package": inside_folder(path, portable_root(WIN)),
+                  "inside_package": (inside_folder(path, portable_root(WIN))
+                                     or inside_folder(path, portable_root(self.engine_installation))),
                   "confirmation": hmac.digest(self.review_key, proof.encode(), "sha256").hex()}
         if not resolve_sizes:
             review["plan"] = plan  # internal, never sent by the review endpoint
@@ -1502,8 +1385,6 @@ class Dashboard:
 
     def download_sizes(self, sources, destination):
         # Use the fetcher's own file selection, including split containers and their checksums.
-        fetcher = next((p for p in (WIN / "libexec/brilliance/hfget.ps1", WIN / "libexec/hfget.ps1")
-                        if p.is_file()), None)
         known = {}
         files = []
         deadline = time.monotonic() + 15
@@ -1511,13 +1392,21 @@ class Dashboard:
             sizes = {}
             repo, revision = source["repo"], source["revision"]
             remaining = deadline - time.monotonic()
-            if fetcher and os.name == "nt" and remaining > 0:
-                args = [repo, str(destination / repo_aliases.canonical(repo)), revision]
-                if source["file"]:
-                    args.append(source["file"])
+            if os.name == "nt" and remaining > 0:
                 try:
-                    run = subprocess.run(self.powershell(fetcher, [*args, "-PlanJson"]), cwd=WIN,
+                    dest = source.get("dest") or str(download_target(self.engine_root, destination, source).dest)
+                    args = [repo, dest]
+                    # A leading dash in a revision or filename must never become a manager switch.
+                    if revision.startswith("-"):
+                        args.append("-Rev")
+                    args.append(revision)
+                    if source["file"]:
+                        if source["file"].startswith("-"):
+                            args.append("-Only")
+                        args.append(source["file"])
+                    run = subprocess.run(self.manage_command("hfget", [*args, "-PlanJson"]), cwd=self.engine_root,
                                          stdin=subprocess.DEVNULL, capture_output=True,
+                                         env=self.management_environment(),
                                          creationflags=subprocess.CREATE_NO_WINDOW,
                                          timeout=min(6, remaining), check=True)
                     line = next(line for line in run.stdout.splitlines() if line.startswith(b"hfget-json: "))
@@ -1534,6 +1423,7 @@ class Dashboard:
                 "unknown_sources": sum(item["bytes"] is None for item in files)}
 
     def check_switch(self, body):
+        self.require_engine()
         with self.lock:
             self.refresh()
             if (self.closing or not self.process or self.stage == "stopping"
@@ -1541,46 +1431,29 @@ class Dashboard:
                 raise ValueError("The running server changed. Review it before switching.")
             current_port = self.engine_port
         name, profile, source, info, buses, context, parallel, drafting, port, api, reference, swa_kv = self.launch_options(body)
-        if info.get("community"):
-            raise ValueError("Stop the running model to download and load a Discover model.")
         raw = body.get("model_path", "")
         if not isinstance(raw, str) or len(raw) > 1024 or body.get("confirmation") is not None:
             raise ValueError("Choose a local model file before switching.")
         path = model_file(raw.strip() or info["entries"][0]["detected"] or "")
         check_local_preset(path, info["entries"][0]["detected"])
-        plugin = plugin_choice(body, path, source)
+        plugin = plugin_choice(body, path, source, self.engine_root)
         if api:
             client_api_key(self.user, reference)
         if port != current_port:
             check_engine_port(port)
         self.root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=self.root) as scratch:
-            config = profile.path
-            if context is not None or parallel is not None or swa_kv:
-                config = Path(scratch) / profile.path.name
-                config.write_text(profile.tuned(source, context, parallel, swa_kv=swa_kv), encoding="utf-8")
-            args = ["-Profile", str(config), "-Model", str(path), "-Check", "-SwitchCheck", "-NoPrompt",
-                    "-Listen", LOOPBACK, "-Port", str(port), "-ApiKey", "off"]
-            if buses:
-                args += ["-Bus", buses]
-            if plugin:
-                args += ["-Plugin", plugin]
-            if drafting == "off":
-                args += ["-Draft", "off"]
-            if self.exe:
-                args += ["-Exe", str(self.exe)]
+            config = profile.launch_path(Path(scratch), source, context, parallel, swa_kv)
+            args = self.model_arguments(config, path, buses, plugin, drafting)
+            args += ["-Check", "-SwitchCheck", "-NoPrompt", "-Listen", LOOPBACK,
+                     "-Port", str(port), "-ApiKey", "off"]
             try:
-                checked = subprocess.run(self.serve_command(args), cwd=WIN,
+                checked = subprocess.run(self.serve_command(args), cwd=self.engine_root,
                                          stdin=subprocess.DEVNULL, capture_output=True, timeout=25,
                                          env=self.serve_environment(name), creationflags=subprocess.CREATE_NO_WINDOW)
             except subprocess.TimeoutExpired as error:
                 raise ValueError("The replacement profile check timed out.") from error
-        if re.search(rb"^serve: WARNING: .* is missing:", checked.stdout, re.M):
-            raise ValueError("The replacement profile is missing a drafter, sidecar, template or adapter file. "
-                             "Restore the file or turn off drafting for a missing drafter.")
-        if checked.returncode:
-            raise ValueError("The replacement profile failed validation. Check the selected GPUs and saved PCI "
-                             "buses, or run serve.ps1 -Check -SwitchCheck with the same options.")
+        validate_switch_result(checked.returncode, checked.stdout)
         memory = host_memory()
         if not memory:
             raise ValueError("Available host RAM could not be checked.")
@@ -1591,6 +1464,7 @@ class Dashboard:
                              "Free memory or stop the current model first.")
 
     def start(self, body, benchmark_options=None):
+        self.require_engine()
         if self.observe:
             raise ValueError("This dashboard is connected to an independently managed server.")
         options = benchmark_options if benchmark_options is not None else self.launch_options(body)
@@ -1602,8 +1476,6 @@ class Dashboard:
         path = path.strip()
         confirmation = body.get("confirmation")
         fetch = confirmation is not None
-        if info.get("community") and not fetch:
-            raise ValueError("Review the download of this Discover model first.")
         generated_fetch = info["generated_fetch"] if fetch else None
         if fetch:
             review = self.review_download(options, body.get("download_dir"))
@@ -1620,7 +1492,7 @@ class Dashboard:
             raise ValueError("Choose a local .rad file.")
         else:
             raise ValueError("Choose a local model file or download the profile’s model.")
-        plugin = plugin_choice(body, path or None, source)
+        plugin = plugin_choice(body, path or None, source, self.engine_root)
         engine_key = client_api_key(self.user, api_source) if api_enabled else secrets.token_urlsafe(32)
         with self.lock:
             self.refresh()
@@ -1636,42 +1508,30 @@ class Dashboard:
             self.root.mkdir(parents=True, exist_ok=True)
             run = self.root / secrets.token_hex(8)
             run.mkdir()
-            config = profile.path
-            if context is not None or parallel is not None or fetch or benchmark_options is not None or swa_kv:
-                config = run / profile.path.name
-                text = profile.tuned(source, context, parallel, swa_kv=swa_kv)
-                if generated_fetch:
-                    text = re.sub(r"^[ \t]*#[ \t]*brilliance-fetch[ \t]*:.*\n", "", text, flags=re.M)
-                    text = generated_fetch + "\n" + text
-                config.write_text(text, encoding="utf-8")
+            config = profile.launch_path(run, source, context, parallel, swa_kv,
+                                         snapshot=fetch or benchmark_options is not None,
+                                         generated_fetch=generated_fetch)
             launcher_log, engine_log = run / "launcher.log", run / "server.log"
-            args = ["-Profile", str(config), "-Listen", LOOPBACK, "-Port", str(requested_port),
-                    "-ApiKey", f"env:{KEY_NAME}", "-Background", "-NoPrompt", "-Log", str(engine_log)]
+            args = self.model_arguments(config, path, buses, plugin, drafting)
+            args += ["-Listen", LOOPBACK, "-Port", str(requested_port), "-ApiKey", f"env:{KEY_NAME}",
+                     "-Background", "-NoPrompt", "-Log", str(engine_log)]
             if fetch:
                 args += ["-Fetch", "-ModelDir", str(destination)]
-            if path:
-                args += ["-Model", str(path)]
-            if plugin:
-                args += ["-Plugin", plugin]
-            if buses:
-                args += ["-Bus", buses]
-            if drafting == "off":
-                args += ["-Draft", "off"]
-            if self.exe:
-                args += ["-Exe", str(self.exe)]
             if benchmark_options is None:
                 # The detected file needn't be remembered: it is found again. A chosen file is.
                 chosen = str(path) if path and not fetch and (not entry["detected"]
                                                               or model_file(entry["detected"]) != path) else ""
                 settings = {"buses": buses, "context": context, "parallel": parallel,
-                            "drafting": drafting if not info.get("community") else "default"}
+                            "drafting": drafting}
                 if swa_kv:
                     settings["swa_kv"] = True
                 self.data.remember_load({"profile": name, "path": chosen}, settings)
             self.profile_name = name
-            self.loaded_model_path = self.loaded_plugin = ""
+            self.loaded_model_path = self.loaded_plugin = self.loaded_provider = ""
             self.profile_model = entry["id"]
             self.profile_title = info["title"]
+            if info.get("stream_base"):
+                self.profile_title += " · Expert streaming"
             self.requested_buses = list(map(int, buses.split(","))) if buses else []
             self.engine_port = requested_port
             self.logs = (launcher_log, engine_log)
@@ -1711,13 +1571,12 @@ class Dashboard:
                 raise ValueError("Wait for the GPU memory estimate to finish before running BetterBench.")
             return self.benchmarks.enqueue(body)
 
-    def powershell(self, script, args):
-        shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        return [str(shell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                "-File", str(script), *args]
+    def manage_command(self, command, args):
+        return desktop_engine.management_command(self.require_engine(), command, args,
+                                                 source=self.engine_info["source"] == "source")
 
     def serve_command(self, args):
-        return self.powershell(WIN / "serve.ps1", args)
+        return self.manage_command("serve", args)
 
     def child_environment(self):
         env = os.environ.copy()
@@ -1733,7 +1592,6 @@ class Dashboard:
             cache = self.user / "cache"
             cache.mkdir(parents=True, exist_ok=True)
             env["AMD_COMGR_CACHE_DIR"] = str(cache / "comgr")
-            env["PSModuleAnalysisCachePath"] = str(cache / "powershell-module-analysis")
         return env
 
     def remember_store(self, name, destination):
@@ -1755,34 +1613,41 @@ class Dashboard:
             store_json(self.stores_file, data)
             self.catalog.stores = data["profiles"]
 
-    def serve_environment(self, name=None):
-        # These belong to one launch. An estimate never needs the local engine
-        # key or a previous launch's download gates or first-start destination.
-        env = self.child_environment()
-        for key in (KEY_NAME, "BRILLIANCE_FETCH_STATE", "BRILLIANCE_FETCH_GATE", "BRILLIANCE_FIRST_START_STATE"):
+    def management_environment(self, *, serve=False):
+        # Stop and size queries do not depend on a writable cache or valid model store.
+        env = self.child_environment() if serve else os.environ.copy()
+        env["BRILLIANCE_NO_UPDATE_CHECK"] = "1"
+        for key in (KEY_NAME, "BRILLIANCE_FETCH_STATE", "BRILLIANCE_FETCH_GATE", "BRILLIANCE_FIRST_START_STATE",
+                    "BRILLIANCE_DESKTOP_FETCH_PLAN"):
             env.pop(key, None)
-        env.pop("BRILLIANCE_DESKTOP_FETCH_PLAN", None)
+        return env
+
+    def serve_environment(self, name=None):
+        env = self.management_environment(serve=True)
         if self.desktop:
-            env["BRILLIANCE_HF_CACHE"] = str(local_path(self.catalog.store_for(name), WIN))
+            env["BRILLIANCE_HF_CACHE"] = str(local_path(self.catalog.store_for(name), self.engine_root))
             env["BRILLIANCE_DESKTOP_FETCH_PLAN"] = "offline"
         return env
 
     def launch(self, args, log, download=None, first_start=None, generation=None):
+        self.require_engine()
         try:
             with self.lock:
                 profile_name, key = self.profile_name, self.key
             env = self.serve_environment(profile_name)
             env[KEY_NAME] = key
             if first_start:
-                # serve.ps1 writes this start's first-start decision here (first_start_state reads it).
+                # The manager writes this start's first-start decision here (first_start_state reads it).
                 env["BRILLIANCE_FIRST_START_STATE"] = str(first_start)
             if download:
                 env.update(BRILLIANCE_FETCH_STATE=str(download.progress), BRILLIANCE_FETCH_GATE=str(download.gate),
                            BRILLIANCE_HF_CACHE=download.plan["destination"],
                            BRILLIANCE_DESKTOP_FETCH_PLAN=json.dumps(download.plan))
             with log.open("wb") as stream:
-                launched = subprocess.run(self.serve_command(args), cwd=WIN,
-                                          stdin=subprocess.DEVNULL, stdout=stream, stderr=stream,
+                # Background serve reserves stdout for the PID. Diagnostics (including
+                # download progress) go straight to disk and cannot supply a PID.
+                launched = subprocess.run(self.serve_command(args), cwd=self.engine_root,
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stream,
                                           env=env,
                                           creationflags=subprocess.CREATE_NO_WINDOW)
             if download and launched.returncode == 130:
@@ -1791,16 +1656,17 @@ class Dashboard:
                         self.stage = "idle"
                         self.message = "Download cancelled. Start another download review to resume the partial files."
                         return
-            pid = next((line.strip() for line in reversed(tail(log).splitlines())
-                        if re.fullmatch(r"[0-9]+", line.strip())), None)
-            if launched.returncode or pid is None:
+            if launched.returncode:
+                raise OSError(f"The launcher exited with code {launched.returncode}. See the startup log.")
+            pid = launched.stdout.strip()
+            if not re.fullmatch(rb"[1-9][0-9]{0,9}", pid) or int(pid) > 0xffffffff:
                 raise OSError("The launcher did not report a running server. See the startup log.")
             process = EngineProcess(int(pid))
             warning = ""
             if download:
                 try:
                     self.remember_store(profile_name, download.plan["destination"])
-                except (OSError, ValueError):
+                except (OSError, ValueError, RecursionError):
                     warning = " Could not save the download folder for the next launch."
             identity = launch_identity(log, process.pid, generation)
             with self.lock:
@@ -1809,7 +1675,7 @@ class Dashboard:
                     if download:
                         self.begin_engine_load()
                         self.completed_download = generation
-                    self.loaded_model_path, self.loaded_plugin = identity
+                    self.loaded_model_path, self.loaded_plugin, self.loaded_provider = identity
                 self.stage = "starting"
                 self.message = "Waiting for the model to finish loading." + warning
         except (OSError, ValueError) as error:
@@ -1833,13 +1699,15 @@ class Dashboard:
     def cancel_download(self):
         with self.lock:
             if not self.download or not self.download.cancel():
-                raise ValueError("There is no download to cancel. If a model is starting, use Stop model once it starts.")
+                raise ValueError("There is no download to cancel. If a model is starting, use Stop once it starts.")
             self.message = "Cancelling the download. Partial files will be kept."
 
-    def invalidate_local_chat(self):
-        with self.chat.lock:
-            if self.chat.current and self.chat.current.local:
-                self.chat.current.invalidate_engine()
+    def retire_chat(self):
+        # A stale client still holds this engine's key. Cleanup must never skip the server drain.
+        try:
+            self.chat.shutdown()
+        except OSError:
+            print("Could not finish closing the local chat client.", file=sys.stderr)
 
     def stop(self, expected_generation=None):
         with self.lock:
@@ -1854,7 +1722,7 @@ class Dashboard:
             self.stop_started = time.monotonic()
             self.stop_waiting = False
             self.advance_engine_generation()
-            self.invalidate_local_chat()
+            self.retire_chat()
             self.message = "Stopping the model after active requests finish."
             self.worker = threading.Thread(target=self.drain, args=(self.process,))
             self.worker.start()
@@ -1882,10 +1750,23 @@ class Dashboard:
             raise ValueError("The browser did not open. Use the loopback monitor address shown in Desktop.")
         return {"ok": True}
 
-    def drain(self, process, closing=False):
-        """Stop the engine with one Ctrl-Break (stop-server.ps1) and wait for it to exit.
+    def still_draining(self, process):
+        if process.running():
+            return True
+        if not self.check_ranks:
+            return False
+        # The manager can time out on the supervisor OR report that it exited with
+        # ranks still alive. Keep the supervisor handle and only observe its children.
+        try:
+            return any(parent == process.pid and name.lower() == "radiance.exe"
+                       for _, parent, name in processes.snapshot())
+        except OSError:
+            return True  # No proof that the cards have been released. Try again next poll.
 
-        stop-server.ps1 exits 3 when the engine is still running after its wait: the Ctrl-Break was sent
+    def drain(self, process, closing=False):
+        """Stop the engine with one Ctrl-Break and wait for it to exit.
+
+        The manager exits 3 when the engine is still running after its wait: the Ctrl-Break was sent
         and the engine is still draining. The stage then stays "stopping" and this keeps waiting, with no
         second Ctrl-Break (the default handler would end the engine in the middle of its teardown) and no
         force option. Stop can be retried only when no Ctrl-Break reached the engine. On close
@@ -1898,47 +1779,54 @@ class Dashboard:
                 args = ["-ProcessId", str(process.pid)]
                 if self.exe:
                     args += ["-Exe", str(self.exe)]
-                result = subprocess.run(self.powershell(WIN / "tools/stop-server.ps1", args), cwd=WIN,
+                result = subprocess.run(self.manage_command("stop", args),
+                                        cwd=self.engine_root,
+                                        env=self.management_environment(),
                                         stdin=subprocess.DEVNULL, capture_output=True,
                                         creationflags=subprocess.CREATE_NO_WINDOW)
-                if result.returncode in (0, 3):
+                # The manager flushes this acknowledgement before polling. A later
+                # snapshot error can therefore exit 1 even though the signal was sent.
+                sent = f"stop: Ctrl-Break to {process.pid}'s console (".encode("ascii")
+                if result.returncode in (0, 3) or any(line.startswith(sent) for line in result.stdout.splitlines()):
                     with self.lock:
                         self.break_sent = process
+                        self.check_ranks = result.returncode != 0
                 if result.returncode:
-                    if result.returncode != 3:
+                    if self.break_sent is not process:
                         error = "The server did not stop. See the server log. You can retry Stop."
                     if self.logs:
                         with self.logs[0].open("ab") as log:
                             log.write(b"\n" + result.stdout + result.stderr)
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 error = f"Could not stop the server: {exc}"
         elif closing:
             deadline = time.monotonic() + STOP_WAIT_S
-            while process.running() and time.monotonic() < deadline:
+            while self.still_draining(process) and time.monotonic() < deadline:
                 time.sleep(0.25)
-        if self.break_sent is process and process.running() and not closing:
+        if self.break_sent is process and not closing and self.still_draining(process):
             with self.lock:
                 if self.process is process:
                     self.stop_waiting = True
                     self.message = STILL_STOPPING
-            while process.running() and not self.closing:
+            while not self.closing and self.still_draining(process):
                 time.sleep(STOP_POLL_S)
         with self.lock:
             if self.process is process:
-                if process.running() and self.break_sent is process:
+                if not self.still_draining(process):
+                    self.finish_stop(process)
+                elif self.break_sent is process:
                     self.stage = "stopping"
                     self.stop_waiting = True
                     self.message = STILL_STOPPING
-                elif process.running():
+                else:
                     self.stage = "starting"
                     self.message = error or "The server is still stopping."
-                else:
-                    self.finish_stop(process)
 
     def finish_stop(self, process):
         process.close()
         self.process = None
         self.break_sent = None
+        self.check_ranks = False
         self.stop_waiting = False
         self.stop_started = None
         self.stage = "idle"
@@ -1947,22 +1835,22 @@ class Dashboard:
     def refresh(self):
         # A stop whose waiting thread has ended (a close that gave up and was then resumed) finishes here.
         if (self.process and self.stage == "stopping" and self.break_sent is self.process
-                and not (self.worker and self.worker.is_alive()) and not self.process.running()):
+                and not (self.worker and self.worker.is_alive()) and not self.still_draining(self.process)):
             self.finish_stop(self.process)
             return
         if self.process and self.stage != "stopping" and not self.process.running():
             self.process.close()
             self.process = None
             self.advance_engine_generation()
-            self.invalidate_local_chat()
+            self.retire_chat()
             self.stage = "failed"
             self.message = "The server exited. See the server log."
 
-    def connection(self, timeout=2):
-        return http.client.HTTPConnection(LOOPBACK, self.engine_port, timeout=timeout)
-
     @staticmethod
     def headers(key):
+        # Observe mode can inherit a malformed key. HTTP header errors can echo its value.
+        if key and not re.fullmatch(r"[!-~]{1,4096}", key):
+            raise PermissionError("Check the local server API key in " + KEY_NAME + ".")
         return {"Authorization": f"Bearer {key}"} if key else {}
 
     def read_engine(self, path, key, port):
@@ -1980,7 +1868,7 @@ class Dashboard:
                 if isinstance(value, dict) and (path != "/v1/models" or isinstance(value.get("data"), list)):
                     return value
             if path == "/v1/models":
-                raise ValueError(f"The server returned an invalid model list (HTTP {response.status}).")
+                raise InvalidModelList(f"The server returned an invalid model list (HTTP {response.status}).")
         except PermissionError:
             raise
         except (OSError, http.client.HTTPException) as error:
@@ -2012,57 +1900,7 @@ class Dashboard:
         caps = card.get("capabilities")
         if not isinstance(caps, dict) or caps.get("chat") is not True:
             return []
-        return [kind for kind in ("image", "video", "audio") if caps.get(kind) is True]
-
-    def chat_session(self, model, workspace=None, saved=None, provider_selection=None, *, local_engine=None,
-                     mode=CHAT_MODE, source=None):
-        record = self.chat.saved(saved) if saved is not None else None
-        choosing = bool(record and record.get("needs_provider") is True)
-        if local_engine is not None:
-            provider = LOCAL_PROVIDER
-        elif record and not choosing:
-            model, workspace = record["model"], record["workspace"]
-            provider = LOCAL_PROVIDER if record.get("local", True) else record["provider"]
-        else:
-            defaults = self.chat.settings.provider_defaults() if self.chat.command else {
-                "local": True, "provider": LOCAL_PROVIDER,
-            }
-            provider = defaults.get("provider")
-            if not isinstance(provider, str) or not provider.strip() or defaults.get("local") is not (provider == LOCAL_PROVIDER):
-                raise GooseError("Goose did not confirm the default provider. Review Goose settings.")
-            requested = provider_selection if isinstance(provider_selection, dict) else {}
-            if choosing:
-                model = requested.get("model") if defaults["local"] else defaults["model"]
-                if (not model or requested.get("local") is not defaults["local"]
-                        or requested.get("provider") != provider or requested.get("model") != model):
-                    raise GooseError("Choose and confirm a provider and model before continuing this imported chat.")
-                workspace = None
-            elif (requested.get("provider") != provider or requested.get("local") is not defaults["local"]
-                  or requested.get("model") != model or (not defaults["local"] and defaults.get("model") != model)):
-                raise GooseError("The default provider or model changed. Review Goose settings before sending.")
-        if not isinstance(model, str) or not model or len(model) > 1024:
-            raise ValueError("Choose a loaded model or configure a Goose provider and model.")
-        folder = working_folder(workspace)
-        selection = Selection(provider, model)
-        relay = self.model_routes.relay()
-        if local_engine is not None and relay.generation != local_engine:
-            raise GooseError("The running model changed. Open the current model.")
-        if record and not choosing and selection.local and model not in relay.models:
-            media = ()
-        else:
-            media = self.model_routes.target(selection, relay)
-        if choosing and record.get("locator"):
-            validate_transition(record["messages"], selection, media, confirmed=True, old=selection)
-        context = relay.capabilities(model).get("context") if selection.local else None
-        with self.lock:
-            self.refresh()
-            if self.closing or (selection.local and relay.generation != self.generation):
-                raise ValueError("The server or Brilliance Desktop changed. Try again.")
-            first_send = not record and isinstance(provider_selection, dict) and provider_selection.get("if_empty") is True
-            return self.chat.bind(model, relay.key if selection.local else "", context, folder, record,
-                                  local=selection.local, provider=provider, vision="image" in media, media=media,
-                                  engine_generation=relay.generation if selection.local else None, relay=relay,
-                                  if_empty=local_engine is not None or first_send, mode=mode, source=source)
+        return ["image"] if caps.get("image") is True else []
 
     def cached_adapters(self, *, catalog=False):
         # Share the first probe with status. Subsequent catalog refreshes
@@ -2135,14 +1973,13 @@ class Dashboard:
             stage = self.stage
             generation, key, port = self.generation, self.key, self.engine_port
             profile_model = self.profile_model
-            with self.chat.lock:
-                bound = self.chat.current
         models = None
         engine_version = None
         info = None
         fleet = {}
         failure = ""
         failed_stage = ""
+        waiting_for_port = False
         if self.observe or (running and stage != "stopping"):
             try:
                 models = self.read_engine("/v1/models", key, port)
@@ -2150,6 +1987,7 @@ class Dashboard:
                 failed_stage, failure = "unauthorized", str(error)
             except ValueError as error:
                 failed_stage, failure = "unavailable", str(error)
+                waiting_for_port = not isinstance(error, InvalidModelList)
             if models is not None:
                 try:
                     fleet = self.read_engine("/admin/fleet", key, port) or {}
@@ -2170,6 +2008,7 @@ class Dashboard:
                         engine_version = local.get("version") if isinstance(local, dict) else version.get("version")
                     except (PermissionError, ValueError):
                         pass
+        engine_version = release_version(engine_version) or release_version(self.engine_info.get("version"))
         with self.lock:
             self.refresh()
             running = self.process is not None
@@ -2181,10 +2020,6 @@ class Dashboard:
             model_cards = self.model_cards(models)
             ids = self.available_ids(model_cards)
             chat_ids = self.chat_ids(model_cards)
-            if model_cards is not None and bound and bound.local and bound.model not in chat_ids:
-                with self.chat.lock:
-                    if self.chat.current is bound:
-                        bound.invalidate_engine()
             download = self.download
             if download and not download.cancelled and not download.can_cancel():
                 self.begin_engine_load()
@@ -2196,20 +2031,33 @@ class Dashboard:
             launch_settings = None if self.observe else self.launch_settings
             loaded_model_path = self.loaded_model_path
             loaded_plugin = self.loaded_plugin
+            loaded_provider = self.loaded_provider
         ready = bool(ids)
-        first_start, first_start_said = self.first_start_progress(logs, ready, generation)
+        profile_ready = ready and (not profile_model or profile_model in ids)
+        first_start, first_start_said = self.first_start_progress(logs, profile_ready, generation)
         with self.lock:
             if ready and generation == self.generation:
                 self.ready_generation = generation
             ever_ready = self.ready_generation == generation
             started = self.launch_started
             stop_started, stop_waiting = self.stop_started, self.stop_waiting
+        # Managed mode owns its startup log; observe mode streams a server we did not start.
+        log_path = str(logs[-1]) if (not self.observe and logs) else None
+        log_truncated = False
+        if log_path:
+            for path in logs:
+                try:
+                    if path.stat().st_size > LOG_TAIL_LIMIT:
+                        log_truncated = True
+                        break
+                except OSError:
+                    continue
         if stage in ("starting", "observing"):
             if ready:
                 stage = "ready"
                 if message == "Waiting for the model to finish loading.":
                     message = ""
-            elif failure and failed_stage == "unavailable" and running and stage == "starting" and not ever_ready:
+            elif failure and waiting_for_port and running and stage == "starting" and not ever_ready:
                 # The process is alive and hasn't opened its port yet: a normal part of a load, not an error.
                 stage, message = "loading", "Starting the model. Chat opens when it is ready."
             elif failure:
@@ -2233,7 +2081,12 @@ class Dashboard:
                 "card", "name", "bdf", "integrated", "vram_bytes", "free_bytes", "power_w", "temp_c",
                 "busy") if key in card})
         recent, cause = self.recent_logs(logs, key, generation, stage == "failed")
-        client_api = {"base_url": f"http://{LOOPBACK}:{port}/v1", "model": ids[0]} if api_enabled and running and ready else None
+        streaming = []
+        if include_log and logs and logs[-1].name == "server.log":
+            streaming = expert_log_summary(logs[-1], key)
+        client_api = None
+        if api_enabled and running and profile_ready:
+            client_api = {"base_url": f"http://{LOOPBACK}:{port}/v1", "model": profile_model or ids[0]}
         progress = download.snapshot() if download and stage == "downloading" else None
         if progress and not progress["can_cancel"] and not progress["cancelling"]:
             stage, message, progress = "launching", "Starting the model.", None
@@ -2259,7 +2112,7 @@ class Dashboard:
                 if isinstance(notice, str) and notice:
                     message = f"{message} {notice}".strip()
             active = {"profile": profile, "model": active_id, "title": profile_title or active_id,
-                      "model_path": loaded_model_path, "plugin": loaded_plugin,
+                      "model_path": loaded_model_path, "plugin": loaded_plugin, "provider": loaded_provider,
                       "requested_buses": requested_buses, "port": port, "limits": limits,
                       "launch_settings": launch_settings,
                       "devices": devices, "model_vram": footprint,
@@ -2281,13 +2134,19 @@ class Dashboard:
                 "stop_waiting": stop_waiting and stage == "stopping",
                 "cause": cause,
                 "adapters": adapters,
-                "can_start": not self.closing and not self.observe and not running and not estimating and stage in ("idle", "failed"),
+                "can_start": (not self.closing and not self.observe and self.engine_root is not None
+                              and not running and not estimating and stage in ("idle", "failed")),
+                "engine": dict(self.engine_info),
                 "can_stop": running and stage != "stopping", "ready": ready, "engine_port": port,
                 "models": ids, "chat_models": chat_ids,
                 "attachment_models": {name: self.media_inputs(model_cards[name]) for name in ids},
                 "memory": host_memory(), "cards": cards, "has_log": bool(recent), "log": recent if include_log else "",
+                "expert_streaming": streaming,
                 "memory_reading": self.catalog.budget_state(),
-                "engine_version": engine_version if isinstance(engine_version, str) else None}
+                "desktop_version": self.desktop_version,
+                "engine_version": engine_version,
+                "log_path": log_path,
+                "log_truncated": log_truncated}
 
     def first_start_progress(self, logs, ready, generation):
         """The current load's first-start decision (the launcher's, first_start_state) and whether its engine
@@ -2319,22 +2178,63 @@ class Dashboard:
                 self.first_start_recorded = record = True
             said = self.first_start_said
         if record:
-            record_first_start(state, self.user)
+            # A separately selected Server checks its own marker on the next launch.
+            # Derive its location from the validated root, never from the report.
+            user = user_dir(self.engine_root) if self.engine_info["source"] == "selected" else self.user
+            record_first_start(state, user)
         return state, said
 
-    def chat_action(self, body, action):
+    def send_chat(self, body):
+        if body.keys() - {"message", "images", "mode", "workspace"}:
+            raise ValueError("Unexpected chat option.")
+        images = image_urls(body.get("images", []))
+        message = body.get("message", "")
+        if (not isinstance(message, str) or not (message.strip() or images)
+                or len(message.encode("utf-8")) > MAX_BODY or "\0" in message):
+            raise ValueError("Enter a message of up to 1 MiB or attach an image.")
+        mode = body.get("mode", "chat")
+        if mode not in ("chat", "agent"):
+            raise ValueError("Choose Chat or Agent.")
+        # Let the worker inspect the original path so a junction cannot disappear in resolve().
+        workspace = body.get("workspace", "")
+        if not isinstance(workspace, str) or len(workspace) > 1024:
+            raise ValueError("Choose a local workspace folder.")
+        with self.lock:
+            self.refresh()
+            if self.closing or self.stage == "stopping" or not (self.process or self.observe):
+                raise ValueError("Start a local chat model first.")
+            generation, key, port = self.generation, self.key, self.engine_port
+            revision = self.chat_revision
+            model = self.profile_model
+
+        # Query only the active loopback engine. Never accept connection details from the browser.
+        cards = self.model_cards(self.read_engine("/v1/models", key, port))
+        chat_ids = self.chat_ids(cards)
+        if self.observe and chat_ids:
+            model = chat_ids[0]
+        if model not in chat_ids:
+            raise ValueError("Wait for a local chat model to be ready.")
+        if images and "image" not in self.media_inputs(cards[model]):
+            raise ValueError("The loaded model does not accept images.")
+        with self.lock:
+            self.refresh()
+            if self.closing or generation != self.generation or revision != self.chat_revision:
+                raise ValueError("The server or chat changed. Review the conversation before sending.")
+            self.chat.start(message=message, base_url=f"http://{LOOPBACK}:{port}/v1", api_key=key,
+                            model=model, images=images, mode=mode, workspace=workspace,
+                            max_model_len=cards[model].get("max_model_len"),
+                            accepts_images="image" in self.media_inputs(cards[model]))
+            self.chat_revision += 1
+
+    def stop_chat(self, *, reset=False):
         with self.lock:
             if self.closing:
                 raise ValueError("Brilliance is closing.")
-            self.refresh()
-            with self.chat.lock:
-                active = self.chat.current
-                if active and active.local and active.engine_generation != self.generation:
-                    active.invalidate_engine()
-            if action == "delete":
-                self.chat.delete(body.get("id"))
-                return None
-        return self.chat.action(body, action)
+            self.chat_revision += 1
+            if reset:
+                self.chat.reset()
+            else:
+                self.chat.stop()
 
     def start_drain(self):
         with self.lock:
@@ -2344,15 +2244,15 @@ class Dashboard:
             if self.estimate_running():
                 print("GPU memory estimation is still stopping. Close again after it finishes.", file=sys.stderr)
                 return False
+            try:
+                cancelling = self.download and self.download.cancel()
+            except OSError as error:
+                print(f"Could not cancel the download. Close again to retry. {error}", file=sys.stderr)
+                return False
             self.closing = True
             self.advance_engine_generation()
             worker = self.worker
-            cancelling = self.download and self.download.cancel()
-        if self.scheduler and (not self.scheduler.drain() or not self.scheduler.stop()):
-            print("The recipe scheduler is still draining. Close again after it finishes.", file=sys.stderr)
-            return False
-        self.recipe_runs.shutdown()
-        self.chat.shutdown()
+        self.retire_chat()
         if worker:
             worker.join(timeout=10 if cancelling else None)
             if worker.is_alive():
@@ -2375,24 +2275,33 @@ class Dashboard:
                 return False
         return True
 
-    def resume_after_failed_update(self):
-        with self.lock, self.chat.lock:
-            self.recipe_runs.closed = False
-            self.chat.composer.closed = False
+    def resume_after_failed_close(self):
+        """Allow interaction again when shutdown did not finish."""
+        with self.lock:
             self.closing = False
-        if self.scheduler:
-            self.scheduler.resume_after_drain()
 
     def shutdown(self):
         with self.lifecycle:
             return self.start_drain()
 
 
-def tail(path):
+def expert_log_summary(server, key):
+    # Only while showing the log. Read beyond the normal short tail to include
+    # startup, but bound work even when a server has logged for days.
+    def read(path):
+        if path.is_symlink():
+            return ""
+        text = tail(path, 256 * 1024)
+        return text.replace(key, "[redacted]") if key else text
+
+    return processes.expert_streaming(read(server), lambda rank: read(server.with_name(f"server.rank{rank}.log")))
+
+
+def tail(path, limit=LOG_TAIL_LIMIT):
     try:
         with path.open("rb") as stream:
-            stream.seek(max(0, path.stat().st_size - 10_000))
-            return stream.read(10_000).decode("utf-8", "replace").strip()
+            stream.seek(max(0, path.stat().st_size - limit))
+            return stream.read(limit).decode("utf-8", "replace").strip()
     except OSError:
         return ""
 
@@ -2404,56 +2313,6 @@ class Server(ThreadingHTTPServer):
     def __init__(self, port, dashboard=None):
         super().__init__((LOOPBACK, port), Handler)
         self.dashboard = dashboard
-
-    def reopen(self):
-        desktop_report("REOPEN")
-        self.shutdown()
-
-
-SANDBOX_SHORT_CONTEXT = 16_384
-_logged_max_tokens = []
-
-
-def log_max_tokens(body):
-    """Record the reply cap Goose asks for (the value only) once per distinct value."""
-    value = next((body[key] for key in ("max_completion_tokens", "max_tokens") if key in body), None)
-    shown = value if isinstance(value, int) and not isinstance(value, bool) else (
-        "none" if value is None else "invalid")
-    if shown not in _logged_max_tokens:
-        _logged_max_tokens.append(shown)
-        print(f"Goose request max_tokens: {shown}", file=sys.stderr, flush=True)
-
-
-def context_overflow(raw):
-    """Turn the engine's context_length_exceeded body into plain text for the Sandbox.
-
-    The engine's phrase "maximum context length is N tokens" stays in the message, and the code stays
-    beside it, because agents (Goose included) detect an overflow by them to compact their history. No <, >
-    or &: Goose HTML-escapes the error text it shows."""
-    try:
-        error = json.loads(raw).get("error")
-    except (ValueError, AttributeError):
-        return None
-    if not isinstance(error, dict) or error.get("code") != "context_length_exceeded":
-        return None
-    n_ctx = error.get("n_ctx")
-    n_prompt = error.get("n_prompt_tokens")
-    if not isinstance(n_ctx, int) or isinstance(n_ctx, bool) or n_ctx <= 0:
-        return None
-    need = f" This request needs {n_prompt:,} tokens." if isinstance(n_prompt, int) and n_prompt > 0 else ""
-    if n_ctx < SANDBOX_SHORT_CONTEXT:
-        advice = (" Sandbox uses about 6K tokens in Chat or 9K in Agent mode before your first message. Open Local Models, then Context,"
-                  " set Context tokens to 16,384 or more and load the model again.")
-    else:
-        advice = (" Start a new chat, or open Local Models, then Context, raise Context tokens and load the model"
-                  " again.")
-    message = (f"This model is loaded with {n_ctx:,} tokens of context (maximum context length is"
-               f" {n_ctx} tokens).{need}{advice}")
-    result = {"message": message, "type": "invalid_request_error", "code": "context_length_exceeded",
-              "n_ctx": n_ctx}
-    if isinstance(n_prompt, int):
-        result["n_prompt_tokens"] = n_prompt
-    return result
 
 
 def desktop_report(line):
@@ -2473,6 +2332,7 @@ def desktop_control(server, commands, report):
             if server.dashboard.shutdown():
                 server.shutdown()
                 return
+            server.dashboard.resume_after_failed_close()
             report("BENCHMARK_RUNNING" if server.dashboard.benchmarks.local_running() else "DRAIN_FAILED")
     if server.dashboard.shutdown():
         server.shutdown()
@@ -2527,15 +2387,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self):
         try:
-            relay = self.server.dashboard.scheduler_relay
-            if relay and self.path == SCHEDULER_RADIANCE_PATH and self.command == "POST":
-                relay.forward(self)
-                return
-            if ((self.path == PROVIDER_COMPLETIONS and self.command == "POST")
-                    or (self.path == PROVIDER_ROOT + "/models" and self.command == "GET")):
-                self.provider()
-                return
-            if not self.allowed(self.path not in self.server.dashboard.assets):
+            if not self.allowed(self.path not in ASSETS):
                 self.json(403, {"error": "Open the dashboard on its local address."})
                 return
             self.route()
@@ -2546,135 +2398,26 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as error:
             self.json(500, {"error": str(error)})
 
-    def provider(self):
-        """Give Goose inference access; never pass the engine credential to its tools."""
-        app = self.server.dashboard
-        auth = self.headers.get("Authorization", "")
-        token = auth.removeprefix("Bearer ")
-        session = app.chat.provider_session(token, app.generation) if self.allowed(False) and auth != token else None
-        if not session:
-            self.json(403, {"error": {"message": "Goose session is no longer active."}})
-            return
-        if self.command == "GET":
-            model = {"id": session.model, "object": "model", "owned_by": "radiance"}
-            if session.context:
-                model["meta"] = {"n_ctx": session.context}
-            self.json(200, {"object": "list", "data": [model]})
-            return
-        body = self.read_body(64 * MAX_BODY)
-        if body.get("model") != session.model:
-            self.json(400, {"error": {"message": "Goose requested a different model. Start a new chat."}})
-            return
-        messages = body.get("messages")
-        if not isinstance(messages, list):
-            self.json(400, {"error": {"message": "Goose sent an invalid message list."}})
-            return
-        try:
-            with app.chat.lock:
-                if app.chat.provider_session(token, app.generation) is not session or not session.inference_active():
-                    raise GooseError("The Goose turn has ended.")
-                session.forward_attachments(messages)
-        except GooseError as error:
-            self.json(422, {"error": {"message": str(error)}})
-            return
-        log_max_tokens(body)
-        if body.get("stream") and isinstance(body.get("stream_options", {}), dict):
-            body["stream_options"] = {**body.get("stream_options", {}), "include_usage": True}
-        payload = json.dumps(body).encode()
-        if len(payload) > 64 * MAX_BODY:
-            self.json(413, {"error": {"message": "The conversation exceeds the request size limit. Start a new chat."}})
-            return
-        conn = app.connection(timeout=600)
-        started = False
-        registered = False
-        try:
-            conn.connect()
-            upstream = conn.sock
-
-            def disconnect():
-                try:
-                    upstream.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-
-            with app.chat.lock:
-                if app.chat.provider_session(token, app.generation) is session and session.inference_active():
-                    session.connections.add(disconnect)
-                    registered = True
-            if not registered:
-                self.json(409, {"error": {"message": "The Goose turn has ended."}})
-                return
-            headers = {**app.headers(session.engine_key), "Content-Type": "application/json"}
-            conn.request("POST", "/v1/chat/completions", payload, headers)
-            with conn.getresponse() as response:
-                if response.status != 200:
-                    # A server's diagnostics can echo request inputs.
-                    if any(next(media_urls(message, kind), None) for message in messages
-                           for kind in ("image", "audio", "video")):
-                        detail = "The model rejected a request containing media. Check the attachment format and size."
-                    else:
-                        raw = response.read(8_192).decode("utf-8", "replace")
-                        overflow = context_overflow(raw)
-                        if overflow:
-                            self.json(response.status, {"error": overflow})
-                            return
-                        detail = session.cleaned(raw, 1_024)
-                    self.json(response.status, {"error": {"message": f"Server HTTP {response.status}. {detail}"}})
-                    return
-                self.respond(200, None, response.getheader("Content-Type") or "application/json")
-                started = True
-                metrics = CompletionMetrics(bool(body.get("stream")))
-                last_metrics = None
-                while chunk := response.read1(16_384):
-                    metrics.feed(chunk)
-                    if metrics.latest is not last_metrics:
-                        last_metrics = metrics.latest
-                        session.record_metrics(last_metrics)
-                    self.wfile.write(chunk)
-                if not metrics.stream:
-                    metrics.read(metrics.buffer)
-                    if metrics.latest:
-                        session.record_metrics(metrics.latest)
-        except (OSError, http.client.HTTPException):
-            if not started:
-                self.json(502, {"error": {"message": "The server disconnected during the Goose request."}})
-        finally:
-            conn.close()
-            if registered:
-                with app.chat.lock:
-                    session.connections.discard(disconnect)
-
     def route(self):
         path = urlsplit(self.path)
         app = self.server.dashboard
-        feature = app.feature_routes.get((self.command, path.path))
-        if feature:
-            handler, body_limit = feature
-            body = self.read_body(body_limit) if self.command == "POST" else {}
-            self.json(200, handler(parse_qs(path.query), body))
-            return
         if self.command == "GET":
-            if self.path in app.assets:
-                name, media = app.assets[self.path]
+            if self.path in ASSETS:
+                name, media = ASSETS[self.path]
                 self.respond(200, (HERE / name).read_bytes(), f"{media}; charset=utf-8")
                 return
             if path.path == "/api/catalog":
                 self.json(200, app.catalog_view())
                 return
-            if path.path == "/api/discover":
-                self.json(200, app.discover())
+            if path.path == "/api/scan-roots":
+                # Scoped for the Scan folders dialog: known roots only, no adapter or catalog probe.
+                self.json(200, {"roots": [str(root) for root in app.catalog.roots()]})
+                return
+            if path.path == "/api/verified-models":
+                self.json(200, verified_models.catalog(app.engine_root))
                 return
             if path.path == "/api/model-scan":
                 self.json(200, app.model_scan.snapshot())
-                return
-            if path.path == "/api/goose/defaults":
-                self.json(200, app.chat.settings.provider_defaults())
-                return
-            if path.path == "/api/goose/settings":
-                workspace = app.goose_workspace()
-                provider = parse_qs(path.query).get("provider", [""])[0]
-                settings = app.chat.settings.snapshot(provider, workspace)
-                self.json(200, settings)
                 return
             if path.path == "/api/browse":
                 self.json(200, browse(parse_qs(path.query).get("folder", [""])[0]))
@@ -2685,7 +2428,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = {"path": str(file), "bytes": file.stat().st_size}
                 if "preset" in query:
                     if not app.scanned_file(file):
-                        raise ValueError("This file is no longer in My models. Scan again.")
+                        raise ValueError("This file is no longer in Models → Installed. Scan again.")
                     # Only the file and the profile text are used here: no wait for the machine reading.
                     _, source, info = app.profile_details(query["preset"][0], app.catalog.read_budget()[0])
                     check_local_preset(file, info["entries"][0]["detected"])
@@ -2694,21 +2437,22 @@ class Handler(BaseHTTPRequestHandler):
                     if "preset" not in query or name != query["preset"][0]:
                         _, source, info = app.profile_details(name, app.catalog.read_budget()[0])
                         check_local_preset(file, info["entries"][0]["detected"])
-                    result["plugins"] = model_plugins.describe(file, source, WIN)
+                    result["plugins"] = (model_plugins.describe(file, source, app.engine_root)
+                                          if app.engine_root else {})
                 self.json(200, result)
                 return
             if path.path == "/api/working-folder":
                 folder = working_folder(parse_qs(path.query).get("path", [""])[0])
                 self.json(200, {"path": str(folder) if folder else ""})
                 return
+            if path.path == "/api/engine/selection":
+                self.json(200, {"engine": app.engine_info, "restart_required": True})
+                return
             if path.path == "/api/status":
                 self.json(200, app.status(include_log=self.headers.get("X-Brilliance-Log") != "omit"))
                 return
-            if path.path == "/api/update":
-                self.json(200, app.updates.snapshot())
-                return
             if path.path == "/api/preferences":
-                install = app.updates.root
+                install = portable_root(WIN)
                 instructions = install / WELCOME_DOCUMENTS["/api/guide/agent"][0]
                 if not instructions.is_file():
                     instructions = welcome_document("/api/guide/agent")
@@ -2741,27 +2485,19 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, stream, "application/octet-stream", filename)
                 return
             if path.path == "/api/chat":
-                since = parse_qs(path.query).get("since", [None])[0]
-                snapshot = app.chat.snapshot(since)
-                if snapshot is None:
-                    self.respond(204, b"")
-                else:
-                    self.json(200, snapshot)
+                self.json(200, app.chat.snapshot())
                 return
-            if path.path == "/api/chat/history":
-                chat_id = parse_qs(path.query).get("id", [None])[0]
-                if chat_id is None:
-                    self.json(200, {"sessions": app.chat.saved(), "days": History.days, "limit": History.limit})
-                else:
-                    record = app.chat.saved(chat_id)
-                    fields = ("id", "title", "model", "created", "updated", "messages", "events", "working_folder",
-                              "provider", "local", "effort", "generation", "needs_provider")
-                    self.json(200, {key: record[key] for key in fields if key in record})
-                return
-        elif path.path == "/api/goose/settings":
-            body = self.read_body()
-            result = app.update_goose_settings(body, app.goose_workspace())
-            self.json(200, {"ok": True, **(result or {})})
+        elif path.path in ("/api/chat/send", "/api/chat/stop", "/api/chat/reset"):
+            if path.path == "/api/chat/send":
+                try:
+                    app.send_chat(self.read_body(MAX_PROMPT_BODY))
+                except PermissionError as error:
+                    self.json(403, {"error": str(error)})
+                    return
+            else:
+                self.read_body()
+                app.stop_chat(reset=path.path == "/api/chat/reset")
+            self.json(200, app.chat.snapshot())
             return
         elif path.path in ("/api/model-scan/start", "/api/model-scan/cancel", "/api/model-scan/settings"):
             body = self.read_body()
@@ -2781,15 +2517,18 @@ class Handler(BaseHTTPRequestHandler):
                 app.benchmarks.cancel(body.get("id"))
                 self.json(202, {"ok": True})
             return
-        elif path.path == "/api/discover/refresh":
-            self.read_body()
-            self.json(200, app.discover(force=True))
-            return
         elif path.path == "/api/model-memory-estimate":
             self.json(*estimate_reply(app, self.read_body()))
             return
         elif path.path == "/api/model-memory-snapshot":
             self.json(200, app.memory_snapshot(self.read_body()))
+            return
+        elif path.path == "/api/engine/selection":
+            body = self.read_body()
+            if "root" not in body or set(body) - {"root"}:
+                raise ValueError("Provide the engine installation folder, or an empty string to clear it.")
+            saved = desktop_engine.write_selection(app.user, body.get("root"))
+            self.json(200, {"selection": saved, "engine": app.engine_info, "restart_required": True})
             return
         elif path.path == "/api/preferences/tray":
             enabled = self.read_body().get("enabled")
@@ -2803,7 +2542,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json(200, {"keep_running": actual})
             return
         elif path.path in ("/api/preferences/view", "/api/preferences/workspace", "/api/preferences/welcome",
-                          "/api/preferences/theme", "/api/preferences/discover"):
+                          "/api/preferences/theme"):
             body = self.read_body()
             if path.path.endswith("/welcome"):
                 app.data.set_welcome_hidden(body.get("hidden"))
@@ -2811,34 +2550,20 @@ class Handler(BaseHTTPRequestHandler):
                 app.data.view(body.get("view"), body.get("client"), body.get("sequence"))
             elif path.path.endswith("/theme"):
                 app.data.theme(body.get("theme"))
-            elif path.path.endswith("/discover"):
-                app.data.set_discover_hidden(body.get("hidden"))
+                if app.desktop:
+                    desktop_report("THEME " + body["theme"])
             else:
                 folder = working_folder(body.get("path"))
                 app.data.remember("workspaces", str(folder) if folder else "")
             self.json(200, app.data.read())
             return
-        elif path.path == "/api/update/preferences":
-            app.updates.preferences(self.read_body())
-            self.json(200, app.updates.snapshot())
-            return
-        elif path.path in ("/api/update/check", "/api/update/install", "/api/update/reopen"):
+        elif path.path in ("/api/launch", "/api/switch-check", "/api/stop", "/api/live-monitor",
+                          "/api/download-review", "/api/download-cancel"):
             body = self.read_body()
-            action = path.path.rsplit("/", 1)[-1]
-            if action == "reopen":
-                app.updates.reopen()
-                try:
-                    self.json(202, {"ok": True})
-                finally:
-                    self.server.reopen()
-            else:
-                app.updates.schedule(action, body)
-                self.json(202, {"ok": True})
-            return
-        elif path.path in ("/api/launch", "/api/switch-check", "/api/stop", "/api/live-monitor", "/api/download-review", "/api/download-cancel", "/api/chat/session",
-                          "/api/chat/prompt", "/api/chat/cancel", "/api/chat/permission", "/api/chat/mode",
-                          "/api/chat/resume", "/api/chat/delete"):
-            body = self.read_body(MAX_PROMPT_BODY if path.path == "/api/chat/prompt" else MAX_BODY)
+            if (path.path == "/api/download-review" or
+                    (path.path == "/api/launch" and body.get("confirmation") is not None)):
+                if not body.get("verified_id"):
+                    raise ValueError("Choose a verified model before reviewing a download.")
             if path.path == "/api/download-review":
                 self.json(200, app.review_download(app.launch_options(body), body.get("download_dir"), resolve_sizes=True))
                 return
@@ -2854,36 +2579,6 @@ class Handler(BaseHTTPRequestHandler):
                 return
             elif path.path == "/api/download-cancel":
                 app.cancel_download()
-            elif path.path in ("/api/chat/session", "/api/chat/resume"):
-                try:
-                    if path.path.endswith("/resume"):
-                        saved = body.get("id")
-                        History.validate(saved)
-                        source = body.get("source")
-                        if (not isinstance(source, dict) or "session" not in source
-                                or type(source.get("revision")) is not int):
-                            raise ValueError("Review the current chat before continuing from History.")
-                        app.chat_session(None, saved=saved, provider_selection=body.get("providerSelection"),
-                                         source=source)
-                    else:
-                        engine = body.get("local_engine")
-                        if "local_engine" in body and (type(engine) is not int or body.get("provider") != LOCAL_PROVIDER):
-                            raise ValueError("Choose the current local model.")
-                        mode = body.get("mode", CHAT_MODE)
-                        if mode not in (CHAT_MODE, AGENT_MODE):
-                            raise ValueError("Choose Chat or Agent.")
-                        session = app.chat_session(body.get("model"), body.get("workspace"), local_engine=engine,
-                                                   mode=mode, provider_selection=body)
-                        self.json(202, {"ok": True, "session": session})
-                        return
-                except PermissionError as error:
-                    self.json(403, {"error": str(error)})
-                    return
-            else:
-                result = app.chat_action(body, path.path.rsplit("/", 1)[-1])
-                if result:
-                    self.json(202, result)
-                    return
             self.json(202, {"ok": True})
             return
         self.json(404, {"error": "Page not found."})
@@ -2912,7 +2607,7 @@ def main():
     engines.add_argument("--engine-port", type=port, default=18338, help="loopback port for the engine the dashboard starts")
     engines.add_argument("--observe", type=port, help="attach to a server already running on this local port")
     parser.add_argument("--exe", type=Path, help="path to the engine (radiance.exe)")
-    parser.add_argument("--goose", type=Path, help="path to the local goose-acp.exe")
+    parser.add_argument("--upi", type=Path, help="path to the local upi.exe")
     parser.add_argument("--open", action="store_true", help="open the dashboard in your default browser")
     parser.add_argument("--model-dir", action="append", default=[], help="add a folder to model detection")
     parser.add_argument("--state-dir", type=Path, help="folder for temporary profiles and logs")
@@ -2938,11 +2633,8 @@ def main():
         dashboard.catalog.read_budget()   # the machine reading starts now, outside any request
         try:
             dashboard.data.read()
-            dashboard.chat.saved()
         except (ValueError, OSError) as error:
             print(f"Dashboard user data: {error}", file=sys.stderr, flush=True)
-        dashboard.updates.background()
-        dashboard.start_scheduler(server.server_port)
         url = f"http://{LOOPBACK}:{options.port}/"
         if options.desktop:
             print(f"Brilliance Dashboard listening on {url}", file=sys.stderr, flush=True)

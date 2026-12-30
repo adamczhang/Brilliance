@@ -1,4 +1,9 @@
-# DeepSeek Computer Use in Brilliance Desktop
+# Archived guide for earlier Brilliance Desktop versions
+
+This guide applies only to older builds that shipped Goose. Current Desktop uses
+[µPi](../win/DASHBOARD.md) and has no Computer Use integration.
+
+## DeepSeek Computer Use in earlier Brilliance Desktop builds
 
 In **Sandbox → Agent**, Goose can use DeepSeek Harness (DSH) to see approved
 app windows, click, type and scroll. Computer Use starts disconnected. Brilliance

@@ -1,0 +1,38 @@
+# Brilliance profile: Ling Sante W4A8 on two cards, disk overflow, dynamic placement.
+# Based on ling-sante-w4a8-2card-stream.yaml.
+# Read experts beyond VRAM and the pinned pool from the original .rad file.
+# No ordinary RAM expert store. File reads can make responses much slower.
+# Live promotion can move hot experts into VRAM as demand changes.
+# Each rank has 2 GiB of pool space before file staging. The KV cache stays on the cards.
+# MIT (inclusionAI), /terms/licenses/ling-sante-mit.
+# brilliance-fetch: keptn/ling-3.0-flash-sante-w4a8 6bd26bf59df74389c47b48657397e662d76006e9 ling-3.0-flash-sante-w4a8.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libavx
+memory:
+  gpu-headroom-mib: 1536
+scheduler:
+  load-timeout: 1200s
+models:
+  ling-3.0-flash-sante:
+    model: D:/models/hf/keptn/ling-3.0-flash-sante-w4a8/ling-3.0-flash-sante-w4a8.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    max-model-len: 65536
+    max-num-seqs: 1
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 2
+    draft-window: fixed
+    mm-max-patches: 0
+    temp: 1.0
+    top-p: 0.95
+    chat-template-kwargs: {"enable_thinking":false}

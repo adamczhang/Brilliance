@@ -607,6 +607,12 @@ TEST(request_defaults_are_checked_and_carried_as_json) {
     CHECK_EQ(yload("models:\n  q: {model: /m/q.rad}\n", &b), RAD_OK);
     CHECK_EQ(a.models[0].request_defaults, "{\"rebalance\":true}");
     CHECK(a.models[0].args == b.models[0].args);
+    fleet::FleetConfig t;
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad, request-defaults: {shift_terminal: 0}}\n", &t), RAD_OK);
+    CHECK_EQ(t.models[0].request_defaults, "{\"shift_terminal\":0.0}");
+    fleet::FleetConfig k;
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad, request-defaults: {sampler: er_sde, scheduler: beta}}\n", &k), RAD_OK);
+    CHECK_EQ(k.models[0].request_defaults, "{\"sampler\":\"er_sde\",\"scheduler\":\"beta\"}");
 
     const std::string m = "models:\n  q: {model: /m/q.rad, request-defaults: ";
     CHECK(refused(m + "{steps: 4}}\n"));
@@ -617,6 +623,7 @@ TEST(request_defaults_are_checked_and_carried_as_json) {
     CHECK(refused(m + "{size: 1024x768x2}}\n"));
     CHECK(refused(m + "{rebalance: strong}}\n"));
     CHECK(refused(m + "{latent_upscale: 0.5}}\n"));
+    CHECK(refused(m + "{shift_terminal: 1}}\n"));
     CHECK(refused(m + "{loras: style/fast}}\n"));
     CHECK(refused(m + "{loras: [style/fast]}}\n"));
     CHECK(refused(m + "{loras: [{weight: 1}]}}\n"));
@@ -633,6 +640,17 @@ TEST(request_defaults_are_checked_and_carried_as_json) {
     CHECK_EQ(r.models[0].request_defaults,
              "{\"recommended_steps\":[4,8],\"recommended_guidance\":[1.0,1.5]}");
     CHECK(refused("defaults: {request-defaults: {num_inference_steps: 4}}\nmodels:\n  q: {model: /m/q.rad}\n"));
+
+    /* A negative prompt is text, the empty one included; a bare key names none. */
+    fleet::FleetConfig n;
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad, request-defaults: {guidance_scale: 3, "
+                   "negative_prompt: 'blurry, low quality'}}\n"
+                   "  e: {model: /m/e.rad, request-defaults: {negative_prompt: \"\"}}\n", &n), RAD_OK);
+    CHECK_EQ(n.models[0].request_defaults,
+             "{\"guidance_scale\":3.0,\"negative_prompt\":\"blurry, low quality\"}");
+    CHECK_EQ(n.models[1].request_defaults, "{\"negative_prompt\":\"\"}");
+    CHECK(refused(m + "{negative_prompt: }}\n"));
+    CHECK(refused(m + "{negative_prompt: [a, b]}}\n"));
 }
 
 /* A model's own cards: a list among the fleet's, long enough for its ranks. They are not part of
@@ -1410,6 +1428,53 @@ TEST(scheduler_max_in_flight_is_parsed_and_bounded) {
         "    model: /tmp/m.gguf\n"));
 }
 
+/* Brilliance: --expert-history is a Preview feature, off by default, and may be set per model or
+ * under defaults: in YAML; only on and off are legal. */
+TEST(fleet_expert_history_is_preview_off_by_default_and_inherits) {
+    fleet::FleetConfig fc;
+    REQUIRE_EQ(yload("models:\n  a: {model: /m/a.rad}\n"
+                     "  b: {model: /m/b.rad, expert-history: on}\n"
+                     "  c: {model: /m/c.rad, expert-history: off}\n", &fc), RAD_OK);
+    CHECK(!fc.models[0].cfg.expert_history);
+    CHECK(fc.models[1].cfg.expert_history);
+    CHECK(!fc.models[2].cfg.expert_history);
+    CHECK_EQ(fc.models[1].cfg.given.at("--expert-history"),
+             std::string("models.b.expert-history"));
+
+    /* An inherited `on` is opted out by a model's explicit `off`. */
+    REQUIRE_EQ(yload("defaults:\n  expert-history: on\n"
+                     "models:\n  a: {model: /m/a.rad}\n"
+                     "  b: {model: /m/b.rad, expert-history: off}\n", &fc), RAD_OK);
+    CHECK(fc.models[0].cfg.expert_history);
+    CHECK_EQ(fc.models[0].cfg.given.at("--expert-history"),
+             std::string("defaults.expert-history"));
+    CHECK(!fc.models[1].cfg.expert_history);
+    CHECK_EQ(fc.models[1].cfg.given.at("--expert-history"),
+             std::string("models.b.expert-history"));
+
+    REQUIRE_EQ(yload("defaults:\n  expert-history: off\n"
+                     "models:\n  a: {model: /m/a.rad}\n"
+                     "  b: {model: /m/b.rad, expert-history: on}\n", &fc), RAD_OK);
+    CHECK(!fc.models[0].cfg.expert_history);
+    CHECK_EQ(fc.models[0].cfg.given.at("--expert-history"),
+             std::string("defaults.expert-history"));
+    CHECK(fc.models[1].cfg.expert_history);
+    CHECK_EQ(fc.models[1].cfg.given.at("--expert-history"),
+             std::string("models.b.expert-history"));
+
+    CHECK(refused("models:\n  a: {model: /m/a.rad, expert-history: true}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad, expert-history: auto}\n"));
+
+    for (const char* val : { "on", "off" }) {
+        const std::string y = yaml_of({ "radiance", "--model", "/m/a.rad",
+                                        "--expert-history", val });
+        CHECK(y.find(std::string("    expert-history: ") + val + "\n") != std::string::npos);
+        fleet::FleetConfig f;
+        REQUIRE_EQ(yload(y, &f), RAD_OK);
+        CHECK_EQ(f.models[0].cfg.expert_history, std::string(val) == "on");
+    }
+}
+
 /* Brilliance: a relative expert-profile names a file beside the configuration; an absolute one,
  * or a configuration with no folder part, is left alone. Both the Config and the flag list. */
 TEST(fleet_expert_profile_is_taken_beside_the_configuration) {
@@ -1781,6 +1846,100 @@ TEST(yaml_alias_bomb_deep_nesting_and_nonfinite_numbers_are_refused) {
     REQUIRE_EQ(fc_big.models.size(), (size_t)1);
     const rad::Json meta = rad::Json::parse(fc_big.models[0].metadata);
     CHECK(meta.at("big").is_number_float());
+}
+
+TEST(plan_room_respects_forced_protections_and_skips_zero_yield) {
+    using fleet::CardRoom;
+    using fleet::Resident;
+    const int64_t G = (int64_t)1 << 30;
+    fleet::RoomPlan p;
+    std::string why;
+
+    /* A forced exclusive partner that is pinned, kept, or higher priority must not be evicted. */
+    std::vector<CardRoom> cards = { { 0, 30 * G } };
+    std::vector<Resident> res = { { 1, { 0 }, 10 * G, 0, true, false, false, 10, 5 } };
+    CHECK(!fleet::plan_room(cards, res, 1, 10 * G, 0, { 1 }, {}, nullptr, &p, &why));
+    res[0].pin = false;
+    res[0].keep = true;
+    CHECK(!fleet::plan_room(cards, res, 1, 10 * G, 0, { 1 }, {}, nullptr, &p, &why));
+    res[0].keep = false;
+    res[0].priority = 10;
+    CHECK(!fleet::plan_room(cards, res, 1, 10 * G, 0, { 1 }, {}, nullptr, &p, &why));
+    res[0].priority = 0;
+    CHECK(fleet::plan_room(cards, res, 1, 10 * G, 0, { 1 }, {}, nullptr, &p, &why));
+    CHECK(p.victims == std::vector<size_t>({ 1 }));
+
+    /* A resident that yields 0 bytes on every card in the candidate set must not be evicted. */
+    cards = { { 0, 0 } };
+    res = { { 0, { 0 }, 0, -5, false, false, false, 100, 1 },
+            { 1, { 0 }, 10 * G, 0, false, false, false, 10, 5 } };
+    CHECK(fleet::plan_room(cards, res, 1, 8 * G, 0, {}, {}, nullptr, &p, &why));
+    CHECK(p.victims == std::vector<size_t>({ 1 }));
+}
+
+TEST(duration_cap_yaml_fanout_guard_misplaced_queue_reserve_and_yaml12_types) {
+    /* Durations exceeding the 100-year cap are rejected so ns conversion cannot overflow. */
+    CHECK(refused("scheduler: {load-timeout: 999999999999h}\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad, ttl: 999999999999h}\n"));
+
+    /* Single-level alias fanout exceeding the 65536 node cap is refused before tree.resolve(). */
+    std::string fanout = "x-big: &big [";
+    for (int i = 0; i < 1000; ++i) {
+        if (i) fanout += ",";
+        fanout += "1";
+    }
+    fanout += "]\nx-ref: [";
+    for (int i = 0; i < 80; ++i) {
+        if (i) fanout += ",";
+        fanout += "*big";
+    }
+    fanout += "]\nmodels:\n  a: {model: /m/a.rad}\n";
+    CHECK(refused(fanout));
+
+    /* Misplaced queue-reserve under models: identifies memory: as its section. */
+    {
+        bool bad = false;
+        const std::string log = stderr_of([&] {
+            bad = refused("models:\n  a: {model: /m/a.rad, queue-reserve: 2}\n");
+        });
+        CHECK(bad);
+        CHECK(has(log, "memory:"));
+    }
+
+    /* YAML 1.2 bool/null spellings and hex strings in metadata. */
+    fleet::FleetConfig fc;
+    REQUIRE_EQ(yload(
+        "models:\n"
+        "  a:\n"
+        "    model: /m/a.rad\n"
+        "    metadata:\n"
+        "      b_true: True\n"
+        "      b_false: FALSE\n"
+        "      n_upper: NULL\n"
+        "      n_tilde: ~\n"
+        "      hex_str: 0x10\n", &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), (size_t)1);
+    const Json meta = Json::parse(fc.models[0].metadata);
+    CHECK(meta.at("b_true").is_boolean() && meta.at("b_true").get<bool>());
+    CHECK(meta.at("b_false").is_boolean() && !meta.at("b_false").get<bool>());
+    CHECK(meta.at("n_upper").is_null());
+    CHECK(meta.at("n_tilde").is_null());
+    CHECK(meta.at("hex_str").is_string() && meta.at("hex_str").get<std::string>() == "0x10");
+
+    /* Anchor-on-alias node (`&x1 *x0`) must be rejected before tree.resolve() expansion. */
+    CHECK(refused("x0: &x0 [1, 2, 3, 4]\nx1: &x1 *x0\nx2: [*x1, *x1]\nmodels:\n  a: {model: /m/a.rad}\n"));
+
+    /* Large flat metadata map exercises the hashed to_json() path (>48 keys) with duplicate key
+     * preservation. */
+    std::string wide = "models:\n  a:\n    model: /m/a.rad\n    metadata:\n";
+    for (int i = 0; i < 200; ++i)
+        wide += "      k" + std::to_string(i) + ": " + std::to_string(i) + "\n";
+    fleet::FleetConfig fc_wide;
+    REQUIRE_EQ(yload(wide, &fc_wide), RAD_OK);
+    const Json wmeta = Json::parse(fc_wide.models[0].metadata);
+    CHECK_EQ(wmeta.size(), (size_t)200);
+    CHECK_EQ(wmeta.at("k0").get<int>(), 0);
+    CHECK_EQ(wmeta.at("k199").get<int>(), 199);
 }
 
 RAD_TEST_MAIN()

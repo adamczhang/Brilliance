@@ -21,7 +21,7 @@
 #include <cstdint>
 
 #include "r4d_args.h"
-#include "r4d_chain.h"
+#include "../../common/r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_plugin.h"
@@ -32,6 +32,9 @@
 
 namespace muse_tail {
 
+/* Keep kTailThr=128 (4 waves/WG): 64 blocks * 4 waves = 256 waves stays below the 384-wave
+ * v2.13.0 chain_room() cap with 128-wave headroom. Stock v2.13.0 libgeneric logit_softcap_f32
+ * launches 256-thread blocks (up to 512 waves on vec4 and more on scalar), exceeding 384 waves. */
 constexpr uint32_t kTailThr        = 128u;  /* 4 waves/WG: 64 blocks = 256 waves across all 64 CUs */
 constexpr uint32_t kTailWaves      = kTailThr / 32u;
 constexpr uint32_t kSoftcapChainBl = 64u;   /* 256 waves <= 384 chain_room (128-wave headroom) */

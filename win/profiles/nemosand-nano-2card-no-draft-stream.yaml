@@ -1,0 +1,41 @@
+# Brilliance profile: opt-in expert streaming for nemosand-nano-2card-no-draft.yaml
+# Reduce the pinned pool from 8,192 to 4,096 MiB, including staging.
+# Budget up to 24 GiB of ordinary RAM for routed experts beyond VRAM and the pool.
+# Both budgets are totals across ranks. Copying experts on demand can slow decoding.
+# The original .rad file supplies any missing experts. File reads can be much slower.
+# The backbone can fit on 32 GiB cards. Cap each card at 20 GiB to leave VRAM free
+# for other applications and stream overflow even when the cards are otherwise idle.
+# Requires the NemoSand runtime and the joined RAD file. See docs/SUPPORT.md and share/doc/radiance/third_party/NemoSand.LICENSE.
+# https://huggingface.co/dad-vibes/NemoSand-Nano-KTQ_H385-Q8_0-Radiance
+# SHA-256 4aaa3a0face14fc710a5811d09198007b748df032f70adfe1a2ff3e42b39e896
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: sand_mem,libr4d_nemochonk,nano_r4d,ktqi,libr4d,libgeneric,libavx,libref
+  process-per-card: false
+memory:
+  gpu-memory-mib: 20480
+scheduler:
+  load-timeout: 600s
+models:
+  nemosand:
+    model: D:/models/hf/dad-vibes/NemoSand-Nano-KTQ_H385-Q8_0-Radiance/NemoSand-Nano-KTQ_H385-Q8_0-Radiance.rad
+    no-prefix-cache: true
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 24576
+    max-model-len: 4096
+    max-num-seqs: 8
+    max-num-batched-tokens: 512
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 0
+    draft-window: fixed
+    mm-max-patches: 0
+    temp: 0.7
+    top-p: 0.95
+    reasoning-effort: low
+    reasoning-effort-budgets: {"low":{"max-tokens":128}}

@@ -1,52 +1,171 @@
 # Operate Brilliance with a local agent
 
-Use the install path in the prompt. Read the user's task and any local operating instructions before starting a model. [Server command sheet](SERVER.md)
+Use the installation the user named. Read the task and local operating rules
+before starting a model. Record which processes you start and leave other
+people's servers alone. The [Server guide](SERVER.md) covers interactive use.
 
 ## Find the active package
 
-- The install root holds `Brilliance Desktop.exe`, `Brilliance Server.cmd` and `serve.ps1`. A fresh ZIP has `bin`, `profiles`, `tools`, `libexec/brilliance` and `docs/` beside them. After an update, `current` points to the active package inside `versions`. Keep using the root launchers.
-- Settings are in `user/settings.json`, custom profiles in `user/profiles/` and desktop state and companion logs in `user/dashboard/`. Resolve the model store from `-Setup -Show` and any user-supplied path. Keep model weights in their existing store.
+Open PowerShell in the installation root. Both editions have `Brilliance Server.cmd`,
+`Updater.exe` and private Python. Full also has `Brilliance Desktop.exe`. Desktop
+can use a different local engine. Check the selected engine folder before acting.
+Each updater maintains its own complete installation.
+
+```powershell
+$active = if (Test-Path -LiteralPath .\current) { '.\current' } else { '.' }
+$python = Join-Path $active 'runtime\python\python.exe'
+$manage = Join-Path $active 'engine\manage.py'
+& ".\Brilliance Server.cmd" -Setup -Show
+& ".\Brilliance Server.cmd" -Help
+```
+
+On a fresh extraction `bin`, `engine`, `runtime`, `profiles`, `tools`,
+`libexec\brilliance` and `docs` are in the root. After an update `current` points
+to the active package under `versions`. Keep using the root launcher for profiles,
+`-Setup` and [updates](SERVER.md#update). Run [management commands](SERVER.md#management-commands)
+with the active Python and manager paths above. Leave the working directory at
+the root. Recompute the paths after updates.
+
+Settings live in `user\settings.json` and custom profiles in `user\profiles\`.
+A custom profile can override a shipped profile of the same name. Only change
+user files when the task calls for it. Leave packaged files, manifests, junctions,
+version directories and model weights intact.
 
 ## Choose a model and cards
 
-1. Read `libexec/brilliance/recommended.json` in the active package. Match the profile's model and card count to the user's task and available AMD cards. Consult the memory and capability rows in [SUPPORT.md](SUPPORT.md#at-a-glance). Specify the intended PCI buses with `-Bus`, for example `-Bus 3` or `-Bus 3,9`. Use only cards available for this task.
-2. Use `-Check` to validate the profile and `-WhatIf` to see the plan before launch. Review which model, card, listener and key policy will be used. Choose a free port and keep the listener local unless the user requests LAN access.
-3. Check whether the model is already present. If it is missing, ask the user before any download and name the exact file, source repository and download size. Check the profile's fetch marker and the catalog first. After approval, use `-Fetch` with the selected profile. Fetching can start the server after verification.
+Use [offline profile discovery](SERVER.md#find-a-profile-offline) before
+planning a launch. `-ListProfiles` accepts optional search text.
+`-ProfileInfo` accepts a name or YAML path. Check the resolved file for a
+user override. The earlier names in recommendations still work. Confirm
+actual [expert placement and transfers](SUPPORT.md#check-which-tiers-ran)
+from the server when reporting results.
+
+1. Match the task to `libexec\brilliance\recommended.json` in the active package
+   and the [capability and memory table](SUPPORT.md#at-a-glance). For a first
+   text request use MiniCPM5-2B. Check that the intended AMD cards and port are
+   free. Select cards by PCI bus, for example `-Bus 3` or `-Bus 3,9`.
+2. Check the user's model paths and the store reported by `-Setup -Show`.
+   Reuse an existing file in place. Review the actual YAML and its fetch markers,
+   including any drafter, template, adapter or sidecar.
+3. **Ask before downloading.** Name the file, repository and size for each
+   download. For the starter model these are `minicpm5-2b-iq8r.rad`,
+   `StillDeadcode/minicpm5-2b-iq8r` on Hugging Face and 3.04 GiB.
+   `-Fetch -WhatIf` can contact the repository for metadata. After approval,
+   `-Fetch` downloads, verifies and normally starts the server. `-Fetch -Check`
+   can still download files. With `-Model <path> -Fetch`, the
+   launcher fetches only declared companions.
+4. Keep the listener local unless the user requests [network access](SERVER.md#serve-a-private-network).
+   Preserve the user's authentication policy. An API key grants administration.
+   Never put credentials in prompts, command arguments, logs or reports.
+   Ask before changing drivers, tuning, firewall rules or network exposure.
 
 ## Start, verify and stop
 
-From the install root, a PowerShell foreground start looks like this. Substitute the selected
-profile, PCI bus and port. In Command Prompt use `"Brilliance Server.cmd" <profile>`.
+### Inspect the planned start
+
+Substitute the actual local file, bus and port. Run the checks separately.
+Review the effective model, companions, selected card, host, port and key source.
+`-NoPrompt` suppresses questions. A missing drafter can trigger a repository
+metadata lookup and leave speculation disabled. Missing required companions
+can block startup.
 
 ```powershell
-& ".\Brilliance Server.cmd" minicpm5-2b-1card -Bus 3 -Port 8000
+$model = 'C:\Models\minicpm5-2b-iq8r.rad'
+$launch = @('minicpm5-2b-1card', '-Model', $model, '-Bus', '3',
+            '-Listen', 'local', '-Port', '8000', '-NoPrompt')
+& ".\Brilliance Server.cmd" @launch -Check
+if ($LASTEXITCODE -ne 0) { throw 'Configuration check failed' }
+& ".\Brilliance Server.cmd" @launch -WhatIf
+if ($LASTEXITCODE -ne 0) { throw 'Review the launch plan' }
 ```
 
-Use `serve.ps1` directly for PowerShell automation, setup, updates and background runs.
-For a background run, retain the returned process ID and the log path.
+### Choose one start mode
+
+For a foreground run use `& ".\Brilliance Server.cmd" @launch`. Keep that console
+open, check the API from a second shell and stop with Ctrl-C or Ctrl-Break once.
+The Command Prompt form is `"Brilliance Server.cmd" <profile> [switches]`.
+
+For automation, use a unique writable log path and capture standard output alone.
+The launch report goes to standard error. Keep `!` and `%` out of the package,
+profile and log paths.
 
 ```powershell
-$server = .\serve.ps1 minicpm5-2b-1card -Bus 3 -Port 8000 -Background -Log .\radiance-local.log
+$log = Join-Path $PWD "radiance-$([guid]::NewGuid()).log"
+$server = & ".\Brilliance Server.cmd" @launch -Background -Log $log
+if ($LASTEXITCODE -ne 0 -or "$server" -notmatch '^[1-9]\d*$') {
+    throw "Launch failed. Review the launch report and $log"
+}
+$process = Get-Process -Id $server -ErrorAction Stop
+$started = $process.StartTime
 ```
 
-Wait for the listener to be ready. From a second shell, check `/health` and
-`/v1/models`. Send one small request that the selected model supports to confirm it
-answers. Use the address, port and API key policy printed at startup. [Request example](SERVER.md#check-a-request)
+Retain the returned server or supervisor ID, start time, log path and port.
+Never use PowerShell's `$PID` as the server ID. It identifies the current shell.
 
-Keep the foreground console open and use Ctrl-C or Ctrl-Break to stop it. For a background
-server, run `.\tools\stop-server.ps1 -ProcessId $server` to send Ctrl-Break. Send one signal,
-wait for the drain and confirm that the process exits. Never force-kill a server. If it
-stalls, preserve the log and ask the user before taking further action.
+### Confirm readiness and a real response
+
+Use a bounded wait appropriate to the model. This example allows two minutes
+for the local starter profile. On timeout, inspect the log.
+The process continues running.
+
+```powershell
+$base = 'http://127.0.0.1:8000'
+$deadline = (Get-Date).AddMinutes(2)
+$ready = $false
+while ((Get-Date) -lt $deadline -and -not $process.HasExited) {
+    try {
+        $health = Invoke-RestMethod "$base/health" -TimeoutSec 3 -ErrorAction Stop
+        if ($health.status -eq 'ok') {
+            $ready = $true
+            break
+        }
+    } catch {
+        if ($_.Exception.Response) { break }
+    }
+    Start-Sleep -Seconds 2
+}
+if (-not $ready) { Get-Content -LiteralPath $log -Tail 30 }
+```
+
+If ready, check the listener in the log and follow the
+[request example](SERVER.md#check-a-request). Confirm the expected ID in
+`/v1/models` and a usable answer to one small supported request. Use the actual
+address and client credentials. A PID or a successful health probe alone cannot
+establish that the requested model serves.
+
+### Drain your background process
+
+Unless the user wants the server left running, clean up after the request,
+including on failure. In the same shell, verify process identity before signaling.
+Use the supervisor PID for one process per card. For a registered service follow
+the [service procedure](SERVER.md#expected-service-behavior).
+
+```powershell
+if (-not $process.HasExited) {
+    $live = Get-Process -Id $server -ErrorAction Stop
+    if ($live.StartTime -ne $started) { throw 'Process ID changed hands' }
+    & $python -I -B $manage stop -ProcessId $server
+    if ($LASTEXITCODE -ne 0) { throw "Check the drain in $log" }
+}
+Get-Content -LiteralPath $log -Tail 12
+```
+
+Send one signal. Confirm exit and check the final `radiance exit status`.
+Exit 3 from `stop` means the server or a rank was still running. Never force-kill
+a server. Preserve the log and ask the user before further action on a stall.
+If asked to keep serving, report the URL, model ID, PID, log and stop procedure.
 
 ## Logs and support
 
-The foreground console contains the engine log. A background start writes
-`radiance-<profile>.log` unless `-Log` specifies another path. Review errors, the listener
-and the stop result there. The desktop companion writes `user/dashboard/companion.log`.
-Use `.\tools\support-report.ps1 -Prepare -Log .\radiance-local.log` to prepare a local, redacted bundle, then review it
-before sharing. [Support report guide](SUPPORT-UPLOADS.md)
+Foreground output stays in the console. Without `-Log`, background output goes
+to `radiance-<profile>.log` in the configured log folder or the working directory.
+Desktop keeps state under `user\dashboard\` and writes `user\dashboard\companion.log`.
 
-Only edit the user's own settings, profiles or files when the task calls for it. Leave shipped
-profiles, executables, runtimes, manifests, version directories, junctions and model weights alone.
-Keep API keys and other credentials out of prompts, logs and reports. Ask before changing driver,
-firewall or tuning settings, exposing a listener on the network, or uploading a support bundle.
+If requested, prepare a redacted local report from the captured log.
+
+```powershell
+& $python -I -B $manage support -Prepare -Log $log
+```
+
+Review the files for private content. Ask before uploading or otherwise sharing
+a report. See the [support report guide](TROUBLESHOOTING.md#diagnostics-and-support-reports).

@@ -3,8 +3,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
-/* hyv4flash_engram.h -- the Engram memory in front of a layer (HYV4FlashEngramLayer,
- * kernels/engram.md).
+/* hyv4flash_engram.h -- the Engram memory in front of a layer (HYV4FlashEngramLayer).
  *
  *   ids  = engram_ids(tokens)          [T, heads] hashed bi- and trigram ids, the history window a
  *                                      CONV state of the layer's own (one issue a layer a step)
@@ -18,9 +17,9 @@
  *   val  = engram_value(e) + bias      [T, n]
  *   h   += engram_gate(key, val, h)    per stream, in place; masked rows (pad, image, video) untouched
  *
- * The norms' eps is HF's `nn.RMSNorm(dim)` default, finfo(dtype).eps (DECISIONS U1):
- * RADIANCE_HY4_ENGRAM_EPS=f32 (1.19e-7, the default: HF in f32, vLLM, llama.cpp and the friend's
- * reference `ref/reference.py`), bf16 (0.0078125: HF run in bf16), or a number. */
+ * The norms' eps is HF's `nn.RMSNorm(dim)` default, finfo(dtype).eps:
+ * RADIANCE_HY4_ENGRAM_EPS=f32 (1.19e-7, the default: HF in f32, vLLM, llama.cpp),
+ * bf16 (0.0078125: HF run in bf16), or a number. */
 #ifndef HYV4FLASH_ENGRAM_H
 #define HYV4FLASH_ENGRAM_H
 
@@ -87,12 +86,15 @@ struct EngramWire {
      * four WTAB runs (maps, mults, vszs, offs) in contiguous loops makes each a valid
      * RAD_OPD_WTAB run; placing mults in grp_model() keeps op_ids_multi in RAD_DOMAIN_DEVICE. */
     bool multi = false;
+    bool eblock_dev = false;
     int64_t K = 0, map_size = 0;
     std::vector<int64_t> map_sizes;
     std::vector<rad_weight> maps, mults, vszs, offs;
     std::vector<bool> hashless_const;
+    std::vector<bool> table_mapped;
     std::vector<Engram*>* all = nullptr;
-    int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& g) {
+    int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& g,
+                const RadModelMeta* meta = nullptr) {
         if (s.engram_pad < 0)
             return refuse("the config has Engram layers and no engram_pad_id");
         const int64_t T = g.max_tok, H = s.engram_heads, HD = s.engram_head_dim, W = H * HD;
@@ -153,16 +155,29 @@ struct EngramWire {
                                      grp_layer(l), 1);
             if (!offs[(size_t)k]) return RAD_E_INVAL;
         }
+        table_mapped.assign((size_t)K, false);
+        bool all_eblock_dev = (K > 0) &&
+                              std::strcmp(rad::ktq::eblock_placement_from(meta), "disk") != 0;
+        for (int64_t k = 0; k < K; ++k) {
+            const int l = s.engram_layers[(size_t)k];
+            const char* ep = nm.ckpt("model.layers.%d.engram_layer", l);
+            const char* tn = nm.f("blk.%d.engram_table.weight", l);
+            RAD_ARCH_TRY(map_copy(b, tn, nm.ckpt("%s.multi_head_embedding.embedding.weight", ep)));
+            table_mapped[(size_t)k] = true;
+            RadEncoding te{};
+            if (!weight_enc(b, tn, &te) || !ktq_eblock_encoding_is(&te)) all_eblock_dev = false;
+        }
+        eblock_dev = all_eblock_dev;
+        const int buf_dom = eblock_dev ? RAD_DOMAIN_DEVICE : RAD_DOMAIN_HOST;
         multi = (K >= 2) && maps_same && fuse_on("RADIANCE_HY4_FUSE_ENGRAM_MULTI") &&
                 rad_op_declared(b, "engram_ids_multi");
         const int64_t id_rows = (multi ? K : 1) * T;
         const int64_t ah_rows = (multi ? K : 1) * kAheadChunks * T;
-        ids = decl_b(b, nm.f("eg.ids"), RAD_I32, { id_rows, H }, RAD_BUF_TRANSIENT,
-                     RAD_DOMAIN_HOST);
+        ids = decl_b(b, nm.f("eg.ids"), RAD_I32, { id_rows, H }, RAD_BUF_TRANSIENT, buf_dom);
         ahead = decl_b(b, nm.f("eg.ids_ahead"), RAD_I32, { ah_rows, H }, RAD_BUF_TRANSIENT,
-                       RAD_DOMAIN_HOST);
+                       buf_dom);
         mask = decl_b(b, nm.f("eg.mask"), RAD_I32, { T });
-        raw = decl_b(b, nm.f("eg.rows"), RAD_BF16, { T, W }, RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
+        raw = decl_b(b, nm.f("eg.rows"), RAD_BF16, { T, W }, RAD_BUF_TRANSIENT, buf_dom);
         /* The round trip's three planes are declared by Engram::declare, where the table's own
          * encoding says whether the rows go through an E4M3 round trip at all (P-11b): a model whose
          * table is already E4M3 -- hy4-flash-bf16-f32, the served u3 -- declares none, and the wire
@@ -194,7 +209,7 @@ struct Engram {
      * keep the same last ngram - 1 ids. `hist_layer` is the layer bound to the group (the first
      * Engram layer's; the others read its window), and `hist_advance` says whose engram_ids issues
      * move the window on: the last Engram layer of the step, so that the window every layer of the
-     * step hashes is the one the step opened with (kernels/engram.md). */
+     * step hashes is the one the step opened with. */
     int hist_layer = 0;
     bool hist_advance = true;
     bool table_bf16 = true, roundtrip = false;
@@ -239,7 +254,8 @@ struct Engram {
 
     /* `rows` is the layer's table height (the sum of its head moduli). */
     int declare(RadBuilder* b, Names& nm, const Shape& shape, const Geom& geom, int l, int64_t rows,
-                EngramWire& wire, rad_buf streams, rad_kvgroup history) {
+                EngramWire& wire, rad_buf streams, rad_kvgroup history,
+                const RadModelMeta* meta = nullptr) {
         s = shape;
         g = geom;
         w = wire;
@@ -271,7 +287,8 @@ struct Engram {
          * (grp_model), as rad_block_ple.h declares its tables: the planner takes an embed_lookup_q table
          * off the cards (--ngram-placement) only when it is a model-level weight. */
         const char* tn = nm.f("blk.%d.engram_table.weight", l);
-        RAD_ARCH_TRY(map_copy(b, tn, nm.ckpt("%s.multi_head_embedding.embedding.weight", ep)));
+        if ((size_t)idx >= w.table_mapped.size() || !w.table_mapped[(size_t)idx])
+            RAD_ARCH_TRY(map_copy(b, tn, nm.ckpt("%s.multi_head_embedding.embedding.weight", ep)));
         RadEncoding te{};
         const bool known = weight_enc(b, tn, &te);
         table_bf16 = !known || (rad_enc_is(&te, "plain") && te.n_planes == 1 &&
@@ -279,10 +296,10 @@ struct Engram {
         host_table = rad::ktq::KtqHostTable{};
         if (table_bf16) {
             table = decl_w(b, tn, RAD_BF16, { rows, HD }, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
-        } else if (rad::ktq::KtqHostTable::probe(te, rows, HD)) {
+        } else if (rad::ktq::KtqHostTable::probe(te, rows, HD, nullptr, meta)) {
             RAD_ARCH_TRY(host_table.declare_weights(
                 b, nm, tn, nm.f("blk.%d.engram_table", l), rows, HD, te,
-                /*primary_name_is_src=*/true));
+                /*primary_name_is_src=*/true, meta));
             table = host_table.w0;
             table_scale = host_table.is_planes() ? host_table.w1 : host_table.w3;   /* 0: no scale */
         } else {
@@ -330,9 +347,8 @@ struct Engram {
         hashless = weight_enc(b, tn, &me) && w.hashless_const[(size_t)idx];
         if (hashless)
             rad_note(b, "hyv4flash: layer %d's Engram hash constants are not in the checkpoint; "
-                        "write them with data/hy4flash_engram_tables.py <checkpoint> "
-                        "tables.safetensors and convert with rad-convert --add "
-                        "tables.safetensors, or the model cannot serve", l);
+                        "reconvert the container with Engram hash constants or add them via "
+                        "rad-convert --add before serving", l);
 
         const char* hn = nm.f("blk.%d.engram_head_norm.weight", l);
         RAD_ARCH_TRY(map_join(b, nm, hn, nm.ckpt("%s.lookup_per_head_norms.", ep), ".weight", H));
@@ -351,7 +367,7 @@ struct Engram {
         RAD_ARCH_TRY(map_copy(b, vn, nm.ckpt("%s.value_proj.weight", ep)));
         for (const char* n : { kn, vn })
             if (!is_plain_bf16(b, n))
-                return refuse("a quantised Engram projection is not served yet (WP10)");
+                return refuse("a quantised Engram projection is not served yet");
         key_w = decl_w(b, kn, RAD_BF16, { s.hc * E, W }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
         key_b = decl_w(b, kb, RAD_F32, { s.hc * E }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
         key_g = decl_w(b, kg, RAD_F32, { s.hc * E }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
@@ -502,8 +518,8 @@ struct Engram {
         const rad_weight ws[8] = {
             key_g, query_g, val_g, branch, hc_attn.fn, hc_attn.scale, hc_attn.base, w_next
         };
-        const rad_op raw = optional_op(
-            b, rad_decl_op(b, "engram_gate_ihc_attn", ps.data(), (int)ps.size(), ws, 8));
+        const rad_op raw = rad_decl_op_optional(
+            b, "engram_gate_ihc_attn", ps.data(), (int)ps.size(), ws, 8);
         if (!raw) return RAD_OK;
         std::vector<rad_buf> rd = { w.key, w.val, w.mask, h };
         std::vector<rad_buf> wr = { h, xn };
@@ -545,8 +561,8 @@ struct Engram {
         }
         auto fail_hashless = [&]() {
             rad_step_fail(c, "hyv4flash: the container has no Engram hash constants "
-                             "(blk.<l>.engram_mult, engram_vocab_sizes, engram_offsets); convert "
-                             "with rad-convert --add the output of data/hy4flash_engram_tables.py");
+                             "(blk.<l>.engram_mult, engram_vocab_sizes, engram_offsets); "
+                             "reconvert with Engram hash constants or add them via rad-convert --add");
             return false;
         };
         if (hashless) return fail_hashless();
@@ -558,8 +574,15 @@ struct Engram {
         const int64_t P = S - D;
         const RadOperand tok = praw(batch->token_ids, RAD_I32, T);
         const RadOperand pos = praw(batch->positions, RAD_I32, T);
+        auto any_host_gather = [&]() -> bool {
+            if (!w.multi) return rad_op_domain(c, op_gather) == RAD_DOMAIN_HOST;
+            if (w.all)
+                for (const Engram* eg : *w.all)
+                    if (rad_op_domain(c, eg->op_gather) == RAD_DOMAIN_HOST) return true;
+            return false;
+        };
         const int64_t A =
-            P > 0 && ahead_on()
+            P > 0 && ahead_on() && any_host_gather()
                 ? std::min<int64_t>(batch->n_ahead, EngramWire::kAheadChunks * g.max_tok)
                 : 0;
         if (w.multi) {
@@ -608,9 +631,10 @@ struct Engram {
             }
         }
         const RadOperand ids_k = w.multi ? brow_slice(w.ids, (int64_t)idx * T, T, H) : brows(w.ids, T);
+        const bool want_ah = A > 0 && rad_op_domain(c, op_gather) == RAD_DOMAIN_HOST;
         const RadOperand ah_k =
-            A > 0 ? (w.multi ? brow_slice(w.ahead, (int64_t)idx * A, A, H) : brows(w.ahead, A))
-                  : RAD_NONE;
+            want_ah ? (w.multi ? brow_slice(w.ahead, (int64_t)idx * A, A, H) : brows(w.ahead, A))
+                    : RAD_NONE;
         t_ids.step(c, ids_k, T);
         if (host_table.active()) {
             host_table.issue(c, op_gather, T * H, ids_k, brows(w.raw, T), ah_k);

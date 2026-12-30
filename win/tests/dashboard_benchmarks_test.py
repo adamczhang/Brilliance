@@ -12,9 +12,11 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
 import benchmark_cli
+import desktop_engine
 import model_plugins
+import repo_aliases
 from benchmark_runner import engine_port, run
-from benchmarks import Benchmarks, scheduler_script
+from benchmarks import Benchmarks, process_alive, scheduler_script
 from dashboard import Dashboard, KEY_NAME, desktop_control
 from user_data import load_json, store_json
 
@@ -62,8 +64,9 @@ class BenchmarksTests(unittest.TestCase):
         self.scheduler = self.root / "redsched.py"
         self.scheduler.write_text(SCHEDULER, encoding="utf-8")
         options = SimpleNamespace(user_dir=self.root / "user", state_dir=self.root / "state", port=8322,
-                                  engine_port=8300, model_dir=[], observe=None, exe=None, goose=None)
+                                  engine_port=8300, model_dir=[], observe=None, exe=None, upi=None)
         self.app = Dashboard(options)
+        self.app.catalog.budget = None  # Never probe a real checkout executable in this host fixture.
         self.addCleanup(patch.stopall)
         patch.dict(os.environ, {"BRILLIANCE_DASHBOARD_SCHEDULER": str(self.scheduler),
                                 "BRILLIANCE_DASHBOARD_RED_SCHEDULER": "",
@@ -304,6 +307,46 @@ class BenchmarksTests(unittest.TestCase):
             self.app.queue_benchmark(self.body)
         submit.assert_not_called()
 
+    def test_standalone_desktop_without_betterbench_keeps_history(self):
+        folder = self.app.benchmarks.directory(self.app.queue_benchmark(self.body)["id"])
+        store_json(folder / "status.json", {"schema": 1, "phase": "done"})
+        store_json(folder / "summary.json", {"schema": 1, "decode": []})
+        os.environ.pop("BRILLIANCE_BETTERBENCH_PYTHON")
+        desktop = self.root / "standalone"
+        python = desktop / "runtime/python/python.exe"
+        python.parent.mkdir(parents=True)
+        python.touch()
+        bench = Benchmarks(self.app, desktop)
+        listing = bench.listing()
+        self.assertIn("Brilliance Full", listing["error"])
+        self.assertIn("BRILLIANCE_BETTERBENCH_PYTHON", listing["error"])
+        self.assertTrue(listing["runs"][0]["has_result"])
+        self.assertEqual(bench.result(folder.name)["decode"], [])
+        self.assertFalse(bench.active())
+        with patch("benchmarks.scheduler_command") as submit, self.assertRaises(ValueError) as failure:
+            bench.enqueue(self.body)
+        self.assertEqual(str(failure.exception), listing["error"])
+        submit.assert_not_called()
+
+    def test_runtime_belongs_to_desktop_independently_of_selected_server(self):
+        os.environ.pop("BRILLIANCE_BETTERBENCH_PYTHON")
+        desktop = self.root / "full"
+        server = self.root / "server"
+        bench = Benchmarks(SimpleNamespace(user=self.app.user, engine_root=server, observe=False), desktop)
+        runtime = desktop / "runtime/python"
+        runtime.mkdir(parents=True)
+        (runtime / "python.exe").touch()
+        for name in ("betterbench", "numpy"):
+            self.assertIn("BetterBench", bench.listing()["error"])
+            package = runtime / "Lib/site-packages" / name
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text("raise AssertionError('unexpected import')", encoding="utf-8")
+        self.assertEqual(bench.listing()["error"], "")
+        os.environ["BRILLIANCE_BETTERBENCH_PYTHON"] = "relative/python.exe"
+        self.assertIn("Correct or clear", bench.listing()["error"])
+        os.environ["BRILLIANCE_BETTERBENCH_PYTHON"] = sys.executable
+        self.assertEqual(bench.listing()["error"], "")
+
     def direct_worker(self):
         os.environ.pop("BRILLIANCE_DASHBOARD_SCHEDULER")
         with patch("benchmarks.subprocess.Popen", return_value=SimpleNamespace(pid=123)):
@@ -317,8 +360,59 @@ class BenchmarksTests(unittest.TestCase):
         self.app.shutdown = Mock(return_value=True)
         self.app.key = "temporary-fixture-key"
         self.app.child_environment = Mock(return_value={KEY_NAME: "inherited", "BETTERBENCH_API_KEY": "old"})
-        self.app.status = Mock(return_value={"ready": True, "models": ["fixture"]})
+        self.app.status = Mock(return_value={
+            "stage": "ready", "ready": True, "models": ["minicpm5-2b"],
+            "active": {"chat_model": "minicpm5-2b", "model_path": str(self.model), "provider": "radiance"}})
         return folder
+
+    def test_worker_keeps_the_selected_server_after_desktop_selection_changes(self):
+        server = self.root / "selected server"
+        for name in (*desktop_engine.MANIFEST_KEYS, *desktop_engine.MANAGEMENT_FILES,
+                     "libexec/brilliance/repo-aliases.json"):
+            path = server / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}", encoding="utf-8")
+        store_json(server / "MANIFEST.json", {"files": {k: "a" * 64 for k in desktop_engine.MANIFEST_KEYS}})
+        profile = server / "profiles/fixture.yaml"
+        profile.parent.mkdir()
+        profile.write_text("models:\n  fixture:\n    model: placeholder.rad\n    tp: 1\n", encoding="utf-8")
+        user = self.app.user
+        desktop_engine.write_selection(user, str(server))
+        self.addCleanup(repo_aliases.bind, self.win)
+        options = SimpleNamespace(user_dir=user, state_dir=self.root / "state", desktop=True,
+                                  engine_port=8300, model_dir=[], observe=None, exe=None)
+        desktop = Dashboard(options)
+        desktop.catalog.budget = None
+        os.environ.pop("BRILLIANCE_DASHBOARD_SCHEDULER")
+        with patch("benchmarks.subprocess.Popen", return_value=Mock(pid=123)):
+            result = desktop.queue_benchmark({**self.body, "profile": "fixture"})
+        folder = desktop.benchmarks.directory(result["id"])
+        desktop_engine.write_selection(user, None)
+        with patch("benchmark_runner.engine_port", return_value=8011), patch("catalog.machine_budget") as probe, \
+                patch.object(desktop_engine, "validate_installation", wraps=desktop_engine.validate_installation) as validate, \
+                patch("benchmark_runner.run_cli") as cli, \
+                patch.object(Dashboard, "start", autospec=True, side_effect=ValueError("fixture stop")) as start:
+            self.assertEqual(run(folder), 1)
+        validate.assert_called_once()
+        self.assertEqual(Path(validate.call_args.args[0]), server)
+        probe.assert_not_called()
+        cli.assert_called_once()
+        self.assertEqual(Path(cli.call_args.args[0]), Path(sys.executable).resolve())
+        self.assertEqual(cli.call_args.args[-1], ["--check"])
+        worker, launch = start.call_args.args
+        self.assertEqual(launch["model_path"], str(self.model))
+        self.assertEqual(worker.engine_port, 8011)
+        self.assertEqual(worker.serve_command([]), [str(server / desktop_engine.PYTHON), "-I", "-B",
+                                                    str(server / desktop_engine.MANAGER), "serve"])
+        self.assertEqual(start.call_args.kwargs["benchmark_options"][1].path, profile)
+
+    def test_worker_with_no_pinned_engine_cannot_use_desktop_selection(self):
+        options = SimpleNamespace(user_dir=self.app.user, desktop=True, engine_root=None,
+                                  state_dir=self.root / "state", engine_port=8300, model_dir=[], observe=None, exe=None)
+        with patch.object(desktop_engine, "read_selection") as selection, \
+                self.assertRaisesRegex(ValueError, "benchmark has no local"):
+            Dashboard(options)
+        selection.assert_not_called()
 
     def test_early_worker_exit_names_log_without_reading_it(self):
         folder = self.direct_worker()
@@ -329,9 +423,27 @@ class BenchmarksTests(unittest.TestCase):
         self.assertIn(f"{folder.name}/worker.log", record["message"])
         self.assertNotIn("private detail", record["message"])
 
+    def test_uncertain_worker_exit_keeps_the_guard(self):
+        kernel = Mock()
+        with patch("benchmarks.os", name="os") as platform, \
+                patch("ctypes.WinDLL", return_value=kernel, create=True), \
+                patch("ctypes.get_last_error", create=True) as last_error:
+            platform.name = "nt"
+            kernel.OpenProcess.return_value = None
+            last_error.return_value = 5  # ERROR_ACCESS_DENIED
+            self.assertTrue(process_alive(123))
+            last_error.return_value = 87
+            self.assertFalse(process_alive(123))
+            kernel.OpenProcess.return_value = 456
+            for result in (-1, 258, 0):
+                kernel.WaitForSingleObject.return_value = result
+                self.assertEqual(process_alive(123), result != 0)
+            self.assertEqual(kernel.CloseHandle.call_count, 3)
+
     def test_worker_uses_the_queued_desktop_store(self):
         self.app.desktop = True
         name = self.body["profile"]
+        self.body["profile"] = "experimental/" + name  # A saved alias accepted by launch_options.
         store = self.root / "reviewed store"
         self.app.remember_store(name, str(store))
         folder = self.direct_worker()
@@ -398,6 +510,27 @@ class BenchmarksTests(unittest.TestCase):
         self.app.shutdown.assert_called_once()
         self.assertIn("without writing a summary", self.app.benchmarks.snapshot(folder)["message"])
 
+    def test_worker_refuses_a_different_or_non_chat_model_and_drains(self):
+        self.body["provider"] = "radiance"
+        folder = self.direct_worker()
+        ready = self.app.status.return_value
+        for models, change, reason in (
+                (["other"], {"chat_model": "other"}, "selected chat model"),
+                (["minicpm5-2b", "other"], {}, "selected chat model"),
+                (ready["models"], {"chat_model": ""}, "selected chat model"),
+                (ready["models"], {"model_path": str(self.root / "other.rad")}, "different model file"),
+                (ready["models"], {"provider": "ktq"}, "different model provider")):
+            with self.subTest(models=models, change=change), patch("benchmark_runner.run_cli") as cli:
+                self.app.status.return_value = {**ready, "models": models, "active": {**ready["active"], **change}}
+                self.app.shutdown.reset_mock()
+                self.assertEqual(run(folder), 1)
+                cli.assert_called_once()
+                self.assertEqual(cli.call_args.args[-1], ["--check"])
+                self.app.shutdown.assert_called_once()
+                record = self.app.benchmarks.snapshot(folder)
+                self.assertIn(reason, record["message"])
+                self.assertFalse(record["has_result"])
+
     def test_model_changed_during_import_check_cannot_start(self):
         folder = self.direct_worker()
 
@@ -417,6 +550,9 @@ class BenchmarksTests(unittest.TestCase):
         def measure(args, **kwargs):
             if args[-1] != "--check":
                 observed.append(self.app.benchmarks.snapshot(folder)["phase"])
+                self.assertEqual(args[args.index("--model") + 1], "minicpm5-2b")
+                self.assertEqual(args[args.index("--endpoint") + 1], "http://127.0.0.1:8011/v1")
+                self.assertEqual(args[-2:], ["--decode", "--quick"])
                 store_json(folder / "summary.json", {"schema": 1, "decode": []})
             return SimpleNamespace(returncode=0)
 
@@ -429,7 +565,10 @@ class BenchmarksTests(unittest.TestCase):
             self.assertEqual(run(folder), 0)
         self.app.shutdown.assert_called_once()
         self.assertEqual(observed, ["running", "draining"])
-        self.assertTrue(self.app.benchmarks.snapshot(folder)["has_result"])
+        record = self.app.benchmarks.snapshot(folder)
+        self.assertTrue(record["has_result"])
+        self.assertEqual(record["model"], "minicpm5-2b")
+        self.assertEqual(record["model_file"], self.model.name)
 
     def test_waiting_model_guard_and_completed_results(self):
         response = self.app.queue_benchmark(self.body)
@@ -519,6 +658,20 @@ class BenchmarkSummaryTests(unittest.TestCase):
         self.assertEqual((row["tok_per_update"], row["update_p50"]), (3, 12))
         self.assertFalse(row["tail_ok"])
         self.assertIsNone(row["itl_med"])
+
+
+class BenchmarksClientContractTests(unittest.TestCase):
+    script = (Path(__file__).resolve().parents[1] / "dashboard" / "benchmarks.js").read_text(encoding="utf-8")
+
+    def test_blank_estimate_falls_back_to_preset_minutes(self):
+        self.assertIn("estimate: $(\"bench-minutes\").valueAsNumber || ($(\"bench-preset\").value === \"quick\" ? 5 : 30),",
+                      self.script)
+
+    def test_unused_integrated_choice_explains_its_disabled_state(self):
+        self.assertIn('const unused = button.dataset.integrated === "true" && index < 0;', self.script)
+        self.assertIn('button.disabled = invalid || unused;', self.script)
+        self.assertIn('(unused ? " · not used for models" : "");', self.script)
+        self.assertIn('button.textContent = (index >= 0 ? `${index + 1}. ` : "") + button.title +', self.script)
 
 
 if __name__ == "__main__":

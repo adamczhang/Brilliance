@@ -1,5 +1,6 @@
 """New-user quality of life in the Desktop app: profile fit hints, load progress, plain-language load
 failures. Host only: no GPU, no network, no radiance process."""
+import hashlib
 import json
 import os
 import shutil
@@ -14,7 +15,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
 from dashboard import Dashboard, load_state  # noqa: E402
-from discover import GIB, describe, normalize, profile_fit  # noqa: E402
+from profile_fit import GIB, profile_fit  # noqa: E402
 from load_failures import explain  # noqa: E402
 
 R9700 = {"bus": 3, "name": "AMD Radeon AI PRO R9700", "bytes": int(31.86 * GIB), "integrated": False}
@@ -65,25 +66,13 @@ class ProfileFitTests(unittest.TestCase):
                 self.assertEqual(fit["state"], "unknown")
                 self.assertEqual(fit["cards"], 0)
 
-    def test_discover_uses_the_same_hint_for_a_shipped_profile(self):
-        profile = item("qwen4-35b-1card-mtp", 1, 39.85, repo="davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4",
-                       file="qwen4-35b-a3b-iq4r-v4.rad")
-        repo = normalize({"id": "davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4", "sha": "a" * 40, "downloads": 5, "likes": 3,
-                          "lastModified": "2026-12-01T00:00:00.000Z", "tags": [],
-                          "siblings": [{"rfilename": "qwen4-35b-a3b-iq4r-v4.rad", "size": int(39.85 * GIB)}]})
-        for card in (R9700, RX9070):
-            with self.subTest(card=card["name"]):
-                row = describe(repo, [profile], {"qwen4exp_fp8"}, [card])
-                self.assertEqual(row["action"]["mode"], "profile")
-                self.assertEqual(row["fit"]["state"], profile_fit(profile, [card])["state"])
-
 
 class CatalogFitTests(unittest.TestCase):
     def test_catalog_rows_carry_the_fit_hint(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         app = Dashboard(SimpleNamespace(desktop=True, user_dir=Path(scratch.name) / "user", state_dir=None,
-                                        observe=None, engine_port=8001, port=1, exe=None, goose=None, model_dir=[]))
+                                        observe=None, engine_port=8001, port=1, exe=None, upi=None, model_dir=[]))
         app.catalog.list = Mock(return_value={"profiles": [item("minicpm5-2b-1card", 1, 3.0),
                                                            item("big-4card", 4, 250)], "local_models": []})
         app.adapters = [R9700, IGPU]
@@ -198,7 +187,7 @@ class FailureCauseTests(unittest.TestCase):
                 found = explain("I starting\n" + line + tail)
                 self.assertEqual(found["cause"], "plugin")
                 self.assertIn(name, found["summary"])
-                self.assertIn("Extract the whole Brilliance ZIP again", found["next"])
+                self.assertIn("Extract the full Brilliance Server ZIP into a new folder.", found["next"])
         adapter = explain("stopped: the Looper adapter of 'qwen4-35b-a3b' is missing: D:/models/hf/0xBakeer/x/a.safetensors "
                           "is not there, and no copy of 0xBakeer/x/a.safetensors is in the model folders (C:\\m); "
                           ".\\serve.ps1 p -Fetch fetches it\nAt C:\\b\\serve.ps1:1850 char:5\n")
@@ -230,7 +219,7 @@ class FailureCauseTests(unittest.TestCase):
         self.assertIsNotNone(cause)
         self.assertEqual(cause["cause"], "plugin")
         self.assertEqual(cause["summary"], "This model needs the ktqi plugin, which this Brilliance is missing.")
-        self.assertIn("Extract the whole Brilliance ZIP again", cause["next"])
+        self.assertIn("Extract the full Brilliance Server ZIP into a new folder.", cause["next"])
         # A wrapped Looper adapter stop is read whole too.
         adapter = explain("serve: cards (-Bus 3): HIP_VISIBLE_DEVICES=2\n"
                           "stopped: the Looper adapter of 'qwen4' is missing: C:/x/hf/a/b/ad.safetensors is \n"
@@ -249,7 +238,7 @@ class FailureCauseTests(unittest.TestCase):
 class LoadStatusTests(unittest.TestCase):
     def dashboard(self):
         app = Dashboard(SimpleNamespace(model_dir=[], state_dir=Path("unused"), exe=None, observe=None,
-                                        engine_port=18111, goose="missing-goose-acp.exe", port=18110))
+                                        engine_port=18111, upi="missing-upi.exe", port=18110))
         app.process = SimpleNamespace(running=lambda: True)
         app.stage = "starting"
         app.profile_model = "tiny"
@@ -329,6 +318,36 @@ class LoadStatusTests(unittest.TestCase):
             server.write_text("E CreateFileMapping: Windows error 1455\n", encoding="utf-8")
             self.assertEqual(app.status()["cause"]["cause"], "commit")
 
+    def test_expert_summary_matches_ppc_session_without_exposing_follower_log(self):
+        app = self.dashboard()
+        app.process, app.stage = None, "idle"
+        start = ("I process-per-card: rank {0} of 2 (job j59368-51199312.s1), one card in this process\n"
+                 "I[{0}] tiers: rank {0} routed experts: VRAM 20.66 GiB (2821), pinned pool 6.96 GiB (948), "
+                 "RAM store 0 B (0 of a 0 B budget), drive 6.82 GiB (967); file tier: 128.00 MiB pinned windows\n")
+        report = ("I[1] mover: 29 dispatches, 561 promotions, 447 demotions, 0 prefetches\n"
+                  "  file tier: 5580 demand reads (10.12 GiB), each a blocking pread\n"
+                  "  expert ram: 0 weights copied from RAM (0.00 GiB) and 5580 relaid from the drive (9.95 GiB)\n"
+                  "I private C:/private/Synthetic/model.rad\n")
+        with tempfile.TemporaryDirectory() as folder:
+            server = Path(folder) / "server.log"
+            follower = server.with_name("server.rank1.log")
+            app.logs = (server,)
+            server.write_text(start.format(0) + "ordinary output\n" * 900, encoding="utf-8")
+            follower.write_text(start.format(1) + report, encoding="utf-8")
+            self.assertFalse(app.status(include_log=False)["expert_streaming"])
+            status = app.status()
+            self.assertNotIn("tiers:", status["log"])
+            lines = status["expert_streaming"]
+            self.assertEqual(len(lines), 4)
+            self.assertIn("Rank 1", lines[2])
+            self.assertIn("RAM store 0 B (0)", lines[2])
+            self.assertIn("0 (0.00 GiB), file reads 5580 (10.12 GiB)", lines[3])
+            self.assertNotRegex(str(status), "Synthetic|j59368")
+            follower.write_text(start.format(1).replace(".s1", ".s2") + report, encoding="utf-8")
+            self.assertEqual(app.status()["expert_streaming"], lines[:2])
+            server.write_text("I next launch\n", encoding="utf-8")
+            self.assertFalse(app.status()["expert_streaming"])
+
 
 def fixture_profile(name, repo, file, tp, extra=""):
     return (f"# brilliance-fetch: {repo} {SHA} {file}\n"
@@ -352,36 +371,64 @@ class QolBrowserTests(unittest.TestCase):
         package = root / "package"
         (package / "profiles").mkdir(parents=True)
         (package / "docs").mkdir()
-        (package / "docs/SERVER.md").write_text("# Fixture server guide", encoding="utf-8")
-        (package / "README.txt").write_text("# Fixture README", encoding="utf-8")
+        for name in ("SERVER", "PERFORMANCE", "REFERENCE", "TROUBLESHOOTING", "AGENT-INSTRUCTIONS", "TERMS-OF-USE"):
+            (package / f"docs/{name}.md").write_text(f"# Fixture {name}", encoding="utf-8")
+        (package / "README.txt").write_text("# Fixture README\n[Memory](docs/PREVIEW.md)", encoding="utf-8")
+        (package / "docs/PREVIEW.md").write_text(
+            "[Models](https://github.com/adamczhang/Brilliance/blob/main/win/SUPPORT.md#memory)", encoding="utf-8")
+        (package / "docs/SUPPORT.md").write_text("## Memory\n[Looper](../docs/LOOP.md)", encoding="utf-8")
+        (package / "docs/LOOP.md").write_text("# Fixture Looper", encoding="utf-8")
         (package / "libexec/brilliance").mkdir(parents=True)
         shutil.copyfile(Path(__file__).resolve().parents[1] / "DASHBOARD.md", package / "docs/DASHBOARD.md")
         profiles = {
             "minicpm5-2b-1card": ("openbmb/MiniCPM5-2B-rad", "minicpm5-2b-iq8r.rad", 1, "MiniCPM5-2B", 3.04),
             "qwen4-35b-1card-df2": ("davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2", "qwen4-35b-a3b-iq4r-v4-df2.rad", 1,
                                     "Qwen4-35B-A3B", 39.85),
-            # Not in recommended.json, so no download size: the first-run card must not offer it.
             "qwen4-35b-1card-mtp": ("davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4", "qwen4-35b-a3b-iq4r-v4.rad", 1, None, None),
             "flashnext-4card": ("keptn/flash-next-rad", "flash-next.rad", 4, "Flash-Next", 120.0),
         }
         for name, (repo, file, tp, _, _) in profiles.items():
             (package / f"profiles/{name}.yaml").write_text(fixture_profile(name, repo, file, tp), encoding="utf-8")
+        name = "minicpm5-2b-1card"
+        repo, file = profiles[name][:2]
+        digest = hashlib.sha256((package / f"profiles/{name}.yaml").read_bytes()).hexdigest()
+        run = dict(case="test", date="2026-12-28", build="b" * 40, edition="server", hardware="fixture",
+                   profile=name, profile_sha256=digest, mode="profile", provider="radiance", version="2.14.0",
+                   reader="llama_fp8", extensions=[], buses=[3], ppc=False, checks=["chat"], limitations=[], result="pass")
+        record = dict(name="MiniCPM5-2B", repo=repo, file=file, source="rad", revision=SHA, bytes=None,
+                      sha256=None, limitations=[], download_profile=name, runs=[run])
+        (package / "libexec/brilliance/verified-models.json").write_text(
+            json.dumps(dict(schema=1, models=[record])), encoding="utf-8")
         (package / "libexec/brilliance/recommended.json").write_text(json.dumps({"recommended": [
             {"profile": name, "family": family, "download_gib": size}
             for name, (_, _, _, family, size) in profiles.items() if size]}), encoding="utf-8")
         state = root / "user/dashboard"
         state.mkdir(parents=True)
+        # Saved results remain usable in a Desktop package without a benchmark runtime.
+        saved = state / "benchmarks" / ("d" * 32)
+        saved.mkdir(parents=True)
+        for filename, data in {
+            "run": dict(created=1700000000, launch=dict(profile=name, buses="3"), phases=["decode"], quick=True),
+            "status": dict(phase="done"),
+            "summary": dict(combined=dict(decode=42), decode=[], prefill=[], concurrency=[]),
+        }.items():
+            (saved / f"{filename}.json").write_text(json.dumps(dict(schema=1, **data)), encoding="utf-8")
         (state / "preferences.json").write_text(json.dumps(
             {"schema": 1, "view": "chat", "welcome_hidden": True, "theme": "dark", "model_scan": {}}), encoding="utf-8")
         for patcher in (patch("dashboard.WIN", package),
+                        patch("desktop_engine.resolve_engine", return_value={
+                            "connected": True, "root": str(package), "exe": str(package / "bin/radiance.exe"),
+                            "selection": None, "installation": str(package), "source": "packaged",
+                            "reason": "", "detail": ""}),
                         patch("dashboard.windows_adapters", return_value=[R9700, IGPU]),
                         patch("dashboard.host_memory", return_value={"total": 64 * GIB, "available": 40 * GIB}),
                         patch.dict(os.environ, {"BRILLIANCE_HF_CACHE": str(root / "store"), "XDG_CACHE_HOME": "",
+                                                "BRILLIANCE_BETTERBENCH_PYTHON": "", "BRILLIANCE_DASHBOARD_SCHEDULER": "",
                                                 "LOCALAPPDATA": str(root / "local")})):
             patcher.start()
             self.addCleanup(patcher.stop)
         app = Fresh(SimpleNamespace(desktop=True, user_dir=root / "user", state_dir=root / "runs", observe=None,
-                                    engine_port=0, port=1, exe=None, goose=None, model_dir=[]))
+                                    engine_port=0, port=1, exe=None, upi=None, model_dir=[]))
         self.addCleanup(app.chat.shutdown)
         sizes = lambda files, _path: {"files": [{**f, "bytes": int(3.04 * GIB)} for f in files],  # noqa: E731
                                       "known_bytes": len(files) * int(3.04 * GIB), "unknown_sources": 0}
@@ -401,8 +448,11 @@ class QolBrowserTests(unittest.TestCase):
         print(call.stderr, file=sys.stderr)
         self.assertEqual(call.returncode, 0, call.stdout + call.stderr)
         report = json.loads(call.stdout.strip().splitlines()[-1])
-        self.assertIn("welcome-and-folders", report["results"])
-        self.assertEqual(len(report["results"]), 17, report)
+        self.assertCountEqual(report["results"], [
+            "verified-models", "help-and-folders", "bench-history", "verified-review", "gpu-picker-igpu", "glossary-terms",
+            "load-progress", "load-failure-cause", "first-start-note", "still-stopping", "key-refusal-clears",
+            "chat-mode-choice", "qol-layout",
+        ])
         self.assertEqual(report["launch_calls"], 0)
         self.assertTrue(all(report[f"screenshot_{where}_{width}"] for where in ("chat", "models") for width in (1280, 390)))
         # Nothing was downloaded or started.

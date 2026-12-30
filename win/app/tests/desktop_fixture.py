@@ -13,11 +13,12 @@ def main():
     options.add_argument("--port", type=int, required=True, choices=[0])
     options.add_argument("--user-dir", type=Path, required=True)
     options.add_argument("--state-dir", type=Path, required=True)
-    options.add_argument("--goose", type=Path, required=True)
+    options.add_argument("--upi", type=Path, required=True)
     received = options.parse_args()
     root = received.state_dir.parent.parent
     assert received.user_dir == root / "user"
-    assert Path(sys.executable).is_file() and received.goose.is_file()
+    assert Path(sys.executable).is_file() and received.upi.is_file()
+    assert received.upi == Path(__file__).resolve().parents[1] / "tools/upi/upi.exe"
 
     from d1_dashboard import Dashboard, Server
 

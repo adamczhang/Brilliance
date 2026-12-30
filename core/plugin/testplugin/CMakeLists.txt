@@ -34,11 +34,14 @@ if(WIN32)
   file(CONFIGURE OUTPUT "${_brl_hostgap_def}"
        CONTENT "LIBRARY brilliance_host.dll\nEXPORTS\n  brl_radtest_absent_host_export\n" @ONLY)
   execute_process(
-    COMMAND "${BRL_LIB_TOOL}" /nologo /machine:x64 "/def:${_brl_hostgap_def}" "/out:${_brl_hostgap_lib}"
+    COMMAND "${BRL_LIB_TOOL}" /nologo /machine:x64 "/def:${_brl_hostgap_def}" "/out:${_brl_hostgap_lib}.tmp"
     RESULT_VARIABLE _brl_rc OUTPUT_VARIABLE _brl_out ERROR_VARIABLE _brl_err)
   if(NOT _brl_rc EQUAL 0)
     message(FATAL_ERROR "brilliance: making ${_brl_hostgap_lib} failed:\n${_brl_out}${_brl_err}")
   endif()
+  # Match the host import library's timestamp policy on an unchanged configure.
+  file(COPY_FILE "${_brl_hostgap_lib}.tmp" "${_brl_hostgap_lib}" ONLY_IF_DIFFERENT)
+  file(REMOVE "${_brl_hostgap_lib}.tmp")
   rad_add_plugin(radtest_hostgap testkernels/hostgap SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/sdk_fixture.cc)
   target_compile_definitions(radtest_hostgap PRIVATE RADTEST_hostgap=1)
   target_link_libraries(radtest_hostgap PRIVATE "${_brl_hostgap_lib}")

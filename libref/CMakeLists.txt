@@ -33,14 +33,13 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT IS_DIRECTORY "${RE
   target_compile_definitions(libref PRIVATE REF_NO_NEMOCHONK=1)
 else()
   # Brilliance: Radiance 2.11 ships its own NemoChonk references in this directory. The Windows
-  # build keeps the plugin's copies (plugin/nemochonk/UPSTREAM.md), so the stock three leave the glob.
+  # build keeps only the distinct GDP and sparse attention overrides. Stock owns wide residuals.
   get_target_property(_ref_srcs libref SOURCES)
-  list(FILTER _ref_srcs EXCLUDE REGEX "/libref/ref_(gdp|sdsa|wres)\\.cpp$")
+  list(FILTER _ref_srcs EXCLUDE REGEX "/libref/ref_(gdp|sdsa)\\.cpp$")
   set_property(TARGET libref PROPERTY SOURCES ${_ref_srcs})
   target_sources(libref PRIVATE
     "${REF_NEMOCHONK_DIR}/ref_gdp.cpp"
-    "${REF_NEMOCHONK_DIR}/ref_sdsa.cpp"
-    "${REF_NEMOCHONK_DIR}/ref_wres.cpp")
+    "${REF_NEMOCHONK_DIR}/ref_sdsa.cpp")
   target_include_directories(libref PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 

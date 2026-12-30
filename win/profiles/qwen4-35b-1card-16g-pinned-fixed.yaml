@@ -1,0 +1,36 @@
+# Brilliance profile: Qwen4 35B DFlash2, 14 GiB cap, pinned overflow, fixed placement.
+# Based on qwen4-35b-1card-16g.yaml.
+# All routed experts must fit in VRAM or the pinned pool. A tight budget can prevent loading.
+# Fixed placement disables live expert promotion and cache loans.
+# SHA-256 4c352ed3c09b60c9f5846059f29b21cf05da381ecc34822845ef3a1cf98924d1
+# brilliance-fetch: davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2 7cec5d629cdc6d933266bef30302212e95e1ba53 qwen4-35b-a3b-iq4r-v4-df2.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-memory-mib: 14336
+scheduler:
+  load-timeout: 600s
+models:
+  qwen4-35b-a3b:
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 2
+    max-model-len: 65536
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 8960
+    weights-disk-tier: false
+    expert-ram-mib: 0
+    deterministic: true
+    prefix-cache-mib: 0
+    checkpoint-slots: 4
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    vision-tower-placement: ram
+    ngram-placement: disk
+    # Read the 19.07 GiB table into reclaimable file cache at startup to avoid stalls on first use.
+    # Skip the read unless available host RAM covers the table and the 6 GiB floor.
+    ngram-warm: true

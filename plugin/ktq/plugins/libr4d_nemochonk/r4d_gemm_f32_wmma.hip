@@ -74,10 +74,12 @@ void nemo_gemm_nt_f32_wmma_kernel(
     float* __restrict__ Y,
     int M, int N, int K,
     int64_t a_ld, int64_t b_ld, int64_t y_ld,
-    bool a_al8, bool b_al8)
+    bool a_al8, bool b_al8, uint32_t gx)
 {
-    __shared__ __align__(16) uint16_t sA[2][kBM * kLdsStr];
-    __shared__ __align__(16) uint16_t sB[2][kBN * kLdsStr];
+    extern __shared__ __align__(16) uint16_t smem[];
+    uint16_t (*const sA)[kBM * kLdsStr] = reinterpret_cast<uint16_t (*)[kBM * kLdsStr]>(smem);
+    uint16_t (*const sB)[kBN * kLdsStr] = reinterpret_cast<uint16_t (*)[kBN * kLdsStr]>(
+        smem + 2 * kBM * kLdsStr);
 
     const int tid  = (int)threadIdx.x;
     const int wave = tid >> 5;
@@ -87,8 +89,11 @@ void nemo_gemm_nt_f32_wmma_kernel(
     const int n_ln = lane & 15;
     const int hh   = lane >> 4;
 
-    const int m0 = (int)blockIdx.y * kBM;
-    const int n0 = (int)blockIdx.x * kBN;
+    const uint32_t lin = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const uint32_t by  = lin / gx;
+    const uint32_t bx  = lin - by * gx;
+    const int m0 = (int)by * kBM;
+    const int n0 = (int)bx * kBN;
     if (m0 >= M) return;
 
     v8f acc[2][2];
@@ -194,11 +199,14 @@ void nemo_gemm_nt_f32_w32_wmma_kernel(
     float*          __restrict__ Y,
     int M, int N, int K,
     int64_t a_ld, int64_t b_ld, int64_t y_ld,
-    bool a_al8, bool b_al4)
+    bool a_al8, bool b_al4, uint32_t gx)
 {
-    __shared__ __align__(16) uint16_t sA[2][kBM * kLdsStr];
-    __shared__ __align__(16) uint16_t sBh[2][kBN * kLdsStr];
-    __shared__ __align__(16) uint16_t sBl[2][kBN * kLdsStr];
+    extern __shared__ __align__(16) uint16_t smem[];
+    uint16_t (*const sA)[kBM * kLdsStr]  = reinterpret_cast<uint16_t (*)[kBM * kLdsStr]>(smem);
+    uint16_t (*const sBh)[kBN * kLdsStr] = reinterpret_cast<uint16_t (*)[kBN * kLdsStr]>(
+        smem + 2 * kBM * kLdsStr);
+    uint16_t (*const sBl)[kBN * kLdsStr] = reinterpret_cast<uint16_t (*)[kBN * kLdsStr]>(
+        smem + 2 * kBM * kLdsStr + 2 * kBN * kLdsStr);
 
     const int tid  = (int)threadIdx.x;
     const int wave = tid >> 5;
@@ -208,8 +216,11 @@ void nemo_gemm_nt_f32_w32_wmma_kernel(
     const int n_ln = lane & 15;
     const int hh   = lane >> 4;
 
-    const int m0 = (int)blockIdx.y * kBM;
-    const int n0 = (int)blockIdx.x * kBN;
+    const uint32_t lin = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const uint32_t by  = lin / gx;
+    const uint32_t bx  = lin - by * gx;
+    const int m0 = (int)by * kBM;
+    const int n0 = (int)bx * kBN;
     if (m0 >= M) return;
 
     v8f acc[2][2];
@@ -342,22 +353,26 @@ extern "C" int r4d_rad_nemo_gemm_nt_f32_wmma(const RadArgs* a, RadStream s) {
     const bool a_al8 = (((uintptr_t)ta->data & 15u) == 0u) && ((a_ld & 7) == 0);
     const uint32_t gx = (uint32_t)((N + kBN - 1) / kBN);
     const uint32_t gy = r4d_cliff_rows((uint32_t)((M + kBM - 1) / kBM), gx, (uint32_t)(kThreads / 32));
-    const dim3 grid(gx, gy, 1u);
+    const long long gtot = (long long)gx * (long long)gy;
+    if (gtot < 1 || gtot > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+    const dim3 grid((uint32_t)gtot, 1u, 1u);
 
     if (tb->dtype == RAD_F32) {
         const bool b_al4 = (((uintptr_t)tb->data & 15u) == 0u) && ((b_ld & 3) == 0);
-        return R4D_EMIT((hipStream_t)s, nemo_gemm_nt_f32_w32_wmma_kernel, grid, dim3(kThreads), 0,
+        constexpr uint32_t kW32Lds = (uint32_t)(sizeof(uint16_t) * (2 * kBM * kLdsStr + 4 * kBN * kLdsStr));
+        return R4D_EMIT((hipStream_t)s, nemo_gemm_nt_f32_w32_wmma_kernel, grid, dim3(kThreads), kW32Lds,
                         (const uint16_t*)ta->data, (const float*)tb->data, (float*)ty->data,
                         (int)M, (int)N, (int)K,
                         (int64_t)a_ld, (int64_t)b_ld, (int64_t)y_ld,
-                        a_al8, b_al4);
+                        a_al8, b_al4, gx);
     }
     if (tb->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
 
     const bool b_al8 = (((uintptr_t)tb->data & 15u) == 0u) && ((b_ld & 7) == 0);
-    return R4D_EMIT((hipStream_t)s, nemo_gemm_nt_f32_wmma_kernel, grid, dim3(kThreads), 0,
+    constexpr uint32_t kBf16Lds = (uint32_t)(sizeof(uint16_t) * (2 * kBM * kLdsStr + 2 * kBN * kLdsStr));
+    return R4D_EMIT((hipStream_t)s, nemo_gemm_nt_f32_wmma_kernel, grid, dim3(kThreads), kBf16Lds,
                     (const uint16_t*)ta->data, (const uint16_t*)tb->data, (float*)ty->data,
                     (int)M, (int)N, (int)K,
                     (int64_t)a_ld, (int64_t)b_ld, (int64_t)y_ld,
-                    a_al8, b_al8);
+                    a_al8, b_al8, gx);
 }

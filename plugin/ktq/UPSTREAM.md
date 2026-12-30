@@ -1,5 +1,123 @@
 # radiance-ktq
 
+## ktq-2.14.0-r0.7.17, 2026-12-29
+
+[KTQuant/radiance-ktq](https://git.stilldeadco.de/ktquant/radiance-ktq/src/tag/ktq-2.14.0-r0.7.17)
+at tag object `74c9cf7cd77b99cbea46c5dc93edcfe9d2912f65`, commit
+`1d56478575b4b6163f561ad3dbb106f264d90eb4`. Radiance 2.14.0, ABI 54.
+Apache-2.0 with MIT notices. LICENSE, LICENSES and NOTICE are unchanged.
+
+Use the r0.7.15 Windows map and exclusions below for the entire bundle.
+The release changes 38 mapped files. There are no new package entries,
+SDK header changes or changes to the NemoSand input, HEPH or legacy EXL3
+and exl3i readers. Rebuild all KTQ DLLs together.
+
+- `common/ktq_arch/ktq_dense_op.h` keeps the container activation mode
+  by default. An f16 weight stays f16 unless the user opts in. The new
+  `:ffn` suffix on `RADIANCE_KTQ_PREFILL` limits an override to FFN
+  weights. In `plugins/ktqi`, CUB i8g128 uses dynamic scales per row
+  and 128 K values for prefill. Its default threshold keeps rows 1–128
+  in f16 even with `int8-verify`. Take the matching common, KTQI,
+  Gemma, Glimmer and Qwen4 tests with the Windows allocation and cast fixes.
+- Take KTQI reranking and the launch changes in KTQI, Bailing, Glimmer
+  and NemoChonk. Preserve 64-bit device offsets, per-card sections and
+  abort checks. In `common/r4d/r4d_ar_seq.h` and the Nano reductions,
+  count logical MTP rows or blocks for slot parity after flattening.
+- Three Nano kernels need Windows-specific merges. In
+  `r4d_gdp_update_rsplit.hip`, retain the checked anchor slots and
+  Windows scratch allocation. Use the tag's dynamic shared memory and
+  three-row convolution chunks at 256 threads. In
+  `r4d_mqa_sparse_pair_h256.hip`, the 16-head single-query path keeps
+  the Windows BF16 query math and 64-bit addressing. It stages half
+  the accumulators in the same shared layout as the two-query path.
+  The updated `r4d_mqa_sparse_fp8w.h` remains unused on Windows.
+  In `r4d_router_sigmoid_fused.hip`, flatten the Windows router's
+  single 16-row band and keep its bounds and stride checks.
+- Upstream's Hy4.1 peer junction stays with stock Radiance on Windows.
+  The optional Gemma and experimental Qwen4 kernel libraries, Qwen3.5,
+  quantizer, catalog generator, Linux tools and examples remain excluded.
+
+## ktq-2.14.0-r0.7.15, 2026-12-28
+
+[KTQuant/radiance-ktq](https://git.stilldeadco.de/ktquant/radiance-ktq/src/tag/ktq-2.14.0-r0.7.15)
+at tag object `9688bc9bc63886958a37b668db0861b4f3a6c846`, commit
+`f1fbe75817efd333dbde93f0bf15a08dbc3f066b`. Radiance 2.14.0, ABI 54.
+Apache-2.0 with MIT notices. Upstream LICENSE, LICENSES and NOTICE are
+unchanged since r0.7.12. Keep the additional Windows NOTICE credits.
+
+The whole Windows family follows this tag. Rebuild the architecture and
+kernel DLLs together, including the unchanged HEPH implementation under
+its Windows name `libr4d_heph`. Individual plugin updates remain disabled.
+Use the r0.7.12 file map below with these additions at the same paths.
+
+- `plugins/nemotron35_embed_ktq/` and `common/ktq_arch/rad_block_ministral3_ktq.h`
+  provide the TP1 bidirectional `mistral3` reader for Nemotron 3.5 Embed
+  and Rerank. The reader requires whole inputs, at most 32,768 tokens
+  of context, no drafting and no audio. The native reader keeps BF16.
+- `plugins/gemma4_ktq/` includes the unified header and supports the
+  Gemma 4 E4B graph with the Bolt DFlash drafter. Both new readers claim
+  `ktq` and legacy `exl3` and use `ktqi` with stock kernels. Omit the
+  optional `libr4d_gemma4` optimizations. The graph has stock fallbacks.
+- Take the two directories' sources, CMake files and tests. Leave their
+  Linux READMEs upstream. The Windows claim tests export the three
+  metadata accessors used by the probes. The Gemma host embedding test
+  loads the built `libref` by path through Brilliance's loader shim.
+
+Changes to the existing map and Windows adaptations follow.
+
+- Keep the Windows basename handling in `common/tests/rad_test.h` and
+  the Bailing host test. A drive-qualified executable path otherwise
+  puts a colon and directory separators into the temporary name.
+- KTQI and Nano flatten the gfx12 prefill grids. KTQI also updates CUB
+  verification, MoE prefill and narrow K-splits. Keep aligned frees in
+  the Windows host test and 64-bit offsets in the new Nano scratch path.
+- Glimmer adds the `int8-verify` enum alongside Windows' `swa-kv-bf16`.
+  Its two private sandwich reductions take an optional prefetch weight.
+  Preserve the per-layer KV settings, process-per-card sections and abort
+  checks. Keep the existing Windows Glimmer and Nano host-mailbox paths.
+- Nano uses the SDK GDP anchor capacity and rejects aliased anchor and
+  factor slots in both Windows fused paths. The new graph disables MTP
+  join prefetch and guards the build slot. Neither change alters the
+  NemoSand overlay's insertion points. Update its input hash in
+  `sdk.cmake`. The four installed KTQ header hashes are unchanged.
+- Qwen4 passes the GDN head ratio and accepts the new MTP metadata key.
+  Hy4.1 stages streamed KV after the junction. Keep its five Windows
+  delta operations and leave upstream's peer reduction and MLA overrides
+  to stock Radiance. All other plugin exclusions from r0.7.12 stand.
+
+## ktq-2.13.0-r0.7.12, 2026-12-28
+
+[KTQuant/radiance-ktq](https://git.stilldeadco.de/ktquant/radiance-ktq/src/tag/ktq-2.13.0-r0.7.12)
+at tag object `b98eac299aa64e91e76c86778dcad26c9608e014`, commit
+`628080e901b2dcaae5491b3bd6a79cb0d112812a`. Radiance 2.13.0, ABI 53.
+Apache-2.0 with MIT notices as recorded in NOTICE.
+
+The Windows bundle updates KTQ as one family. Individual plugin updates
+are disabled. The installed Windows names and the kernel order in existing
+profiles stay stable.
+
+- Use the stable tag's `common/heph`, `common/ktq_arch/heph_moe_bank.h`
+  and `plugins/ktqi_heph` together. Windows calls that kernel library
+  `libr4d_heph`. This supersedes the separate V1-Next overlay described below.
+- Update `common/ktqimport`, `common/ktq_arch`, `plugins/ktqi` and the
+  Muse Glimmer architecture and kernels together. M595 v2.3 uses the
+  `cub` codebook. Its basename and rate match v2.2, which uses `mad`.
+  Determine the encoding from the weight metadata.
+- Preserve the Windows per-layer Glimmer KV option, Hy4.1 KTQ claim
+  boundaries, legacy EXL3 support, and the shared-memory transport for
+  one process per card. Both the Glimmer and Nano kernel libraries must
+  export `rad_ppc_open_gates` in standalone and in-tree Windows builds.
+- Keep the Windows `mla_row_norm_rope_store` signature in Hy4.1 attention
+  and DFly, for both rotary modes. The kernel reads the cache tensor's
+  dtype at issue. Passing `kv_dtype` at declaration fails the schema check.
+  The separate KV stores still require their original dtype parameters.
+- Follow the earlier file map for Qwen4, Bailing, Hy4.1, Nano and Glimmer.
+  Keep the Windows subset of architecture and kernel libraries. The
+  upstream quantizer, Linux launch tools and additional architectures
+  are outside the serving bundle.
+
+The earlier entries record the source and changes at each previous revision.
+
 ## ktq-2.13.0-r0.7.8, 2026-12-25
 
 [KTQuant/radiance-ktq](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/src/tag/ktq-2.13.0-r0.7.8)

@@ -51,7 +51,7 @@ std::string cards_text() {
 int usage(const char* what) {
     std::fprintf(stderr, "radiance --list-cards: %s\n"
                          "usage: radiance --list-cards [--out FILE [--for-pid PID]]\n"
-                         "  the HIP runtime's devices with their PCI addresses (win\\serve.ps1 -Bus)\n", what);
+                         "  the HIP runtime's devices with their PCI addresses (Brilliance Server.cmd option -Bus)\n", what);
     return 2;
 }
 

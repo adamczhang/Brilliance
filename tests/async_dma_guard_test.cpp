@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -161,7 +162,7 @@ TEST(concurrent_streams_async_copies_and_event_waits_are_race_free) {
     CHECK_EQ(failures.load(), 0);
 }
 
-/* 4. Audit 51 / a93c1ef3 / Bug #6: TpStepLock + TpCardPause concurrency contract under TSan.
+/* 4. TpStepLock + TpCardPause concurrency contract under TSan.
  *    - Per-card TpStepLock is exclusive for both TP=1 and TP>=2 so co-resident GPU queues never
  *      overlap on the same card (preventing gfx1201 MES CWSR preemption hazards).
  *    - While a remapper holds TpCardPause, ZERO workers may be active inside TpStepLock!
@@ -320,11 +321,11 @@ TEST(a_nested_card_pause_on_one_thread_does_not_wait_for_itself) {
     CHECK_EQ(again.gates.size(), (size_t)2);
 }
 
-/* 8. Brilliance: a pause that found no active card holds nothing, so it must not stand in for a
- *    nested one: a model that starts serving in between is then paused by the inner pause. */
+/* 8. Brilliance: an empty request pauses only active cards. With none active, the outer pause
+ *    must leave a nested pause free to lock a card that starts serving in between. */
 TEST(a_card_pause_that_locked_nothing_does_not_cover_a_nested_one) {
-    TpCardPause outer({ 0 });
-    CHECK(outer.gates.empty());
+    TpCardPause outer({});
+    REQUIRE(outer.gates.empty());  /* step.join() below runs while outer is still alive */
     TpGateActive serving({ 0 });
     std::atomic<bool> stepped{ false };
     std::thread step;
@@ -340,6 +341,55 @@ TEST(a_card_pause_that_locked_nothing_does_not_cover_a_nested_one) {
     }
     step.join();
     CHECK(stepped.load());
+}
+
+/* 9. Explicit targets include inactive cards alongside all active ones. */
+TEST(card_pause_covers_an_explicit_inactive_card_and_the_active_cards) {
+    TpGateActive serving({ 1 });
+    {
+        TpCardPause pause({ 0 });
+        CHECK_EQ(pause.gates.size(), (size_t)2);
+        CHECK(tp_gate_contended({ 0 }));
+        CHECK(tp_gate_contended({ 1 }));
+    }
+    CHECK(!tp_gate_contended({ 0 }));
+    CHECK(!tp_gate_contended({ 1 }));
+}
+
+/* 10. A pause taken inside another on the same thread returns at once and leaves the outer one held.
+ *    Engine::start() pauses around load_weights(), whose copy_table() pauses again to pin the
+ *    n-gram table, with a co-resident engine active on the card. Detached with a deadline, so a
+ *    regression is reported here rather than blocking before any result. */
+TEST(nested_card_pause_on_one_thread_does_not_deadlock) {
+    struct State {
+        std::atomic<bool> inner_done{ false }, finish{ false }, stepped{ false }, done{ false };
+        TpGateActive      resident{ { 0 } };
+    };
+    auto st = std::make_shared<State>();
+    auto wait_for = [](const std::atomic<bool>& f, int ms) {
+        for (int i = 0; i < ms && !f.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return f.load();
+    };
+    std::thread([st] {
+        {
+            TpCardPause outer({ 0 });
+            { TpCardPause inner({}); }
+            st->inner_done.store(true);
+            while (!st->finish.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        st->done.store(true);
+    }).detach();
+    REQUIRE(wait_for(st->inner_done, 5000));
+
+    std::thread([st] {
+        TpStepLock lk({ 0 }, /*acquire=*/true);
+        st->stepped.store(true);
+    }).detach();
+    CHECK(!wait_for(st->stepped, 50));   /* the inner pause's end did not release the card */
+    st->finish.store(true);
+    CHECK(wait_for(st->stepped, 5000));
+    CHECK(wait_for(st->done, 5000));
 }
 
 RAD_TEST_MAIN()

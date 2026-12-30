@@ -46,12 +46,15 @@ queue. It is the subject of Radiance issue 1008, and it is core code.
 | `arch/mistrallarge5/rad_block_gdp.h` | the same path | Fused `gdp_update` only where the ABI has its operands; the decay floor under both names |
 | `arch/mistrallarge5/rad_block_latent_moe.h` | the same path | Sets this tree's `router_bias_logit` for the logit-space router |
 | `arch/mistrallarge5/rad_block_sdsa.h` | the same path | The indexer's scores as rows by columns (`score_view`), upstream one flat run |
-| `arch/mistrallarge5/{rad_block_wide_resid,rad_block_ml5_mtp,rad_block_vision,chat}.h` | the same path | No |
+| `arch/mistrallarge5/{rad_block_wide_resid,rad_block_ml5_mtp}.h` | the same path | No |
 | `arch/mistrallarge5/brl_mesh_compat.h` | Brilliance | |
-| `libr4d/{r4d_gdp,r4d_nemochonk_elem_bf16,r4d_attn_mqa_sparse_h256,r4d_quant_pow2_e4m3}.hip`, `r4d_wres_wrn.h` | `libr4d/`, the same names | 64-bit `long` (`win/tools/llp64_sweep.py`) |
+| `libr4d/{r4d_gdp,r4d_nemochonk_elem_bf16}.hip`, `r4d_wres_wrn.h` | `libr4d/`, the same names | 64-bit `long` (`win/tools/llp64_sweep.py`) |
 | `libr4d/r4d_rows.cpp` | rows and constraints of `libr4d/r4d_rows.cpp`, shapes of `r4d_shapes.cpp`, two schemas of `abi/rad_op_schemas.h` | Collected into one table of 20 rows |
 | `../../tests/radiance_mesh_mistrallarge5_test.cpp` | `tests/mistrallarge5_test.cpp` | Without its pipeline case; Brilliance's cases at the end |
 
+Radiance Core supplies the chat and vision headers in `arch/mistrallarge5` and the unchanged
+`libr4d/r4d_attn_mqa_sparse_h256.hip` and `libr4d/r4d_quant_pow2_e4m3.hip` sources. Mesh
+still compiles those units into its own DLL with its own dispatch recording symbols.
 Every other header the kernels read (`r4d_*.h`, `kernelcommon`) and `r4d_keyed.hip` come from this tree.
 
 ## Shared kernel contracts

@@ -1,0 +1,37 @@
+# Brilliance profile: opt-in expert streaming for ling-sante-w4a8-2card.yaml
+# Reduce the pinned pool from 16,384 to 4,096 MiB, including staging.
+# Budget up to 16 GiB of ordinary RAM for routed experts beyond VRAM and the pool.
+# Both budgets are totals across ranks. Copying experts on demand can slow decoding.
+# The original .rad file supplies any missing experts. File reads can be much slower.
+# Each rank has 2 GiB of pool space before file staging. The KV cache stays on the cards.
+# MIT (inclusionAI), /terms/licenses/ling-sante-mit.
+# brilliance-fetch: keptn/ling-3.0-flash-sante-w4a8 6bd26bf59df74389c47b48657397e662d76006e9 ling-3.0-flash-sante-w4a8.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libavx
+memory:
+  gpu-headroom-mib: 1536
+scheduler:
+  load-timeout: 1200s
+models:
+  ling-3.0-flash-sante:
+    model: D:/models/hf/keptn/ling-3.0-flash-sante-w4a8/ling-3.0-flash-sante-w4a8.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 16384
+    max-model-len: 65536
+    max-num-seqs: 1
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 2
+    draft-window: fixed
+    mm-max-patches: 0
+    temp: 1.0
+    top-p: 0.95
+    chat-template-kwargs: {"enable_thinking":false}
+    deterministic: false

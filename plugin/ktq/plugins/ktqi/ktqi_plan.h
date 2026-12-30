@@ -6,7 +6,7 @@
 /* ktqi_plan.h -- the per-lane bit plan of KTQ's decode (fractional K = KA + n/16, sub-1 salted 0-bit reads),
  * generalizing Plan<BITS> (ktqr4d_common.hip.h). Plain C, used by the HIP kernels (__device__, the rate
  * arrives at run time) and by the host test (tests/ktqi_plan_test.c), which emulates the lane's extraction and checks
- * every lane / run / rate against the oracle (common/ktqi_decode.c).
+ * every lane / run / rate against the oracle (common/ktqimport/common/ktqi_decode.c).
  *
  * The record (stored plane = the kernel's operand) is exllamav3's tile stream: tile (tk, tn) at (tk nt + tn) of
  * 8 K u32 words (K = KA + popcount(MASK)/16: bpb = 16 KA + popcount bits per 16 positions, WORDS = bpb / 2), one
@@ -37,7 +37,7 @@ typedef struct {
     unsigned xr[2][4];   /* salt XOR (0 unless a 0-bit position) */
 } KtqiPlan;
 
-/* exllamav3's frac_mask: n extra bits a 16 positions, evenly spread (common/ktqi_decode.c ktqi_mask) */
+/* exllamav3's frac_mask: n extra bits a 16 positions, evenly spread (common/ktqimport/common/ktqi_decode.c ktqi_mask) */
 KTQI_HD unsigned ktqi_mask_n(int n) {
     unsigned m = 0; for (int i = 0; i < 16; i++) if (((i + 1) * n) / 16 - (i * n) / 16) m |= 1u << i; return m;
 }

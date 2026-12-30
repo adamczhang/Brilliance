@@ -1,0 +1,11 @@
+Nemotron-3.5-Embed-1B — origin notices
+
+Original model: nvidia/Nemotron-3.5-Embed-1B-BF16
+  https://huggingface.co/nvidia/Nemotron-3.5-Embed-1B-BF16
+Base model: mistralai/Ministral-3-3B-Instruct-2512-BF16
+License: OpenMDW License Agreement, version 1.1 (OpenMDW-1.1) — see LICENSE
+  https://openmdw.ai/license/1-1/
+
+This .rad container is a conversion of the original checkpoint to the Radiance RAD2 format
+(rad-convert, stilldeadcode/radiance:2.9.0, 2026-12-16). The weights are unmodified: BF16
+exactly as the original checkpoint ships them. Conversion and packaging by nuvoid.

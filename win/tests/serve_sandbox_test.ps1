@@ -1,19 +1,21 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Brilliance: win\serve.ps1 on a profile of several models -- the entries that need more cards than
+  Brilliance: manage.py serve on a profile of several models -- the entries that need more cards than
   radiance will see are dropped and named, and radiance reads a copy of the profile less them. No
   card is used.
 .DESCRIPTION
   ctest runs it (win\tests\CMakeLists.txt) with the radiance.exe of the build tree:
     powershell -File win\tests\serve_sandbox_test.ps1 -Exe build-win\host\bin\radiance.exe
-  BRILLIANCE_SERVE_TEST_DEVICES hands serve.ps1 the test machine's device table (the iGPU, then buses 6, 3, 9,
+  BRILLIANCE_SERVE_TEST_DEVICES hands the manager a device table (the iGPU, then buses 6, 3, 9,
   32), so the HIP runtime is never asked; radiance runs only as --check. Exit 0 when every check
   holds, 1 otherwise (each failure printed).
 #>
 param([Parameter(Mandatory)][string]$Exe)
 $ErrorActionPreference = 'Stop'
-$serve = (Resolve-Path (Join-Path $PSScriptRoot '..\serve.ps1')).Path
+. (Join-Path $PSScriptRoot 'serve_fixture.ps1')
+$python = Get-ServePython
+$manager = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\engine\manage.py')).Path
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
 $script:failed = 0
 $script:checks = 0
@@ -29,7 +31,7 @@ function Serve([string[]]$a) {
   foreach ($k in $all.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $all[$k]) }
   try {
     $ErrorActionPreference = 'Continue'
-    $o = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $serve @a 2>&1 | ForEach-Object { "$_" }
+    $o = & $python -I -B $manager serve @a 2>&1 | ForEach-Object { "$_" }
     return [pscustomobject]@{ Out = ($o -join "`n"); Rc = $LASTEXITCODE }
   } finally {
     foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
@@ -42,7 +44,7 @@ function DerivedOf([string]$out) {
   if ($out -match '(?m)radiance reads (.+?), the profile less those') { return $Matches[1] }
   return ''
 }
-# A path as serve.ps1's -WhatIf prints it on radiance's command line (its Quote-Arg): in double
+# A path as -WhatIf prints it on radiance's command line: in double
 # quotes when it holds a space.
 function Quoted([string]$p) { if ($p -match '[\s"]') { return "`"$p`"" } return $p }
 

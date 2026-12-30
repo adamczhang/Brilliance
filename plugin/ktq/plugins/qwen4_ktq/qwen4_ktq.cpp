@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // SPDX-FileCopyrightText: Copyright 2026 Hero422
 // SPDX-FileCopyrightText: Copyright 2026 eddie168
-/* qwen4_ktq.cpp -- Qwen4-Exp / Qwen4-MoE / Qwen 4 dense KTQ architecture plugin (ABI 52).
+/* qwen4_ktq.cpp -- Qwen4-Exp / Qwen4-MoE / Qwen 4 dense KTQ architecture plugin (ABI 53).
  *
  * One source builds three architecture claims compiled into qwen4_ktq.so:
  *   - ("qwen4exp", "ktq"): model_type "qwen4_exp" (Qwen3.8-Flash-Next, Qwen4-35B-A3B-1118)
@@ -30,7 +30,10 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -316,6 +319,7 @@ struct Model {
     rad_buf          b_gq = 0, b_gk = 0, b_gv = 0, b_gdec = 0, b_gbeta = 0, b_gkkt = 0;
     ActQ             a_go{};
     KtqAqBuf         aq{};
+    KtqNtPrepBuf     nt_prep{};
 #if QWEN4_KTQ_DENSE
     rad_buf          b_ffn_gu = 0, b_ffn = 0;
 #else
@@ -368,16 +372,90 @@ static const char* meta_val(const RadModelMeta* m, const char* key) {
     return nullptr;
 }
 
-static int dflash_kind(const RadModelMeta* meta) {
-    const char* da = rad_meta_gets(meta, "draft.architectures", "");
-    if (!da || !std::strstr(da, "DFlash")) return 0;
-    return std::strstr(da, "DFlash2") ? 2 : 1;
-}
-
-static long long dflash_block(const RadModelMeta* meta) {
-    long long bs = rad_meta_geti(meta, "draft.block_size", 0);
-    if (bs <= 0) bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 0);
-    return bs > 0 ? bs : 0;
+static bool dflash2_meta_problem(const RadModelMeta* meta, char* why, size_t n) {
+    const int64_t n_layer = meta->n_layers;
+    const char* aux = rad_meta_gets(meta, "draft.aux_hidden_state_layer_ids", nullptr);
+    if (aux) {
+        int raw[64];
+        int named = 0;
+        for_each_token(aux, [&](const char*, size_t) { return ++named < 64; });
+        const int kept = parse_layer_ids(aux, n_layer + 1, raw, 64);
+        bool zero_tap = false;
+        for (int i = 0; i < kept; ++i)
+            if (raw[i] < 1) zero_tap = true;
+        if (kept <= 0 || kept != named || zero_tap) {
+            std::snprintf(why, n, "draft.aux_hidden_state_layer_ids '%s' does not name %s of this "
+                          "model's %lld layers", aux,
+                          (kept <= 0 || zero_tap) ? "valid" : "only", (long long)n_layer);
+            return true;
+        }
+    } else {
+        const char* ids = rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr);
+        if (!ids) ids = rad_meta_gets(meta, "draft.target_layer_ids", nullptr);
+        int taps[64];
+        int named = 0;
+        for_each_token(ids, [&](const char*, size_t) { return ++named < 64; });
+        const int kept = parse_layer_ids(ids, n_layer, taps, 64);
+        if (kept <= 0 || kept != named) {
+            std::snprintf(why, n, "draft.dflash_config.target_layer_ids '%s' does not name %s of this "
+                          "model's %lld layers", ids ? ids : "", kept <= 0 ? "any" : "only",
+                          (long long)n_layer);
+            return true;
+        }
+    }
+    const char* bs_val = meta_val(meta, "draft.dflash_config.block_size");
+    if (!bs_val) bs_val = meta_val(meta, "draft.block_size");
+    const long long bs = dflash_block(meta);
+    if (bs_val && *bs_val && bs < 2) {
+        std::snprintf(why, n, "block_size is %s (must be >= 2)", bs_val);
+        return true;
+    }
+    const char* pre = drafter_layer_prefix(meta);
+    char key[160];
+    auto geti = [&](const char* k) {
+        std::snprintf(key, sizeof key, "%s%s", pre, k);
+        return rad_meta_geti(meta, key, 0);
+    };
+    auto getf = [&](const char* k) {
+        std::snprintf(key, sizeof key, "%s%s", pre, k);
+        return rad_meta_getf(meta, key, 0.0);
+    };
+    const long long layers = geti("num_hidden_layers"), hd = geti("head_dim");
+    const long long heads = geti("num_attention_heads"), kvh = geti("num_key_value_heads");
+    const long long ff = geti("intermediate_size");
+    const double eps = getf("rms_norm_eps");
+    const double theta = rad_meta_getf(meta, (std::string(pre) + "rope_parameters.rope_theta").c_str(),
+                                       getf("rope_theta"));
+    if (layers <= 0 || hd <= 0 || heads <= 0 || kvh <= 0 || ff <= 0 || !(eps > 0.0) ||
+        !(theta > 0.0)) {
+        std::snprintf(why, n, "its `draft.` config does not describe a drafter (layers %lld, heads "
+                      "%lld / kv %lld, head_dim %lld, ffn %lld, rms_eps %g, rope_theta %g)",
+                      layers, heads, kvh, hd, ff, eps, theta);
+        return true;
+    }
+    const long long vocab = geti("vocab_size");
+    if (vocab > 0 && vocab != meta->n_vocab) {
+        std::snprintf(why, n, "its vocabulary is %lld tokens and the model's %lld", vocab,
+                      (long long)meta->n_vocab);
+        return true;
+    }
+    const long long rank = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 0);
+    const long long topk = rad_meta_geti(meta, "draft.dflash_config.selector_top_k", 0);
+    if (rank <= 0 || topk <= 0 || topk > Dflash2::kRerankR) {
+        std::snprintf(why, n, "it states an unsupported selector geometry (rank %lld, top_k %lld)",
+                      rank, topk);
+        return true;
+    }
+    const double escale = rad_meta_getf(meta, "draft.dflash_config.input_embedding_scale", 1.0);
+    const double omul   = rad_meta_getf(meta, "draft.dflash_config.output_multiplier", 1.0);
+    const double scap   = rad_meta_getf(meta, "draft.dflash_config.final_logit_softcapping", 0.0);
+    if (escale != 1.0 || omul != 1.0 || scap != 0.0) {
+        std::snprintf(why, n, "it scales its input embedding by %g and its logits by %g and "
+                      "soft-caps them at %g, which this block does not apply",
+                      escale, omul, scap);
+        return true;
+    }
+    return false;
 }
 
 /* Declare stock DFlash2 block-diffusion drafter over HyperConn mixed-input taps.
@@ -1027,7 +1105,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     g.wadd    = 1.0f;
     g.wadd_qk = 1.0f;
 
-    /* ---- Opt-in f32 router option (ABI 52 plugin-options: f32-router, env fallback
+    /* ---- Opt-in f32 router option (ABI 53 plugin-options: f32-router, env fallback
      * RADIANCE_Q4_F32_ROUTER; default off). Validated for all variants; applied on MoE builds. */
     const char* f32_router_src = "default";
     const int f32_router_opt = parse_f32_router_opt(meta, &f32_router_src);
@@ -1351,7 +1429,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * (max_spec > 0, draft_head_off != 0) skips drafter declarations while rad-convert
      * (max_spec > 0, draft_head_off == 0) still maps drafter weights. */
     const bool draft_on = rad_ctx_draft_head(ctx) != 0;
-    if (draft_on && dflash_kind(meta) == 2) {
+    char df_why[320];
+    if (draft_on && dflash_kind(meta) == 2 && !dflash2_meta_problem(meta, df_why, sizeof df_why)) {
         const char* aux = rad_meta_gets(meta, "draft.aux_hidden_state_layer_ids", nullptr);
         if (aux) {
             int raw[Model::MAX_TAPS];
@@ -1375,7 +1454,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (m.tap_layer[t] + 1 == (int)g.n_layer) m.has_tail_tap = true;
         }
     }
-    const int64_t nextn = meta_int_q4(meta, "mtp_num_hidden_layers", 0);
+    const int64_t nextn = meta_int_q4(meta, "num_mtp_layers",
+                                      meta_int_q4(meta, "mtp_num_hidden_layers", 0));
     const bool want_df  = draft_on && m.n_taps > 0;
     const bool mtp_want = draft_on && nextn > 0 && m.n_taps == 0;
     const bool need_kv_full = (n_full > 0) || mtp_want;
@@ -1842,6 +1922,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.aq.name_xb  = nm.f("aq_xb");
     m.aq.rows_xb  = std::min<int64_t>(T, KTQI_AQ_XB_ISSUE_ROWS);
     m.aq.width_xb = ktq_aq_xb_row_width({ { g.n_embd, 3 }, { q_dim, 1 }, { v_dim, 1 }, { g.n_ff, 1 } });
+#ifdef KTQI_AQ_HAS_FORM_F16
+    m.aq.name_f16  = nm.f("aq_f16");
+    m.aq.rows_f16  = std::min<int64_t>(T, (int64_t)(KTQI_AQ_MIN_ROWS - 1));
+    m.aq.width_f16 = ktq_aq_f16_row_width({ { g.n_embd, 3 }, { q_dim, 1 }, { v_dim, 1 }, { g.n_ff, 1 } });
+#endif
+    m.nt_prep.name  = nm.f("nt_prep");
+    m.nt_prep.rows  = T;
+    m.nt_prep.width = ktq_nt_prep_row_width({ { g.n_embd, 3 } });
 #else
     m.b_rlogits = decl_b(b, nm.f("moe_logits"), m.moecfg.f32_router ? RAD_F32 : g.act_dtype,
                          {T, m.moecfg.n_expert_all});
@@ -1881,6 +1969,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.aq.name_xb  = nm.f("aq_xb");
         m.aq.rows_xb  = std::min<int64_t>(T, KTQI_AQ_XB_ISSUE_ROWS);
         m.aq.width_xb = ktq_aq_xb_row_width({ { g.n_embd, 3 }, { q_dim, 1 }, { v_dim, 1 }, { sh_w, 1 } });
+#ifdef KTQI_AQ_HAS_FORM_F16
+        m.aq.name_f16  = nm.f("aq_f16");
+        m.aq.rows_f16  = std::min<int64_t>(T, (int64_t)(KTQI_AQ_MIN_ROWS - 1));
+        m.aq.width_f16 = ktq_aq_f16_row_width({ { g.n_embd, 3 }, { q_dim, 1 }, { v_dim, 1 }, { sh_w, 1 } });
+#endif
+        m.nt_prep.name  = nm.f("nt_prep");
+        m.nt_prep.rows  = T;
+        m.nt_prep.width = ktq_nt_prep_row_width({ { g.n_embd, 3 } });
     }
 #endif
 
@@ -1936,6 +2032,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     aw.attn    = m.a_attn;
     aw.cos_sin = m.b_rope_cs;
     aw.aq      = m.trunk_i8 ? nullptr : &m.aq;
+    aw.nt_prep = m.trunk_i8 ? nullptr : &m.nt_prep;
 
     GdnHcKTQ::Wire gw{};
     gw.h    = m.a_x;
@@ -1952,6 +2049,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     gw.kkt  = m.b_gkkt;
     gw.o    = m.a_go;
     gw.aq   = m.trunk_i8 ? nullptr : &m.aq;
+    gw.nt_prep = m.trunk_i8 ? nullptr : &m.nt_prep;
 
 #if QWEN4_KTQ_DENSE
     MlpHcKTQ::Wire mw{};
@@ -1959,6 +2057,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mw.gate_up = m.b_ffn_gu;
     mw.ffn     = m.b_ffn;
     mw.aq      = &m.aq;
+    mw.nt_prep = &m.nt_prep;
 #else
     MoeQKTQ::Wire mw{};
     mw.h          = m.a_x;
@@ -1978,6 +2077,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mw.sff        = m.a_sff;
     mw.sout       = m.b_sout;
     mw.aq         = m.trunk_i8 ? nullptr : &m.aq;
+    mw.nt_prep    = m.trunk_i8 ? nullptr : &m.nt_prep;
 #endif
 
     const int pipe_overlap = m.pipe_on ? 1 : 0;
@@ -2239,6 +2339,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, (int)l,
                                       ctx->cvec, proj_on, m.b_h, m.hccfg.hc, 0, row_gates));
     }
+    if ((m.pipe_on || m.has_qsa) && m.nt_prep.buf) RAD_ARCH_TRY(rad_buf_concurrent(b, m.nt_prep.buf));
 
 #if !QWEN4_KTQ_DENSE
     for (size_t l = 0; l + 1 < m.layers.size(); ++l) {
@@ -2309,34 +2410,70 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- Weight prefetch when supported (GDN out_proj on TP1+ during recurrent update, plus
      * TP > 1 beside-AR prefetches with verify-band workgroup counts). Skip nontemporal ktqi
-     * trunk weights (KTQR4D_NT decode GEMVs bypass L2/MALL, so prefetching them wastes HBM
-     * bandwidth and evicts live activations/KV/routers), while keeping temporal i8a8h, bf16,
-     * and router prefetches enabled. */
+     * trunk weights by default; when cached temporal decode loads are enabled (KTQI_PLAIN_DEC=1
+     * or RADIANCE_KTQ_PREFETCH_CUB=1), warm a bounded leading slice for cub weights. */
     if (!ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+        int64_t ktq_pf_kb = 8192;
+        if (const char* pfe = std::getenv("RADIANCE_KTQ_PREFETCH_KB")) {
+            char* end = nullptr;
+            const int64_t v = std::strtol(pfe, &end, 10);
+            if (end != pfe && *end == '\0' && v >= 0 && v <= 65536) ktq_pf_kb = (int64_t)v;
+        }
+        const int64_t ktq_pf_cap = ktq_pf_kb << 10;
+        const char* pde = std::getenv("KTQI_PLAIN_DEC");
+        const int pmode = (pde && *pde) ? std::atoi(pde) : 0;
+        const char* pfc = std::getenv("RADIANCE_KTQ_PREFETCH_CUB");
+        const char* pfk = std::getenv("RADIANCE_KTQ_PREFETCH_KTQ");
+        const char* pfm = std::getenv("RADIANCE_KTQ_PREFETCH_MAD");
+        const bool force_ktq = pfk && (std::strcmp(pfk, "1") == 0 || std::strcmp(pfk, "on") == 0);
+        const bool plain_cub = ktq_pf_cap > 0 &&
+                               (pmode > 0 || force_ktq ||
+                                (pfc && (std::strcmp(pfc, "1") == 0 || std::strcmp(pfc, "on") == 0)));
+        const bool plain_mad = ktq_pf_cap > 0 &&
+                               (pmode >= 2 || force_ktq ||
+                                (pfm && (std::strcmp(pfm, "1") == 0 || std::strcmp(pfm, "on") == 0)));
+        auto ktq_pf_cached = [&](const KtqDenseWeight& wt) -> bool {
+            if (!wt.is_ktq) return true;
+            if (!wt.is_ktqi) return false;
+            return wt.codebook == KTQI_CB_CUB ? plain_cub : plain_mad;
+        };
+        auto ktq_pf_bytes = [&](const KtqDenseWeight& wt, int64_t plain_cap) -> int64_t {
+            return wt.is_ktq ? wt.pf_bytes(ktq_pf_cap) : wt.pf_bytes(plain_cap);
+        };
         for (Layer& lay : m.layers) {
-            if (!lay.full && (lay.gdn.cfg.trunk_i8 || !lay.gdn.wt_out.is_ktq)) {
-                const int64_t gdn_pf_b = lay.gdn.pf_out_bytes(kGdnOutPrefetchBytes);
-                lay.gdn.op_pf_out     = decl_prefetch(b, lay.gdn.pf_out_weight(), gdn_pf_b);
-                lay.gdn.op_pf_out_v   = decl_prefetch(b, lay.gdn.pf_out_weight(), gdn_pf_b,
-                                                      kPrefetchBlocksVerify);
-                lay.gdn.pf_out_rows   = kPrefetchRows;
-                lay.gdn.pf_out_seqs   = kGdnOutPrefetchSeqs;
-                lay.gdn.pf_out_v_rows = kVerifyRows;
+            if (!lay.full && (lay.gdn.cfg.trunk_i8 || ktq_pf_cached(lay.gdn.wt_out))) {
+                const int64_t gdn_pf_b = lay.gdn.cfg.trunk_i8
+                                             ? kGdnOutPrefetchBytes
+                                             : ktq_pf_bytes(lay.gdn.wt_out, kGdnOutPrefetchBytes);
+                if (gdn_pf_b >= 16) {
+                    lay.gdn.op_pf_out     = decl_prefetch(b, lay.gdn.pf_out_weight(), gdn_pf_b);
+                    lay.gdn.op_pf_out_v   = decl_prefetch(b, lay.gdn.pf_out_weight(), gdn_pf_b,
+                                                          kPrefetchBlocksVerify);
+                    lay.gdn.pf_out_rows   = kPrefetchRows;
+                    lay.gdn.pf_out_seqs   = kGdnOutPrefetchSeqs;
+                    lay.gdn.pf_out_v_rows = kVerifyRows;
+                }
             }
             if (g.world > 1) {
-                if (lay.full && (lay.attn.trunk_i8 || !lay.attn.wt_o.is_ktq)) {
-                    const int64_t attn_pf_b = lay.attn.pf_o_bytes(kAttnOutPrefetchBytes);
-                    lay.attn.op_pf_o     = decl_prefetch(b, lay.attn.pf_o_weight(), attn_pf_b);
-                    lay.attn.op_pf_o_v   = decl_prefetch(b, lay.attn.pf_o_weight(), attn_pf_b,
-                                                         kPrefetchBlocksVerify);
-                    lay.attn.pf_o_v_rows = kVerifyRows;
+                if (lay.full && (lay.attn.trunk_i8 || ktq_pf_cached(lay.attn.wt_o))) {
+                    const int64_t attn_pf_b = lay.attn.trunk_i8
+                                                  ? kAttnOutPrefetchBytes
+                                                  : ktq_pf_bytes(lay.attn.wt_o, kAttnOutPrefetchBytes);
+                    if (attn_pf_b >= 16) {
+                        lay.attn.op_pf_o     = decl_prefetch(b, lay.attn.pf_o_weight(), attn_pf_b);
+                        lay.attn.op_pf_o_v   = decl_prefetch(b, lay.attn.pf_o_weight(), attn_pf_b,
+                                                             kPrefetchBlocksVerify);
+                        lay.attn.pf_o_v_rows = kVerifyRows;
+                    }
                 }
 #if QWEN4_KTQ_DENSE
-                if (!lay.mlp.wt_gate_up.is_ktq) {
-                    const int64_t mlp_pf_b = lay.mlp.wt_gate_up.pf_bytes(kMlpPrefetchBytes);
-                    lay.op_pf_gu   = decl_prefetch(b, lay.mlp.wt_gate_up.pf_weight(), mlp_pf_b);
-                    lay.op_pf_gu_v = decl_prefetch(b, lay.mlp.wt_gate_up.pf_weight(), mlp_pf_b,
-                                                   kPrefetchBlocksVerify);
+                if (ktq_pf_cached(lay.mlp.wt_gate_up)) {
+                    const int64_t mlp_pf_b = ktq_pf_bytes(lay.mlp.wt_gate_up, kMlpPrefetchBytes);
+                    if (mlp_pf_b >= 16) {
+                        lay.op_pf_gu   = decl_prefetch(b, lay.mlp.wt_gate_up.pf_weight(), mlp_pf_b);
+                        lay.op_pf_gu_v = decl_prefetch(b, lay.mlp.wt_gate_up.pf_weight(), mlp_pf_b,
+                                                       kPrefetchBlocksVerify);
+                    }
                 }
 #else
                 if (lay.mlp.w_router) {
@@ -2497,9 +2634,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const char* mtp_dh_name = MtpHcKTQ::head_name(nm);
         const char* q2_opt =
             rad_param_gets(meta->options, meta->n_options, "mtp-draft-head-q2", "on");
+        const bool mtp_sharded = MtpHcKTQ::head_sharded(g);
         const bool q2_off =
             std::strcmp(q2_opt, "off") == 0 ||
-            (std::strcmp(q2_opt, "auto") == 0 && g.world > 1 && !vocab_head_sharded(g));
+            (std::strcmp(q2_opt, "auto") == 0 && g.world > 1 && !mtp_sharded);
         if (q2_off && ctx->draft_coupling) {
             std::fprintf(stderr,
                          "radiance: %s: --draft-coupling on requires the 2-bit candidate "
@@ -2513,8 +2651,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.b_mtp_ds   = decl_b(b, nm.f("mtp_ds"),   RAD_F32, {g.max_logit_rows, 1});
             m.b_mtp_dsum = decl_b(b, nm.f("mtp_dsum"), RAD_F32, {g.n_embd / 128, dmpad});
             m.b_mtp_dlog = decl_b(b, nm.f("mtp_dlog"), g.act_dtype,
-                                  {g.max_logit_rows, vocab_head_rows(g)});
-            if (vocab_head_sharded(g)) {
+                                  {g.max_logit_rows, MtpHcKTQ::head_rows(g)});
+            if (mtp_sharded) {
                 m.b_mtp_dpair = decl_b(b, nm.f("mtp_dpair"), RAD_F32,
                                        {g.max_logit_rows, kMtpDraftTopR, 2});
                 m.b_mtp_dgath = decl_b(b, nm.f("mtp_dgath"), RAD_F32,
@@ -2925,6 +3063,15 @@ static bool sp_pieces_valid(const Model& m, int64_t T, int64_t R, int64_t K) {
     return true;
 }
 
+static bool kv_only_last_chunk(const Model& m, const RadBatch* batch) {
+    return batch->phase == RAD_PHASE_PREFILL && batch->n_tok_decode == 0 && batch->n_out <= 0 &&
+           !m.has_tail_tap &&
+#if !QWEN4_KTQ_DENSE
+           !m.moecfg.calib &&
+#endif
+           !batch->control_vector && !m.have_mtp;
+}
+
 static bool step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
     const Geom& g = m.g;
     const int64_t T = batch->n_tok, R = m.piece_rows;
@@ -3038,6 +3185,11 @@ static bool step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     bool qsa_first = true;
     for (int64_t li = lo; li < hi; ++li) {
         const Layer& l = m.layers[(size_t)li];
+        if (li + 1 == hi && l.full && kv_only_last_chunk(m, batch)) {
+            l.qsa.store(c, m.a_x, batch);
+            l.attn.store_kv(c, batch);
+            return true;
+        }
         const bool li_sp = use_sp && li >= m.sp_start_layer;
         if (li_sp) sp_entered = true;
 
@@ -3270,17 +3422,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (m.op_rope_cs && T <= ktq_qk_rows(g) && !rope_mixed(batch))
         RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
 
-    const int64_t R_sp = m.piece_rows > 0 ? m.piece_rows : T;
-    const int64_t K_sp = (T + R_sp - 1) / R_sp;
     const bool cvec_active = (batch->control_vector != 0);
-    /* SP-HC is only profitable when overlapped on Lane 1 inside step_pipelined(); never run
-     * un-overlapped SP-HC in regular step(). */
-    const bool step_sp = false;
-    (void)R_sp;
-    (void)K_sp;
-    bool sp_entered = false;
-    auto sp_p0 = [&](int64_t p) { return p * R_sp; };
-    auto sp_pn = [&](int64_t p) { return (T - p * R_sp) < R_sp ? (T - p * R_sp) : R_sp; };
 
     bool qsa_first = true;
 #if !QWEN4_KTQ_DENSE
@@ -3294,33 +3436,21 @@ static void step(RadCtx* c, const RadBatch* batch) {
             ++ple_idx;
         }
 #endif
-        const bool li_sp = step_sp && (int64_t)li >= m.sp_start_layer &&
-                           (l.full ? l.attn.issues_ar() : l.gdn.issues_ar()) &&
-#if QWEN4_KTQ_DENSE
-                           l.mlp.issues_ar(T, R_sp);
-#else
-                           l.mlp.op_ar != 0 &&
-                           (l.mlp.use_dn_gather(T) ||
-                            !gather_taken(g, T, l.mlp.gather_out_rows, l.mlp.gather_out_rows6));
-#endif
-        if (li_sp) sp_entered = true;
-
-        if (!mix_read_done) {
-            if (li_sp) {
-                for (int64_t p = 0; p < K_sp; ++p) {
-                    const int64_t half = sp_pn(p) / 2;
-                    l.hc_mix.read(c, T, sp_p0(p) + (int64_t)g.rank * half, half);
-                    issue_sp_finish_x(c, m, sp_p0(p), half);
-                }
-            } else {
-                l.hc_mix.read_pieces(c, T, batch->ckpt_cut);
-            }
-        }
+        if (!mix_read_done) l.hc_mix.read_pieces(c, T, batch->ckpt_cut);
         mix_read_done = false;
         /* DFlash2 captures the contracted HyperConn attention input of layer (target_id + 1),
          * matching SGLang's layer[target_id + 1].attn_boundary.prepare capture site. */
         issue_taps_after_read(c, m, (int64_t)li, T);
-        const bool mix_own_ar = li_sp ? true : !l.hc_mix.takes_ar(T);
+        if (li + 1 == m.layers.size() && l.full && kv_only_last_chunk(m, batch)) {
+            l.qsa.store(c, m.a_x, batch);
+            l.attn.store_kv(c, batch);
+            return;
+        }
+        const bool fuse_mix_ffn =
+            l.op_mix_to_ffn != 0 && no_ckpt_cut && T >= 1 && T <= l.mix_ffn_rows &&
+            (!l.mix_ffn_ar || ar_exact_write_takes(g, T));
+        const bool mix_ar_folded = l.hc_mix.takes_ar(T) || (fuse_mix_ffn && l.mix_ffn_ar);
+        const bool mix_own_ar = !mix_ar_folded;
         if (l.full) {
             if (l.qsa.on()) {
                 const int use = l.attn.qsa_use(batch);
@@ -3353,24 +3483,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
                                                                  : l.op_pf_router,
                             l.mlp.w_router, T);
 #endif
-        const bool fuse_mix_ffn =
-            !li_sp && l.op_mix_to_ffn != 0 && no_ckpt_cut && T >= 1 && T <= l.mix_ffn_rows &&
-            (!l.mix_ffn_ar || ar_exact_write_takes(g, T));
         if (fuse_mix_ffn) {
             issue_hc_write_read(c, l.op_mix_to_ffn, T, l.mix_ffn_ar, l.hc_mix, l.hc_ffn);
-        } else if (li_sp) {
-            for (int64_t p = 0; p < K_sp; ++p) {
-                const int64_t half = sp_pn(p) / 2;
-                const int64_t my_r0 = sp_p0(p) + (int64_t)g.rank * half;
-                if (l.hc_ffn.op_wread && l.hc_mix.w.inj == l.hc_ffn.inj_prev &&
-                    half <= l.hc_ffn.wread_rows) {
-                    issue_wread_slice(c, l.hc_ffn, my_r0, half);
-                } else {
-                    issue_hc_write_plain(c, l.hc_mix, my_r0, half);
-                    l.hc_ffn.read(c, T, my_r0, half);
-                }
-                issue_sp_finish_x(c, m, sp_p0(p), half);
-            }
         } else if (no_ckpt_cut && !l.hc_mix.takes_ar(T) && l.hc_ffn.op_wread &&
                    l.hc_mix.w.inj == l.hc_ffn.inj_prev && l.hc_ffn.wread_rows > 0) {
             const int64_t step_w = l.hc_ffn.wread_rows;
@@ -3385,19 +3499,15 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const bool last_layer = (li + 1 == m.layers.size());
         const HyperConn& next_hc = last_layer ? m.mixer : m.layers[li + 1].hc_mix;
         const bool fuse_ffn_next =
-            !li_sp && l.op_ffn_to_next != 0 && no_ckpt_cut && !cvec_active &&
+            l.op_ffn_to_next != 0 && no_ckpt_cut && !cvec_active &&
             !(last_layer && (sparse_tail || skip_mixer)) &&
             T >= 1 && T <= l.ffn_next_rows &&
             (!l.ffn_next_ar || ar_exact_write_takes(g, T));
 #if QWEN4_KTQ_DENSE
         const bool ffn_ar_folded = l.hc_ffn.takes_ar(T) || (fuse_ffn_next && l.ffn_next_ar);
-        l.mlp.step(c, batch, li_sp ? true : !ffn_ar_folded);
+        l.mlp.step(c, batch, !ffn_ar_folded);
 #else
         l.mlp.step(c, batch);
-        if (li_sp && l.hc_ffn.takes_ar(T)) {
-            /* l.mlp.step skipped AR assuming hc_ffn.write would fuse it; issue standalone AR now. */
-            l.mlp.issue_ar(c, 0, T, false);
-        }
 #endif
         if (fuse_ffn_next) {
 #if !QWEN4_KTQ_DENSE
@@ -3407,29 +3517,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
 #endif
                 issue_hc_write_read(c, l.op_ffn_to_next, T, l.ffn_next_ar, l.hc_ffn, next_hc);
             mix_read_done = true;
-        } else if (li_sp) {
-            const bool next_sp_wread =
-                !last_layer && next_hc.op_wread && l.hc_ffn.w.inj == next_hc.inj_prev;
-            if (next_sp_wread) {
-                for (int64_t p = 0; p < K_sp; ++p) {
-                    const int64_t half = sp_pn(p) / 2;
-                    const int64_t my_r0 = sp_p0(p) + (int64_t)g.rank * half;
-                    if (half <= next_hc.wread_rows) {
-                        issue_wread_slice(c, next_hc, my_r0, half);
-                    } else {
-                        issue_hc_write_plain(c, l.hc_ffn, my_r0, half);
-                        next_hc.read(c, T, my_r0, half);
-                    }
-                    issue_sp_finish_x(c, m, sp_p0(p), half);
-                }
-                mix_read_done = true;
-            } else {
-                for (int64_t p = 0; p < K_sp; ++p) {
-                    const int64_t half = sp_pn(p) / 2;
-                    const int64_t my_r0 = sp_p0(p) + (int64_t)g.rank * half;
-                    issue_hc_write_plain(c, l.hc_ffn, my_r0, half);
-                }
-            }
         } else {
 #if !QWEN4_KTQ_DENSE
             if (l.mlp.dng_writes_hc() && l.mlp.use_dn_gather(T)) {
@@ -3442,10 +3529,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 l.hc_ffn.write(c, T, 0, T);
             l.proj.step(c, batch, 0, T);
         }
-    }
-    if (sp_entered) {
-        for (int64_t p = 0; p < K_sp; ++p)
-            issue_sp_gather_h(c, m, sp_p0(p), sp_pn(p) / 2);
     }
     }
 
@@ -3568,21 +3651,36 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->ckpt_snap_ok      = 1;
     if (VisionTower::present(meta)) {
         const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
-        if (k > 0) out->enc_merge = k * k;
+        if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
     }
     if (dflash_kind(meta) == 2) {
         const char* bs_val = meta_val(meta, "draft.dflash_config.block_size");
         if (!bs_val) bs_val = meta_val(meta, "draft.block_size");
         const long long bs = dflash_block(meta);
-        if (bs_val && *bs_val && bs < 2) {
-            std::fprintf(stderr,
-                         "radiance: %s: DFlash2 block_size is %s (must be >= 2)\n",
-                         QWEN4_KTQ_ARCH_ID, bs_val);
-            return RAD_E_FORMAT;
+        char why[320];
+        bool problem = false;
+        if (meta->n_layers > 0) {
+            problem = dflash2_meta_problem(meta, why, sizeof why);
+        } else if (bs_val && *bs_val && bs < 2) {
+            std::snprintf(why, sizeof why, "block_size is %s (must be >= 2)", bs_val);
+            problem = true;
         }
-        out->draft_depth       = bs > 1 ? (int)(bs - 1) : 7;
-        out->draft_depth_fixed = 1;
-    } else if (meta_int_q4(meta, "mtp_num_hidden_layers", 0) > 0) {
+        if (!problem) {
+            out->draft_depth       = bs > 1 ? (int)(bs - 1) : 7;
+            out->draft_depth_fixed = 1;
+        } else {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true)) {
+                std::fprintf(stderr,
+                             "radiance: WARNING: %s: the container carries a DFlash2 drafter this "
+                             "engine cannot serve: %s. It is not loaded and speculative decoding "
+                             "stays off for it.\n",
+                             QWEN4_KTQ_ARCH_ID, why);
+            }
+        }
+    }
+    if (out->draft_depth == 0 &&
+        meta_int_q4(meta, "num_mtp_layers", meta_int_q4(meta, "mtp_num_hidden_layers", 0)) > 0) {
         out->draft_depth   = 3;
     }
     return RAD_OK;

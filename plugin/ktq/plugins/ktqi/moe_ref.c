@@ -419,3 +419,359 @@ static int ktqi_moe_ref_rk_launch(const RadArgs* a, int op) {
 
 int ktqi_moe_ref_up_rk(const RadArgs* a, RadStream s) { (void)s; return ktqi_moe_ref_rk_launch(a, KTQI_MOE_UP_RK); }
 int ktqi_moe_ref_dn_rk(const RadArgs* a, RadStream s) { (void)s; return ktqi_moe_ref_rk_launch(a, KTQI_MOE_DN_RK); }
+
+/* Finalize per-token routed accumulation with optional shared expert and HyperConn write,
+ * matching ktqi_moe_acc_finalize_row (ktqi_moe.hip.h) rounding step for step. */
+static void moe_ref_finalize_gather(int64_t M, int64_t N, int hc, int sig,
+                                    const float* acc_tok, const RadTensor* sh,
+                                    const RadTensor* sg, const RadTensor* inj,
+                                    const RadTensor* y, const RadTensor* hc_h) {
+    const int64_t shp = sh ? rad_tensor_row_pitch(sh) : 0;
+    const int64_t sgp = sg ? (sg->rank >= 2 ? rad_tensor_row_pitch(sg) : 1) : 0;
+    const int64_t injp = inj ? rad_tensor_row_pitch(inj) : 0;
+    const int64_t yp = y ? rad_tensor_row_pitch(y) : 0;
+    const int64_t hcp = hc_h ? rad_tensor_row_pitch(hc_h) : 0;
+    const uint16_t* sh_p = sh ? (const uint16_t*)sh->data : NULL;
+    const uint16_t* sg_p = sg ? (const uint16_t*)sg->data : NULL;
+    const uint16_t* inj_p = inj ? (const uint16_t*)inj->data : NULL;
+    uint16_t* y_p = y ? (uint16_t*)y->data : NULL;
+    uint16_t* hc_p = hc_h ? (uint16_t*)hc_h->data : NULL;
+
+    for (int64_t tok = 0; tok < M; ++tok) {
+        float gate = 0.0f;
+        if (sh_p) {
+            if (sg_p) {
+                const float g0 = rad_bf16_to_f32(sg_p[tok * sgp]);
+                gate = sig ? (1.0f / (1.0f + expf(-g0))) : g0;
+            } else {
+                gate = 1.0f;
+            }
+        }
+        for (int64_t col = 0; col < N; ++col) {
+            const uint16_t g_bf = f2bf(acc_tok[tok * N + col]);
+            uint16_t yb = g_bf;
+            if (sh_p) {
+                const uint16_t p_bf = f2bf(rad_bf16_to_f32(sh_p[tok * shp + col]) * gate);
+                yb = f2bf(rad_bf16_to_f32(p_bf) + rad_bf16_to_f32(g_bf));
+            }
+            if (y_p) y_p[tok * yp + col] = yb;
+            if (hc > 0 && inj_p && hc_p) {
+                const float yf = rad_bf16_to_f32(yb);
+                for (int s = 0; s < hc; ++s) {
+                    const float pi = rad_bf16_to_f32(inj_p[tok * injp + s]);
+                    const size_t idx = (size_t)(tok * hcp + (int64_t)s * N + col);
+                    hc_p[idx] = f2bf(rad_bf16_to_f32(hc_p[idx]) + pi * yf);
+                }
+            }
+        }
+    }
+}
+
+static int check_gather_opt_tensors(const RadTensor* ew, const RadTensor* sh, const RadTensor* sg,
+                                    const RadTensor* inj, const RadTensor* y, const RadTensor* hc_h,
+                                    int64_t M, int64_t N, int64_t top_k, int hc) {
+    if (!ew) return RAD_E_INVAL;
+    if (ew->dtype != RAD_F32 && ew->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (ew->rank < 2 || ew->stride[ew->rank - 1] != 1) return RAD_E_STRIDE;
+    if (rad_tensor_rows(ew) < M || rad_tensor_lastdim(ew) < top_k) return RAD_E_SHAPE;
+    if (y) {
+        if (y->dtype != RAD_BF16) return RAD_E_DTYPE;
+        if (y->rank < 2 || y->stride[y->rank - 1] != 1) return RAD_E_STRIDE;
+        if (rad_tensor_rows(y) < M || rad_tensor_lastdim(y) != N) return RAD_E_SHAPE;
+    }
+    if (sh) {
+        if (sh->dtype != RAD_BF16) return RAD_E_DTYPE;
+        if (sh->rank < 2 || sh->stride[sh->rank - 1] != 1) return RAD_E_STRIDE;
+        if (rad_tensor_rows(sh) < M || rad_tensor_lastdim(sh) != N) return RAD_E_SHAPE;
+    }
+    if (sg) {
+        if (sg->dtype != RAD_BF16) return RAD_E_DTYPE;
+        if (sg->rank < 1 || sg->stride[sg->rank - 1] != 1) return RAD_E_STRIDE;
+        const int64_t sg_rows = sg->rank >= 2 ? rad_tensor_rows(sg) : sg->shape[0];
+        if (sg_rows < M) return RAD_E_SHAPE;
+    }
+    if (hc > 0) {
+        if (!inj || !hc_h) return RAD_E_INVAL;
+        if (inj->dtype != RAD_BF16 || hc_h->dtype != RAD_BF16) return RAD_E_DTYPE;
+        if (inj->rank < 2 || inj->stride[inj->rank - 1] != 1 ||
+            hc_h->rank < 2 || hc_h->stride[hc_h->rank - 1] != 1)
+            return RAD_E_STRIDE;
+        if (rad_tensor_rows(inj) < M || rad_tensor_lastdim(inj) < hc ||
+            rad_tensor_rows(hc_h) < M || rad_tensor_lastdim(hc_h) != (int64_t)hc * N)
+            return RAD_E_SHAPE;
+    }
+    return RAD_OK;
+}
+
+int ktqi_moe_ref_dng(const RadArgs* a, RadStream s) {
+    (void)s;
+    KtqiMoeGeom g;
+    const KtqiMoePos* at = ktqi_moe_positions(KTQI_MOE_DOWN_GATHER);
+    int rc = ktqi_moe_geom_parse(KTQI_MOE_DOWN_GATHER, a->p, a->n_p, &g);
+    if (rc != RAD_OK) return rc;
+    const int64_t hc64 = rad_param_geti(a->p, a->n_p, "hc", 0);
+    if (hc64 < 0 || hc64 > 8) return RAD_E_INVAL;
+    const int hc = (int)hc64;
+    const char* act_s = rad_param_gets(a->p, a->n_p, "act", "none");
+    int sig = 0;
+    if (strcmp(act_s, "sigmoid") == 0) sig = 1;
+    else if (strcmp(act_s, "none") != 0) return RAD_E_DTYPE;
+
+    if (a->n_t < KTQI_DNG_EW + 1) return RAD_E_INVAL;
+    const RadTensor* x   = rad_arg_in(a, KTQI_DNG_H);
+    const RadTensor* ts  = rad_arg_in(a, KTQI_DNG_SORTED);
+    const RadTensor* to  = rad_arg_in(a, KTQI_DNG_OFFSET);
+    const RadTensor* ew  = rad_arg_in(a, KTQI_DNG_EW);
+    const RadTensor* y   = a->n_t > KTQI_DNG_Y ? rad_arg_in(a, KTQI_DNG_Y) : NULL;
+    const RadTensor* sh  = a->n_t > KTQI_DNG_SH ? rad_arg_in(a, KTQI_DNG_SH) : NULL;
+    const RadTensor* sg  = a->n_t > KTQI_DNG_SG ? rad_arg_in(a, KTQI_DNG_SG) : NULL;
+    const RadTensor* inj = a->n_t > KTQI_DNG_INJ ? rad_arg_in(a, KTQI_DNG_INJ) : NULL;
+    const RadTensor* hch = a->n_t > KTQI_DNG_HC_H ? rad_arg_in(a, KTQI_DNG_HC_H) : NULL;
+    if (!x || !ts || !to || !ew) return RAD_E_INVAL;
+    if (!y && !(hc > 0 && inj && hch)) return RAD_E_INVAL;
+    if ((sh != NULL) != (sg != NULL)) return RAD_E_INVAL;
+    if (hc == 0 && (inj || hch)) return RAD_E_INVAL;
+
+    const RadTensor* tab[2][KTQI_MP_N];
+    int n_odd = 0, n_want = 0;
+    for (int c = 0; c < 2; ++c) {
+        for (int p = 0; p < KTQI_MP_N; ++p) {
+            tab[c][p] = (at->plane[c][p] >= 0 && at->plane[c][p] < a->n_t)
+                            ? rad_arg_in(a, at->plane[c][p])
+                            : NULL;
+            if (at->plane[c][p] < 0 || p == KTQI_MP_DN_SUH) continue;
+            if (c == 0 && !tab[c][p]) return RAD_E_INVAL;
+            if (c == 1) { ++n_want; n_odd += tab[c][p] != NULL; }
+        }
+    }
+    if (n_odd != 0 && n_odd != n_want) return RAD_E_INVAL;
+    const int n_class = n_odd ? 2 : 1;
+
+    if (x->dtype != RAD_F16 || ts->dtype != RAD_I32 || to->dtype != RAD_I32) return RAD_E_DTYPE;
+    if (!rad_tensor_is_contiguous(ts) || !rad_tensor_is_contiguous(to)) return RAD_E_STRIDE;
+    if (x->rank < 2 || x->stride[x->rank - 1] != 1) return RAD_E_STRIDE;
+    const int64_t M = rad_tensor_rows(ew);
+    const int64_t T = M * g.top_k;
+    const int64_t xrows = rad_tensor_rows(x);
+    const int64_t xp = rad_tensor_row_pitch(x);
+    const int64_t ewp = rad_tensor_row_pitch(ew);
+    if (M < 1 || T < 1 || xrows < T || rad_tensor_lastdim(x) < g.K) return RAD_E_SHAPE;
+    if (rad_tensor_numel(ts) < T || rad_tensor_numel(to) < g.n_expert + 1) return RAD_E_SHAPE;
+    rc = check_gather_opt_tensors(ew, sh, sg, inj, y, hch, M, g.y_cols, g.top_k, hc);
+    if (rc != RAD_OK) return rc;
+
+    for (int c = 0; c < n_class; ++c) {
+        const int64_t Nc = g.N_q[c], Kc = g.K_q[c];
+        const int64_t need = ktqi_moe_class_entries(g.n_expert, n_class, c);
+        for (int p = 0; p < KTQI_MP_N; ++p) {
+            if (!tab[c][p] || p == KTQI_MP_DN_SUH || need == 0) continue;
+            rc = check_table(tab[c][p], p, Nc, Kc, Nc, g.m, need);
+            if (rc != RAD_OK) return rc;
+        }
+    }
+
+    const int32_t* tok = (const int32_t*)ts->data;
+    const int32_t* off = (const int32_t*)to->data;
+    if (off[0] < 0 || off[g.n_expert] > T) return RAD_E_SHAPE;
+    for (int64_t e = 0; e < g.n_expert; ++e)
+        if (off[e + 1] < off[e]) return RAD_E_SHAPE;
+
+    float* what = (float*)malloc((size_t)g.N * (size_t)g.K * 4);
+    float* xf = (float*)malloc((size_t)g.K * 4);
+    float* xr = (float*)malloc((size_t)g.K * 4);
+    float* acc = (float*)malloc((size_t)g.N * 4);
+    float* acc_tok = (float*)calloc((size_t)(M * g.y_cols), 4);
+    if (!what || !xf || !xr || !acc || !acc_tok) {
+        free(what); free(xf); free(xr); free(acc); free(acc_tok);
+        return RAD_E_NOMEM;
+    }
+
+    rc = RAD_OK;
+    for (int64_t e = 0; e < g.n_expert && rc == RAD_OK; ++e) {
+        if (off[e + 1] == off[e]) continue;
+        const int c = (int)(e % n_class);
+        const int64_t j = e / n_class;
+        const int64_t N = g.N_q[c], K = g.K_q[c];
+        KtqiView v;
+        memset(&v, 0, sizeof v);
+        v.rows = N; v.cols = K; v.m = g.m; v.cb = g.cb;
+        v.record = (const uint32_t*)entry(tab[c][KTQI_MP_RECORD], j);
+        v.suh = (const uint16_t*)entry(tab[c][KTQI_MP_SUH], j);
+        v.svh = (const uint16_t*)entry(tab[c][KTQI_MP_SVH], j);
+        if (ktqi_decode_what_rows(&v, 0, N, what) != 0) { rc = RAD_E_INVAL; break; }
+        for (int64_t i = off[e]; i < off[e + 1]; ++i) {
+            if (tok[i] < 0) continue;
+            const int64_t t_idx = tok[i] / g.top_k;
+            const int64_t k_idx = tok[i] - t_idx * g.top_k;
+            if (t_idx < 0 || t_idx >= M) { rc = RAD_E_SHAPE; break; }
+            const float ew_v = ew->dtype == RAD_F32
+                ? ((const float*)ew->data)[t_idx * ewp + k_idx]
+                : rad_bf16_to_f32(((const uint16_t*)ew->data)[t_idx * ewp + k_idx]);
+            const uint16_t* xrow = (const uint16_t*)x->data + i * xp;
+            for (int64_t k = 0; k < K; ++k) xf[k] = h2f(xrow[k]);
+            if (g.h_rot) memcpy(xr, xf, (size_t)K * 4);
+            else prologue(xf, v.suh, K, xr);
+            gemv(xr, what, N, K, acc);
+            ktq_had128(acc, N);
+            for (int64_t n = 0; n < N; ++n)
+                acc_tok[t_idx * g.y_cols + n] += ew_v * (acc[n] * h2f(v.svh[n]));
+        }
+    }
+    if (rc == RAD_OK) moe_ref_finalize_gather(M, g.y_cols, hc, sig, acc_tok, sh, sg, inj, y, hch);
+    free(what); free(xf); free(xr); free(acc); free(acc_tok);
+    return rc;
+}
+
+static int dnrkg_geom_parse_ref(const RadParam* p, int n_p, KtqiMoeGeom* g) {
+    static const char* const req[] = { "n_expert", "chunk_exp", "top_k", "K", "N", "m", "h_rot", "M" };
+    memset(g, 0, sizeof *g);
+    for (int i = 0; i < (int)(sizeof req / sizeof req[0]); ++i)
+        if (!rad_param_find(p, n_p, req[i])) return RAD_E_SCHEMA;
+    g->op = KTQI_MOE_DN_RKG;
+    const RadParam* pcb = rad_param_find(p, n_p, "codebook");
+    if (pcb && (pcb->kind != RAD_P_STR || !pcb->sval || strcmp(pcb->sval, "mad") != 0))
+        return RAD_E_DTYPE;
+    const int64_t mv = rad_param_geti(p, n_p, "m", 0);
+    if (mv < 2 || mv > 128 || (mv % 2) != 0) return RAD_E_DTYPE;
+    g->m = (int)mv;
+    g->cb = KTQI_CB_MAD;
+    g->h_rot = (int)rad_param_geti(p, n_p, "h_rot", -1);
+    if (g->h_rot != 0 && g->h_rot != 1) return RAD_E_INVAL;
+    g->hc = (int)rad_param_geti(p, n_p, "hc_n", 0);
+    if (g->hc < 0 || g->hc > 8) return RAD_E_INVAL;
+    g->sig = (int)rad_param_geti(p, n_p, "gated", 0);
+    if (g->sig != 0 && g->sig != 1) return RAD_E_INVAL;
+    g->n_expert = rad_param_geti(p, n_p, "n_expert", 0);
+    g->top_k = rad_param_geti(p, n_p, "top_k", 0);
+    g->chunk_exp = rad_param_geti(p, n_p, "chunk_exp", 0);
+    g->N = rad_param_geti(p, n_p, "N", 0);
+    g->K = rad_param_geti(p, n_p, "K", 0);
+    g->y_cols = g->N;
+    if (g->K < 128 || g->K % 128 || g->N < 128 || g->N % 128) return RAD_E_SHAPE;
+    if (g->chunk_exp < 1 || g->n_expert < 1 || g->top_k < 1) return RAD_E_SHAPE;
+    const int64_t nc_min = (g->n_expert + g->chunk_exp - 1) / g->chunk_exp;
+    const int64_t nc = rad_param_find(p, n_p, "n_chunks")
+        ? rad_param_geti(p, n_p, "n_chunks", 0)
+        : nc_min;
+    if (nc < nc_min || nc < 1 || nc > 8) return RAD_E_SHAPE;
+    g->n_chunks = (int)nc;
+    g->n_class = -2;
+    g->var_width = 1;
+    for (int c = 0; c < 4; ++c) { g->N_q[c] = g->N; g->K_q[c] = g->K; }
+    if (g->N > 0x7FFFFFFF || g->K > 0x7FFFFFFF || g->n_expert > 0x7FFFFFFF ||
+        g->top_k > 0x7FFFFFFF || g->y_cols > 0x7FFFFFFF)
+        return RAD_E_SHAPE;
+    g->M = rad_param_getdim(p, n_p, "M", 0);
+    if (g->M < 1) return RAD_E_SHAPE;
+    return RAD_OK;
+}
+
+int ktqi_moe_ref_dnrkg(const RadArgs* a, RadStream s) {
+    (void)s;
+    KtqiMoeGeom g;
+    int rc = dnrkg_geom_parse_ref(a->p, a->n_p, &g);
+    if (rc != RAD_OK) return rc;
+    if (a->n_t < KTQI_DNRKG_DN0 + 1) return RAD_E_INVAL;
+    const RadTensor* x   = rad_arg_in(a, KTQI_DNRKG_X);
+    const RadTensor* ts  = rad_arg_in(a, KTQI_DNRKG_SORTED);
+    const RadTensor* to  = rad_arg_in(a, KTQI_DNRKG_OFF);
+    const RadTensor* ew  = rad_arg_in(a, KTQI_DNRKG_EW);
+    const RadTensor* sh  = a->n_t > KTQI_DNRKG_SOUT   ? rad_arg_in(a, KTQI_DNRKG_SOUT)   : NULL;
+    const RadTensor* sg  = a->n_t > KTQI_DNRKG_SGATE  ? rad_arg_in(a, KTQI_DNRKG_SGATE)  : NULL;
+    const RadTensor* inj = a->n_t > KTQI_DNRKG_HC_INJ ? rad_arg_in(a, KTQI_DNRKG_HC_INJ) : NULL;
+    const RadTensor* y   = a->n_t > KTQI_DNRKG_Y      ? rad_arg_in(a, KTQI_DNRKG_Y)      : NULL;
+    const RadTensor* hch = a->n_t > KTQI_DNRKG_HC_H   ? rad_arg_in(a, KTQI_DNRKG_HC_H)   : NULL;
+    if (!x || !ts || !to || !ew) return RAD_E_INVAL;
+    if (!y && !(g.hc > 0 && inj && hch)) return RAD_E_INVAL;
+    if (!sh && sg) return RAD_E_INVAL;
+    if (sh && !sg && g.sig) return RAD_E_INVAL;
+    if (g.hc == 0 && (inj || hch)) return RAD_E_INVAL;
+
+    if (x->dtype != RAD_F16 || ts->dtype != RAD_I32 || to->dtype != RAD_I32) return RAD_E_DTYPE;
+    if (!rad_tensor_is_contiguous(ts) || !rad_tensor_is_contiguous(to)) return RAD_E_STRIDE;
+    if (x->rank < 2 || x->stride[x->rank - 1] != 1) return RAD_E_STRIDE;
+    const int64_t M = rad_tensor_rows(ew);
+    const int64_t T = M * g.top_k;
+    const int64_t xrows = rad_tensor_rows(x);
+    const int64_t xp = rad_tensor_row_pitch(x);
+    const int64_t ewp = rad_tensor_row_pitch(ew);
+    if (M < 1 || T < 1 || xrows < T || rad_tensor_lastdim(x) < g.K) return RAD_E_SHAPE;
+    if (rad_tensor_numel(ts) < T || rad_tensor_numel(to) < g.n_expert + 1) return RAD_E_SHAPE;
+    rc = check_gather_opt_tensors(ew, sh, sg, inj, y, hch, M, g.y_cols, g.top_k, g.hc);
+    if (rc != RAD_OK) return rc;
+
+    const uint8_t* dn_b[8] = { 0 };
+    int chunk_cb = -1;
+    for (int ci = 0; ci < g.n_chunks; ++ci) {
+        if (KTQI_DNRKG_DN0 + ci >= a->n_t) return RAD_E_INVAL;
+        const int64_t e0 = (int64_t)ci * g.chunk_exp;
+        const int64_t ne_c = (g.n_expert - e0 < g.chunk_exp) ? (g.n_expert - e0) : g.chunk_exp;
+        rc = check_rk_blob_host(rad_arg_in(a, KTQI_DNRKG_DN0 + ci), 0, g.N, g.m, chunk_cb, ne_c, &dn_b[ci]);
+        if (rc != RAD_OK) return rc;
+        if (ci == 0) {
+            chunk_cb = (int)((const KtqiRkHeader*)dn_b[0])->cb;
+            if (chunk_cb != KTQI_CB_MAD && chunk_cb != KTQI_CB_CUB) return RAD_E_DTYPE;
+        }
+    }
+
+    const int32_t* tok = (const int32_t*)ts->data;
+    const int32_t* off = (const int32_t*)to->data;
+    if (off[0] < 0 || off[g.n_expert] > T) return RAD_E_SHAPE;
+    for (int64_t e = 0; e < g.n_expert; ++e)
+        if (off[e + 1] < off[e]) return RAD_E_SHAPE;
+
+    float* what = (float*)malloc((size_t)g.N * (size_t)g.K * 4);
+    uint32_t* rec_row = (uint32_t*)malloc((size_t)ktqi_rk_rec_bytes(g.K, g.N, g.m));
+    float* xf = (float*)malloc((size_t)g.K * 4);
+    float* xr = (float*)malloc((size_t)g.K * 4);
+    float* acc = (float*)malloc((size_t)g.N * 4);
+    float* acc_tok = (float*)calloc((size_t)(M * g.y_cols), 4);
+    if (!what || !rec_row || !xf || !xr || !acc || !acc_tok) {
+        free(what); free(rec_row); free(xf); free(xr); free(acc); free(acc_tok);
+        return RAD_E_NOMEM;
+    }
+
+    rc = RAD_OK;
+    for (int64_t e = 0; e < g.n_expert && rc == RAD_OK; ++e) {
+        if (off[e + 1] == off[e]) continue;
+        const int ci = (int)(e / g.chunk_exp);
+        const int el = (int)(e - (int64_t)ci * g.chunk_exp);
+        const uint8_t* base = dn_b[ci];
+        const KtqiRkHeader* hdr = (const KtqiRkHeader*)base;
+        const KtqiRkExp* ex = (const KtqiRkExp*)(base + hdr->meta_off) + el;
+        const int64_t W_e = (int64_t)ex->W;
+        if (W_e < 128 || W_e > g.K || (W_e % 128) != 0) { rc = RAD_E_SHAPE; break; }
+        const int64_t N = g.N, K = W_e;
+        const uint32_t* rec_k = (const uint32_t*)(base + hdr->rec_off + ex->rec_byte_off);
+        rk_tiles_to_rows(rec_k, N, K, g.m, rec_row);
+
+        KtqiView v;
+        memset(&v, 0, sizeof v);
+        v.rows = N; v.cols = K; v.m = g.m; v.cb = chunk_cb;
+        v.record = rec_row;
+        v.suh = (const uint16_t*)(base + hdr->suh_off + (uint64_t)ex->w_elem_off * 2u);
+        v.svh = (const uint16_t*)(base + hdr->svh_off + (uint64_t)el * (uint64_t)N * 2u);
+        if (ktqi_decode_what_rows(&v, 0, N, what) != 0) { rc = RAD_E_INVAL; break; }
+
+        for (int64_t i = off[e]; i < off[e + 1]; ++i) {
+            if (tok[i] < 0) continue;
+            const int64_t t_idx = tok[i] / g.top_k;
+            const int64_t k_idx = tok[i] - t_idx * g.top_k;
+            if (t_idx < 0 || t_idx >= M) { rc = RAD_E_SHAPE; break; }
+            const float ew_v = ew->dtype == RAD_F32
+                ? ((const float*)ew->data)[t_idx * ewp + k_idx]
+                : rad_bf16_to_f32(((const uint16_t*)ew->data)[t_idx * ewp + k_idx]);
+            const uint16_t* xrow = (const uint16_t*)x->data + i * xp;
+            for (int64_t k = 0; k < K; ++k) xf[k] = h2f(xrow[k]);
+            if (g.h_rot) memcpy(xr, xf, (size_t)K * 4);
+            else prologue(xf, v.suh, K, xr);
+            gemv(xr, what, N, K, acc);
+            ktq_had128(acc, N);
+            for (int64_t n = 0; n < N; ++n)
+                acc_tok[t_idx * g.y_cols + n] += ew_v * (acc[n] * h2f(v.svh[n]));
+        }
+    }
+    if (rc == RAD_OK) moe_ref_finalize_gather(M, g.y_cols, g.hc, g.sig, acc_tok, sh, sg, inj, y, hch);
+    free(what); free(rec_row); free(xf); free(xr); free(acc); free(acc_tok);
+    return rc;
+}

@@ -53,7 +53,9 @@ Step 'setup' 'win\setup.ps1' @()
 Step 'build (hip)' 'win\build.ps1' @('-Flavor', 'hip', '-Jobs', "$Jobs")
 Step 'package' 'win\package.ps1' @()
 
-$zip = Get-ChildItem (Join-Path $Dest 'dist') -Filter '*-win64.zip' | Sort-Object LastWriteTime | Select-Object -Last 1
+$packages = @(Get-ChildItem (Join-Path $Dest 'dist') -File -Filter 'Brilliance-*-win64-full.zip')
+if ($packages.Count -ne 1) { throw "Expected one Full ZIP after packaging, found $($packages.Count)" }
+$zip = $packages[0]
 Log "package: $($zip.FullName)"
 if ($Compare) {
   Add-Type -AssemblyName System.IO.Compression.FileSystem

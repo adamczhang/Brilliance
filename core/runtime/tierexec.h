@@ -37,8 +37,6 @@
 #include "device/device.h"
 #include "mem/kv.h"
 #include "mem/kvtier.h"
-
-namespace rad { class P2PParcelArena; }
 #include "plugin/registry.h"
 #include "rad_core.h"
 
@@ -49,6 +47,8 @@ namespace rad { class P2PParcelArena; }
 #include <vector>
 
 namespace rad {
+
+class P2PParcelArena;
 
 class TierExec {
     friend struct EngineMemoryTestAccess;
@@ -302,6 +302,8 @@ private:
     int  device_init();
     /* Frees what alloc_device() allocated; the stream is the caller's to drain first. */
     void release_device();
+    /* Returns any reserved block ids held by `j` to `kv_` and clears `j.blocks`. */
+    void release_job_blocks(TierJob& j);
     /* Whether every id this rank is about to address belongs to the cache. The kernels only bound
      * ids by the carve, [0, n_blocks), but blocks above live_blocks() are lent to the expert slab,
      * and a restore into one overwrites weights in use. That corrupts output silently, so it is

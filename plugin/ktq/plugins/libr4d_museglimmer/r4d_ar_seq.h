@@ -73,7 +73,7 @@ __device__ __forceinline__ void r4d_ar_link_wake(unsigned int* peer_flags, unsig
                            __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-/* ABI 52 collective early link-gate release (rad_kernel_collective() == 2):
+/* ABI 53 collective early link-gate release (rad_kernel_collective() == 2):
  * Read the engine's host-resident 64-bit link gate word once on kernel start (overlapping the
  * push), then decrement it atomically at system scope once the last block observes peer arrival. */
 __device__ __forceinline__ long long r4d_ar_link_word(const long long* gate, unsigned int tid) {

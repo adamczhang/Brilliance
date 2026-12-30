@@ -14,7 +14,9 @@
 #include "rad_abi.h"
 #include "rad_plugin.h"
 
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -122,5 +124,35 @@ struct R4dTopkCfg { int rc; int nch; int pt1; };
 extern "C" {
 void r4d_cfg_topk(const RadArgs*, struct R4dTopkCfg*);
 }  /* extern "C" */
+
+static inline bool r4d_i32_ok(long long v) {
+    return v >= (long long)INT32_MIN && v <= (long long)INT32_MAX;
+}
+static inline bool r4d_u32_ok(long long v) {
+    return v >= 0 && v <= (long long)UINT32_MAX;
+}
+static inline bool r4d_mul_ok(long long a, long long b, long long* out) {
+    return a >= 0 && b >= 0 && !__builtin_mul_overflow(a, b, out);
+}
+static inline bool r4d_add_ok(long long a, long long b, long long* out) {
+    return a >= 0 && b >= 0 && !__builtin_add_overflow(a, b, out);
+}
+static inline bool r4d_mul3_ok(long long a, long long b, long long c, long long* out) {
+    long long ab = 0;
+    return r4d_mul_ok(a, b, &ab) && r4d_mul_ok(ab, c, out);
+}
+
+static inline bool r4d_chain_unbounded(void) {
+    static const int v = []() {
+        const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+        return (e && *e && *e != '0') ? 1 : 0;
+    }();
+    return v != 0;
+}
+
+static inline bool r4d_chain_ok(const RadArgs* a, long long n, long long cap = 64) {
+    if (r4d_geti_or(a, "chain", 0) == 0) return false;
+    return r4d_chain_unbounded() || n <= cap;
+}
 
 #endif  /* R4D_ARGS_H */

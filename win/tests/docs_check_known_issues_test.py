@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the known-issue schema and the public evidence links in SUPPORT.md, and --release's
+"""Exercise the known-issue schema and the public evidence links in TROUBLESHOOTING.md, and --release's
 placeholder rule."""
 from pathlib import Path
 import sys
@@ -53,7 +53,7 @@ class KnownIssuesTest(unittest.TestCase):
             with self.subTest(field=field):
                 incomplete = ROW.copy()
                 incomplete[index] = ""
-                self.assertIn(f"win/SUPPORT.md:10: known issue is missing {field}", findings(ROW, incomplete))
+                self.assertIn(f"win/TROUBLESHOOTING.md:10: known issue is missing {field}", findings(ROW, incomplete))
 
     def test_invalid_values(self):
         for evidence in ("pending", "[No target](#)", "[Email](mailto:record-at-example.invalid)"):
@@ -88,7 +88,63 @@ class KnownIssuesTest(unittest.TestCase):
         self.assertIn("does not resolve to the same document in the package", report.warnings[0])
 
 
+class OfflineGuideTest(unittest.TestCase):
+    def findings(self, doc, line):
+        report = docs_check.Report()
+        match = docs_check.LINK_RE.search(line)
+        self.assertIsNotNone(match)
+        docs_check.check_link(ROOT, doc, 1, match.group(1), report, line=line)
+        return report.errors + report.warnings
+
+    def test_prefer_shared_relative_links(self):
+        self.assertEqual(self.findings("win/PREVIEW.md", "[Models](SUPPORT.md)"), [])
+        link = f"[Models online]({docs_check.SOURCE_LINK}win/SUPPORT.md)"
+        self.assertIn("use a relative link", self.findings("win/PREVIEW.md", "`docs/SUPPORT.md` " + link)[0])
+
+    def test_edition_specific_guides(self):
+        self.assertIn("unavailable in Server", self.findings("win/PREVIEW.md", "[Desktop](DASHBOARD.md)")[0])
+        self.assertEqual(self.findings("win/rdna4/VALIDATE-GFX1200.md", "[Kit](VALIDATE-RDNA4.md)"), [])
+        link = f"[Desktop online]({docs_check.SOURCE_LINK}win/DASHBOARD.md)"
+        self.assertEqual(self.findings("win/PREVIEW.md", "Full includes `docs\\DASHBOARD.md`. " + link), [])
+        self.assertIn("offline path", self.findings("win/PREVIEW.md", link)[0])
+
+    def test_cross_directory_links_need_the_exact_path_and_heading(self):
+        local = self.findings("win/SUPPORT.md", "[Reference](../REFERENCE.md)")
+        self.assertIn("would miss docs/REFERENCE.md", local[0])
+        link = f"[Known issues online]({docs_check.SOURCE_LINK}win/TROUBLESHOOTING.md#known-issues)"
+        line = "`docs/TROUBLESHOOTING.md` " + link
+        self.assertEqual(self.findings("REFERENCE.md", line), [])
+        self.assertIn("offline path", self.findings("REFERENCE.md", line.replace("docs/", "win/"))[0])
+        self.assertIn("label the online link", self.findings("REFERENCE.md", line.replace(" online", ""))[0])
+        self.assertIn("no heading", self.findings("REFERENCE.md", line.replace("#known-issues", "#missing"))[0])
+
+
 class ReleaseConsistencyTest(unittest.TestCase):
+    def test_documentation_entry_points(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        intro = readme.split("# Brilliance 3", 1)[0]
+        self.assertTrue(intro.startswith("![Brilliance](docs/img/banner.png)"))
+        for image, anchor in (("contributors", "contributors"),
+                              ("radiance-devs", "radiance-and-plugin-developers")):
+            name = f"docs/img/{image}.svg"
+            self.assertIn(f'<a href="#{anchor}"><img src="{name}"', intro)
+            self.assertTrue((ROOT / name).is_file())
+            self.assertIn(anchor, docs_check.anchors(ROOT / "README.md"))
+        guides = {"Desktop": "DASHBOARD", "Server": "SERVER", "Models": "SUPPORT",
+                  "Performance": "PERFORMANCE", "Reference": "REFERENCE",
+                  "Troubleshooting": "TROUBLESHOOTING"}
+        start = readme.split("## Documentation\n", 1)[1].split("\n## ", 1)[0]
+        for title, name in guides.items():
+            source = ("" if name == "REFERENCE" else "win/") + name + ".md"
+            self.assertIn(f"[{title}]({source})", start)
+            self.assertEqual(docs_check.PACKAGE_DOC_PATHS[source], f"docs/{name}.md")
+        for edition in ("", "-server", "-desktop"):
+            text = (ROOT / f"win/app/README{edition}.txt").read_text(encoding="utf-8")
+            for name in guides.values():
+                with self.subTest(edition=edition, guide=name):
+                    self.assertEqual(f"docs\\{name}.md" in text,
+                                     edition != "-server" or name != "DASHBOARD")
+
     def test_table_width_ignores_escaped_pipes_and_code_blocks(self):
         table = "| A | B |\n|---|---|\n| a \\| b | c |\n| a | b | c |\n"
         report = docs_check.Report()
@@ -114,7 +170,7 @@ class ReleaseConsistencyTest(unittest.TestCase):
         self.assertIn("b.dll", report.errors[0])
 
     def test_recommendations_ignore_alternatives(self):
-        preview = "| `one` | **Recommended** |\n| `two` | Preview |"
+        preview = "\n## Supported models\n| `one` (1, recommended) |\n| `two` (1, preview) |"
         report = docs_check.Report()
         docs_check.check_recommendations(preview, [{"recommended": "one"}], report)
         self.assertFalse(report.errors)

@@ -49,7 +49,7 @@ int geom(const RadParam* p, int n_p, Geom* g) {
     g->m = (int)rad_param_geti(p, n_p, "m", 0);
     g->cb = ktqi_codebook_from_name(rad_param_gets(p, n_p, "codebook", ""));
     g->r16 = (int)rad_param_geti(p, n_p, "r16", 0);
-    if (g->ne <= 0 || g->ne % 128 || g->nv <= 0 || g->nv % 128 || !ktqi_rate_ok(g->m) || g->cb < 0 ||
+    if (g->ne <= 0 || g->ne % 128 || g->nv <= 0 || g->nv % 128 || g->cb < 0 || !ktqi_cb_rate_ok(g->cb, g->m) ||
         (g->r16 != 0 && g->r16 != 1))
         return RAD_E_SHAPE;
     return RAD_OK;

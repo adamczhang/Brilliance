@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
 // Modified for Brilliance on Windows (LLP64: `long` is int64_t).
 /* r4d_mqa_sparse_pair_h256.hip: Multi-row lockstep-merge sparse MQA prefill kernel
  * for NemoChonk (`nemo_mqa_attn_sparse`, head_dim=256, block_size=16, kv_dtype=fp8_ds, M >= 65).
@@ -11,7 +12,7 @@
  *      - heads=8  (TP2): BQ=2 pairs 2 consecutive query rows x 8 heads = 16 Q rows/wave.
  *      - heads=4  (TP4): BQ=4 packs 4 consecutive query rows x 4 heads = 16 Q rows/wave.
  *      - heads=16 (TP1): BQ=1 packs 1 query row x 16 heads = 16 Q rows/wave.
- *      - heads=32 (hg=1): BQ=1 2-wave/WG barrier-free (16 heads/wave, 16 KiB LDS -> 4 WGs/CU)
+ *      - heads=32 (hg=1): BQ=1 2-wave/WG barrier-free (16 heads/wave, 32 KiB LDS with staged accumulators)
  *        default via RADIANCE_NEMO_MQA_H32_BQ1=1, with BQ=2 split-D=128 fallback (=0).
  *   3. Inline wave32 lockstep slot merge deduplicates shared top-k slots across paired query rows
  *      in registers, with a fast path when 16 consecutive slots match.
@@ -24,6 +25,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 #include <cstdlib>
 #include <cstring>
 
@@ -40,7 +42,7 @@ namespace {
 constexpr int kD          = 256;
 constexpr int kBs         = 16;
 constexpr int kFp8Row     = 2 * kD + 4 * (2 * kD / 128);  /* 528 bytes */
-constexpr int kWavesPerWg = 2;                            /* 64 threads = 2 independent waves, 16 KiB LDS/WG (4 WGs = 8 waves/CU) */
+constexpr int kWavesPerWg = 2;                            /* 64 threads = 2 independent waves, 32 KiB LDS/WG with staged accumulators */
 constexpr float kLog2E    = 1.4426950408889634f;
 
 struct MqaArgs {
@@ -115,10 +117,23 @@ __device__ __forceinline__ v8f wmma_exec_guard(v8f v) {
     return v;
 }
 
-/* Process one 16-key step with zero barriers, 2-ahead K/V prefetch, and 0 VGPR spills. */
+__device__ __forceinline__ v8f mqa_ld_v8f(const float* p) {
+    const float4 a = *(const float4*)(p + 0);
+    const float4 b = *(const float4*)(p + 4);
+    return (v8f){ a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
+}
+
+__device__ __forceinline__ void mqa_st_v8f(float* p, v8f v) {
+    *(float4*)(p + 0) = make_float4(v[0], v[1], v[2], v[3]);
+    *(float4*)(p + 4) = make_float4(v[4], v[5], v[6], v[7]);
+}
+
+/* Process one 16-key step with zero barriers, 2-ahead K/V prefetch, and 0 VGPR spills.
+ * Holds acc[0..7] (dims 0..127) in registers and stages acc[8..15] (dims 128..255) in
+ * per-wave dynamic LDS so all 16-row sparse MQA kernels stay <= 192 VGPRs with 0 spills. */
 __device__ __forceinline__ void mqa_step_16keys_fp8(
     const MqaArgs& a, int my_sl, uint32_t my_mask,
-    const uint32_t (&sq)[16][4][32], v8f (&acc)[16], float& m_ref, float& l_i,
+    const uint32_t (&sq)[16][4][32], v8f (&acc)[8], float (*acc_hi)[32][8], float& m_ref, float& l_i,
     int lane, int c, int h)
 {
     const uint8_t* kptr = a.kv + (size_t)(my_sl >> 4) * (size_t)a.kv_p
@@ -195,9 +210,16 @@ __device__ __forceinline__ void mqa_step_16keys_fp8(
         const float mnew  = fmaxf(fmaxf(m_ref, rmax), -3.0e38f);
         const float alpha = ex2(m_ref - mnew);
 #pragma unroll
-        for (int dt = 0; dt < 16; ++dt)
+        for (int dt = 0; dt < 8; ++dt)
 #pragma unroll
             for (int e = 0; e < 8; ++e) acc[dt][e] *= alpha;
+#pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+            v8f v = mqa_ld_v8f(acc_hi[dt][lane]);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) v[e] *= alpha;
+            mqa_st_v8f(acc_hi[dt][lane], v);
+        }
         l_i *= alpha;
         m_ref = mnew;
     }
@@ -244,8 +266,18 @@ __device__ __forceinline__ void mqa_step_16keys_fp8(
         const v8bf ve = unpack_vtr_fp8_half<false>(tr_cur);
         const v8bf vo = unpack_vtr_fp8_half<true>(tr_cur);
         sched_barrier();
-        acc[2 * p + 0] = DT16<0>::wmma(ve, pf, acc[2 * p + 0]);
-        acc[2 * p + 1] = DT16<0>::wmma(vo, pf, acc[2 * p + 1]);
+        if (p < 4) {
+            acc[2 * p + 0] = DT16<0>::wmma(ve, pf, acc[2 * p + 0]);
+            acc[2 * p + 1] = DT16<0>::wmma(vo, pf, acc[2 * p + 1]);
+        } else {
+            const int hi_i = 2 * (p - 4);
+            v8f a0 = mqa_ld_v8f(acc_hi[hi_i + 0][lane]);
+            v8f a1 = mqa_ld_v8f(acc_hi[hi_i + 1][lane]);
+            a0 = DT16<0>::wmma(ve, pf, a0);
+            a1 = DT16<0>::wmma(vo, pf, a1);
+            mqa_st_v8f(acc_hi[hi_i + 0][lane], a0);
+            mqa_st_v8f(acc_hi[hi_i + 1][lane], a1);
+        }
     }
 }
 
@@ -284,15 +316,15 @@ __device__ __forceinline__ void mqa_emit_had_i8g_head(
 /* Write normalized BF16 output directly from WMMA accumulators (coalesced 16-byte stores),
  * and when o_q/o_scale are bound, reuse the dead per-wave s_q LDS (zero __syncthreads()) to
  * emit Hadamard-128 rotated int8 codes and f32 scales bit-identical to had_quant_act_i8g. */
-template <int HSHIFT>
-__device__ __forceinline__ void mqa_store_out(
-    const MqaArgs& a, v8f (&acc)[16], float l_i,
-    uint32_t (&sq)[16][4][32], int r0, int tok, int hi, bool valid_row, int lane, int c, int h)
+template <int HSHIFT, int NREG, class Q>
+__device__ __forceinline__ void mqa_store_out_impl(
+    const MqaArgs& a, v8f (&acc)[NREG], const float (*acc_hi)[32][8], float l_i,
+    Q& sq, int r0, int tok, int hi, bool valid_row, int lane, int c, int h)
 {
     sched_barrier();
-    /* Keep all 16 PV WMMA accumulators materialized under full EXEC before divergent store masks. */
+    /* Keep all register-resident PV WMMA accumulators materialized under full EXEC. */
 #pragma unroll
-    for (int dt = 0; dt < 16; ++dt) acc[dt] = wmma_exec_guard(acc[dt]);
+    for (int dt = 0; dt < NREG; ++dt) acc[dt] = wmma_exec_guard(acc[dt]);
     const float lt  = l_i + swap16_fi(l_i);
     const float inv = (lt > 0.0f) ? (1.0f / lt) : 0.0f;
     uint16_t* op = a.out + (int64_t)tok * a.o_r + (int64_t)hi * a.o_h;
@@ -301,8 +333,14 @@ __device__ __forceinline__ void mqa_store_out(
     if (!valid_row && !emit_oq) return;
 #pragma unroll
     for (int p = 0; p < 8; ++p) {
-        const v8f ae = acc[2 * p + 0];
-        const v8f ao = acc[2 * p + 1];
+        v8f ae, ao;
+        if constexpr (NREG == 16) {
+            ae = acc[2 * p + 0];
+            ao = acc[2 * p + 1];
+        } else {
+            ae = (p < 4) ? acc[2 * p + 0] : mqa_ld_v8f(acc_hi[2 * (p - 4) + 0][lane]);
+            ao = (p < 4) ? acc[2 * p + 1] : mqa_ld_v8f(acc_hi[2 * (p - 4) + 1][lane]);
+        }
         const uint4 w0 = make_uint4(
             DT16<0>::pk(ae[0] * inv, ao[0] * inv),
             DT16<0>::pk(ae[1] * inv, ao[1] * inv),
@@ -343,6 +381,22 @@ __device__ __forceinline__ void mqa_store_out(
     }
 }
 
+template <int HSHIFT, class Q>
+__device__ __forceinline__ void mqa_store_out(
+    const MqaArgs& a, v8f (&acc)[8], const float (*acc_hi)[32][8], float l_i,
+    Q& sq, int r0, int tok, int hi, bool valid_row, int lane, int c, int h)
+{
+    mqa_store_out_impl<HSHIFT, 8>(a, acc, acc_hi, l_i, sq, r0, tok, hi, valid_row, lane, c, h);
+}
+
+template <int HSHIFT, class Q>
+__device__ __forceinline__ void mqa_store_out(
+    const MqaArgs& a, v8f (&acc)[16], float l_i,
+    Q& sq, int r0, int tok, int hi, bool valid_row, int lane, int c, int h)
+{
+    mqa_store_out_impl<HSHIFT, 16>(a, acc, nullptr, l_i, sq, r0, tok, hi, valid_row, lane, c, h);
+}
+
 __device__ __forceinline__ int load_slot_clamped(
     const int32_t* sl_row, int64_t sl_c, int idx, int live)
 {
@@ -352,9 +406,17 @@ __device__ __forceinline__ int load_slot_clamped(
 /* ============================================================================
  * Kernel 1: BQ=2 Paired-Row Sparse MQA Prefill (heads=8, TP2)
  * ============================================================================ */
-__global__ __launch_bounds__(kWavesPerWg * 32)
+struct alignas(16) MqaPerWgSmem {
+    alignas(16) uint32_t s_q[kWavesPerWg][16][4][32];
+    alignas(16) float    s_acc_hi[kWavesPerWg][8][32][8];
+};
+
+__global__ __launch_bounds__(kWavesPerWg * 32) __attribute__((amdgpu_waves_per_eu(8)))
 void nemo_mqa_sparse_bq2_h256_kernel(const MqaArgs a) {
-    __shared__ alignas(16) uint32_t s_q[kWavesPerWg][16][4][32];
+    extern __shared__ __align__(16) unsigned char s_raw[];
+    auto& sm       = *reinterpret_cast<MqaPerWgSmem*>(s_raw);
+    auto& s_q      = sm.s_q;
+    auto& s_acc_hi = sm.s_acc_hi;
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
     const int warp = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -379,9 +441,12 @@ void nemo_mqa_sparse_bq2_h256_kernel(const MqaArgs a) {
 
     mqa_stage_q_lds(s_q[warp], a.q + (int64_t)tok * a.q_r + (int64_t)hi * a.q_h, lane, h);
 
-    v8f acc[16];
+    v8f acc[8];
 #pragma unroll
-    for (int dt = 0; dt < 16; ++dt) acc[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    for (int dt = 0; dt < 8; ++dt) {
+        acc[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        mqa_st_v8f(s_acc_hi[warp][dt][lane], acc[dt]);
+    }
     float m_ref = -3.0e38f;
     float l_i   = 0.0f;
 
@@ -468,19 +533,22 @@ void nemo_mqa_sparse_bq2_h256_kernel(const MqaArgs a) {
             }
 
             const uint32_t my_mask = (qi == 0) ? m0 : m1;
-            mqa_step_16keys_fp8(a, my_sl, my_mask, s_q[warp], acc, m_ref, l_i, lane, c, h);
+            mqa_step_16keys_fp8(a, my_sl, my_mask, s_q[warp], acc, s_acc_hi[warp], m_ref, l_i, lane, c, h);
         }
     }
 
-    mqa_store_out<3>(a, acc, l_i, s_q[warp], r0, tok, hi, valid_row, lane, c, h);
+    mqa_store_out<3>(a, acc, s_acc_hi[warp], l_i, s_q[warp], r0, tok, hi, valid_row, lane, c, h);
 }
 
 /* ============================================================================
  * Kernel 2: BQ=4 Quad-Row Sparse MQA Prefill (heads=4, TP4)
  * ============================================================================ */
-__global__ __launch_bounds__(kWavesPerWg * 32)
+__global__ __launch_bounds__(kWavesPerWg * 32) __attribute__((amdgpu_waves_per_eu(8)))
 void nemo_mqa_sparse_bq4_h256_kernel(const MqaArgs a) {
-    __shared__ alignas(16) uint32_t s_q[kWavesPerWg][16][4][32];
+    extern __shared__ __align__(16) unsigned char s_raw[];
+    auto& sm       = *reinterpret_cast<MqaPerWgSmem*>(s_raw);
+    auto& s_q      = sm.s_q;
+    auto& s_acc_hi = sm.s_acc_hi;
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
     const int warp = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -508,9 +576,12 @@ void nemo_mqa_sparse_bq4_h256_kernel(const MqaArgs a) {
 
     mqa_stage_q_lds(s_q[warp], a.q + (int64_t)tok * a.q_r + (int64_t)hi * a.q_h, lane, h);
 
-    v8f acc[16];
+    v8f acc[8];
 #pragma unroll
-    for (int dt = 0; dt < 16; ++dt) acc[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    for (int dt = 0; dt < 8; ++dt) {
+        acc[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        mqa_st_v8f(s_acc_hi[warp][dt][lane], acc[dt]);
+    }
     float m_ref = -3.0e38f;
     float l_i   = 0.0f;
 
@@ -553,18 +624,22 @@ void nemo_mqa_sparse_bq4_h256_kernel(const MqaArgs a) {
             }
         }
         const uint32_t my_mask = (qi == 0) ? mq[0] : (qi == 1) ? mq[1] : (qi == 2) ? mq[2] : mq[3];
-        mqa_step_16keys_fp8(a, my_sl, my_mask, s_q[warp], acc, m_ref, l_i, lane, c, h);
+        mqa_step_16keys_fp8(a, my_sl, my_mask, s_q[warp], acc, s_acc_hi[warp], m_ref, l_i, lane, c, h);
     }
 
-    mqa_store_out<2>(a, acc, l_i, s_q[warp], r0, tok, hi, valid_row, lane, c, h);
+    mqa_store_out<2>(a, acc, s_acc_hi[warp], l_i, s_q[warp], r0, tok, hi, valid_row, lane, c, h);
 }
 
 /* ============================================================================
  * Kernel 3: BQ=1 Single-Row Per-Wave-LDS Sparse MQA Prefill (heads=16, TP1)
  * ============================================================================ */
-__global__ __launch_bounds__(kWavesPerWg * 32)
+__global__ __launch_bounds__(kWavesPerWg * 32) __attribute__((amdgpu_waves_per_eu(8)))
 void nemo_mqa_sparse_bq1_h256_kernel(const MqaArgs a) {
-    __shared__ alignas(16) uint32_t s_q[kWavesPerWg][16][4][32];
+    /* Windows keeps BF16 query fragments and the same accumulator layout as BQ2. */
+    extern __shared__ __align__(16) unsigned char s_raw[];
+    auto& sm       = *reinterpret_cast<MqaPerWgSmem*>(s_raw);
+    auto& s_q      = sm.s_q;
+    auto& s_acc_hi = sm.s_acc_hi;
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
     const int warp = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -577,9 +652,12 @@ void nemo_mqa_sparse_bq1_h256_kernel(const MqaArgs a) {
 
     mqa_stage_q_lds(s_q[warp], a.q + (int64_t)r0 * a.q_r + (int64_t)c * a.q_h, lane, h);
 
-    v8f acc[16];
+    v8f acc[8];
 #pragma unroll
-    for (int dt = 0; dt < 16; ++dt) acc[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    for (int dt = 0; dt < 8; ++dt) {
+        acc[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        mqa_st_v8f(s_acc_hi[warp][dt][lane], acc[dt]);
+    }
     float m_ref = -3.0e38f;
     float l_i   = 0.0f;
 
@@ -589,10 +667,10 @@ void nemo_mqa_sparse_bq1_h256_kernel(const MqaArgs a) {
         const bool ok_c  = (raw_sl >= 0 && raw_sl < a.max_slots);
         const uint32_t my_mask = (uint32_t)(__ballot(lane < 16 && ok_c) & 0xFFFFu);
         const int my_sl = ok_c ? raw_sl : 0;
-        mqa_step_16keys_fp8(a, my_sl, my_mask, s_q[warp], acc, m_ref, l_i, lane, c, h);
+        mqa_step_16keys_fp8(a, my_sl, my_mask, s_q[warp], acc, s_acc_hi[warp], m_ref, l_i, lane, c, h);
     }
 
-    mqa_store_out<4>(a, acc, l_i, s_q[warp], r0, r0, c, true, lane, c, h);
+    mqa_store_out<4>(a, acc, s_acc_hi[warp], l_i, s_q[warp], r0, r0, c, true, lane, c, h);
 }
 
 /* ============================================================================
@@ -627,7 +705,7 @@ __device__ __forceinline__ void mqa_step_16keys_fp8_h32(
     const MqaArgs& a, int my_sl, uint32_t my_mask,
     const uint32_t (&sq0)[8][4][32], const uint32_t (&sq1)[8][4][32],
     float (&s_qk)[2][2][2][8][32],
-    v8f (&acc0)[8], v8f (&acc1)[8],
+    v8f (&acc0)[8], v8f (&acc1_lo)[4], float (*acc1_hi)[32][8],
     float& m_ref0, float& l_i0, float& m_ref1, float& l_i1,
     int pair, int half, int lane, int c, int h)
 {
@@ -719,9 +797,16 @@ __device__ __forceinline__ void mqa_step_16keys_fp8_h32(
             const float mnew1  = fmaxf(fmaxf(m_ref1, rmax1), -3.0e38f);
             const float alpha1 = ex2(m_ref1 - mnew1);
 #pragma unroll
-            for (int dt = 0; dt < 8; ++dt)
+            for (int dt = 0; dt < 4; ++dt)
 #pragma unroll
-                for (int e = 0; e < 8; ++e) acc1[dt][e] *= alpha1;
+                for (int e = 0; e < 8; ++e) acc1_lo[dt][e] *= alpha1;
+#pragma unroll
+            for (int dt = 0; dt < 4; ++dt) {
+                v8f v = mqa_ld_v8f(acc1_hi[dt][lane]);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) v[e] *= alpha1;
+                mqa_st_v8f(acc1_hi[dt][lane], v);
+            }
             l_i1 *= alpha1;
             m_ref1 = mnew1;
         }
@@ -750,28 +835,32 @@ __device__ __forceinline__ void mqa_step_16keys_fp8_h32(
         const v8bf pf0 = DT16<0>::mk(make_uint2(pw0[0], pw0[1]), make_uint2(pw0[2], pw0[3]));
         const v8bf pf1 = DT16<0>::mk(make_uint2(pw1[0], pw1[1]), make_uint2(pw1[2], pw1[3]));
 
-        /* PV: 4x global_load_tr_b128 for this 128-dim half, reusing each V tile across both M-tiles. */
+        /* PV: 4x global_load_tr_b128 for this 128-dim half, 1-ahead to stay <= 192 VGPRs with 0 spills. */
         const int v_sl = __builtin_amdgcn_ds_bpermute((8 * h + (c & 7)) << 2, my_sl);
         const uint8_t* vptr = a.kv + (size_t)(v_sl >> 4) * (size_t)a.kv_p
                             + (size_t)(v_sl & 15) * (size_t)a.kv_t
                             + kD + 128 * half + ((c & 8) ? 16 : 0);
 
-        v8s tr0 = load_tr_b128(vptr);
-        v8s tr1 = load_tr_b128(vptr + 32);
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
-            const v8s tr_cur = (g & 1) ? tr1 : tr0;
-            if (g + 2 < 4) {
-                if (g & 1) tr1 = load_tr_b128(vptr + 32 * (g + 2));
-                else       tr0 = load_tr_b128(vptr + 32 * (g + 2));
-            }
+            const v8s tr_cur = load_tr_b128(vptr + 32 * g);
             const v8bf ve = unpack_vtr_fp8_half<false>(tr_cur);
             const v8bf vo = unpack_vtr_fp8_half<true>(tr_cur);
             sched_barrier();
             acc0[2 * g + 0] = DT16<0>::wmma(ve, pf0, acc0[2 * g + 0]);
             acc0[2 * g + 1] = DT16<0>::wmma(vo, pf0, acc0[2 * g + 1]);
-            acc1[2 * g + 0] = DT16<0>::wmma(ve, pf1, acc1[2 * g + 0]);
-            acc1[2 * g + 1] = DT16<0>::wmma(vo, pf1, acc1[2 * g + 1]);
+            if (g < 2) {
+                acc1_lo[2 * g + 0] = DT16<0>::wmma(ve, pf1, acc1_lo[2 * g + 0]);
+                acc1_lo[2 * g + 1] = DT16<0>::wmma(vo, pf1, acc1_lo[2 * g + 1]);
+            } else {
+                const int hi_i = 2 * (g - 2);
+                v8f a0 = mqa_ld_v8f(acc1_hi[hi_i + 0][lane]);
+                v8f a1 = mqa_ld_v8f(acc1_hi[hi_i + 1][lane]);
+                a0 = DT16<0>::wmma(ve, pf1, a0);
+                a1 = DT16<0>::wmma(vo, pf1, a1);
+                mqa_st_v8f(acc1_hi[hi_i + 0][lane], a0);
+                mqa_st_v8f(acc1_hi[hi_i + 1][lane], a1);
+            }
         }
     }
 
@@ -866,30 +955,45 @@ __device__ __forceinline__ void mqa_store_tile_h32(
 }
 
 __device__ __forceinline__ void mqa_store_out_h32(
-    const MqaArgs& a, v8f (&acc0)[8], float l_i0, v8f (&acc1)[8], float l_i1,
+    const MqaArgs& a, v8f (&acc0)[8], float l_i0,
+    v8f (&acc1_lo)[4], const float (*acc1_hi)[32][8], float l_i1,
     uint32_t* s_out, float (&s_amax)[2][2],
     int r_tok, bool valid_pair, int pair, int half, int lane, int c, int h)
 {
     sched_barrier();
-    /* Keep all 16 PV WMMA accumulators materialized under full EXEC before any row-tail check. */
+    /* Keep all register-resident PV WMMA accumulators materialized under full EXEC. */
 #pragma unroll
-    for (int dt = 0; dt < 8; ++dt) {
-        acc0[dt] = wmma_exec_guard(acc0[dt]);
-        acc1[dt] = wmma_exec_guard(acc1[dt]);
-    }
+    for (int dt = 0; dt < 8; ++dt) acc0[dt] = wmma_exec_guard(acc0[dt]);
+#pragma unroll
+    for (int dt = 0; dt < 4; ++dt) acc1_lo[dt] = wmma_exec_guard(acc1_lo[dt]);
     mqa_store_tile_h32(a, acc0, l_i0, s_out, s_amax,
                        r_tok, valid_pair, pair, half, 0, lane, c, h);
+    v8f acc1[8];
+#pragma unroll
+    for (int dt = 0; dt < 4; ++dt) acc1[dt] = acc1_lo[dt];
+#pragma unroll
+    for (int dt = 0; dt < 4; ++dt) acc1[4 + dt] = mqa_ld_v8f(acc1_hi[dt][lane]);
     mqa_store_tile_h32(a, acc1, l_i1, s_out, s_amax,
                        r_tok, valid_pair, pair, half, 16, lane, c, h);
 }
 
-__global__ __launch_bounds__(128)
-void nemo_mqa_sparse_h32_bq2_h256_kernel(const MqaArgs a) {
-    alignas(16) __shared__ uint32_t s_q[4][2][8][4][32];
-    alignas(16) __shared__ union {
+struct alignas(16) MqaH32Bq2Smem {
+    alignas(16) uint32_t s_q[4][2][8][4][32];
+    alignas(16) union {
         float s_qk[2][2][2][8][32];
         float s_amax[2][2];
     } s_comm;
+    alignas(16) float s_acc1_hi[4][4][32][8];
+};
+static_assert(sizeof(MqaH32Bq2Smem) <= 65536u, "MqaH32Bq2Smem exceeds 64 KiB LDS");
+
+__global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8)))
+void nemo_mqa_sparse_h32_bq2_h256_kernel(const MqaArgs a) {
+    extern __shared__ __align__(16) unsigned char s_raw[];
+    auto& sm        = *reinterpret_cast<MqaH32Bq2Smem*>(s_raw);
+    auto& s_q       = sm.s_q;
+    auto& s_comm    = sm.s_comm;
+    auto& s_acc1_hi = sm.s_acc1_hi;
 
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
@@ -917,11 +1021,14 @@ void nemo_mqa_sparse_h32_bq2_h256_kernel(const MqaArgs a) {
         mqa_stage_q_lds_h128(s_q[warp][1], q_base + (int64_t)(16 + c) * a.q_h, lane, h);
     }
 
-    v8f acc0[8], acc1[8];
+    v8f acc0[8], acc1_lo[4];
 #pragma unroll
-    for (int dt = 0; dt < 8; ++dt) {
+    for (int dt = 0; dt < 8; ++dt)
         acc0[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
-        acc1[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+#pragma unroll
+    for (int dt = 0; dt < 4; ++dt) {
+        acc1_lo[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        mqa_st_v8f(s_acc1_hi[warp][dt][lane], acc1_lo[dt]);
     }
     float m_ref0 = -3.0e38f, l_i0 = 0.0f;
     float m_ref1 = -3.0e38f, l_i1 = 0.0f;
@@ -1012,12 +1119,12 @@ void nemo_mqa_sparse_h32_bq2_h256_kernel(const MqaArgs a) {
                 (uint32_t)__builtin_amdgcn_readfirstlane((int)((pair == 0) ? mask0 : mask1));
             mqa_step_16keys_fp8_h32(a, my_sl, my_mask,
                                     s_q[warp][0], s_q[warp][1], s_comm.s_qk,
-                                    acc0, acc1, m_ref0, l_i0, m_ref1, l_i1,
+                                    acc0, acc1_lo, s_acc1_hi[warp], m_ref0, l_i0, m_ref1, l_i1,
                                     pair, half, lane, c, h);
         }
     }
 
-    mqa_store_out_h32(a, acc0, l_i0, acc1, l_i1,
+    mqa_store_out_h32(a, acc0, l_i0, acc1_lo, s_acc1_hi[warp], l_i1,
                       &s_q[warp][0][0][0][0], s_comm.s_amax,
                       r_tok, valid_pair, pair, half, lane, c, h);
 }
@@ -1147,19 +1254,22 @@ __device__ __forceinline__ void mqa_step_16keys_fp8_h16(
     lds_barrier();
 }
 
-__global__ __launch_bounds__(128)
+union alignas(16) MqaH16Bq2Smem {
+    struct {
+        uint32_t s_q[4][8][4][32];
+        float    s_qk[2][2][8][32];
+    } main;
+    struct {
+        uint32_t s_out[4][16 * 68];
+        float    s_amax[2][2];
+    } ep;
+};
+
+__global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8)))
 void nemo_mqa_sparse_h16_bq2_h256_kernel(const MqaArgs a) {
     /* 20 KiB total LDS (main: 16 KiB Q + 4 KiB QK; ep: 17,424 B output transpose + g256 amax). */
-    alignas(16) __shared__ union {
-        struct {
-            uint32_t s_q[4][8][4][32];
-            float    s_qk[2][2][8][32];
-        } main;
-        struct {
-            uint32_t s_out[4][16 * 68];
-            float    s_amax[2][2];
-        } ep;
-    } smem;
+    extern __shared__ __align__(16) unsigned char s_raw[];
+    auto& smem = *reinterpret_cast<MqaH16Bq2Smem*>(s_raw);
 
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
@@ -1297,14 +1407,13 @@ void nemo_mqa_sparse_h16_bq2_h256_kernel(const MqaArgs a) {
  * dead per-wave s_q LDS (zero __syncthreads()) for Hadamard-128 + symmetric int8 quantization.
  * Uses unsigned uint32_t row index widened via size_t (zero-extend, no s_ashr_i32 on ttmp9). */
 __device__ __forceinline__ void mqa_store_out_h32_bq1(
-    const MqaArgs& a, v8f (&acc)[16], float l_i,
+    const MqaArgs& a, v8f (&acc)[8], const float (*acc_hi)[32][8], float l_i,
     uint32_t (&sq)[16][4][32], uint32_t r0, int h_base, int lane, int c, int h)
 {
     sched_barrier();
-    /* Keep all 16 PV WMMA accumulators materialized under full EXEC before divergent store masks
-     * (upstream PR #1501 sink guard). */
+    /* Keep all 8 register-resident PV WMMA accumulators materialized under full EXEC. */
 #pragma unroll
-    for (int dt = 0; dt < 16; ++dt) acc[dt] = wmma_exec_guard(acc[dt]);
+    for (int dt = 0; dt < 8; ++dt) acc[dt] = wmma_exec_guard(acc[dt]);
     const float lt  = l_i + swap16_fi(l_i);
     const float inv = (lt > 0.0f) ? (1.0f / lt) : 0.0f;
     const size_t r0_z = (size_t)r0;
@@ -1313,8 +1422,8 @@ __device__ __forceinline__ void mqa_store_out_h32_bq1(
     const bool emit_oq    = (a.oq != nullptr);
 #pragma unroll
     for (int p = 0; p < 8; ++p) {
-        const v8f ae = acc[2 * p + 0];
-        const v8f ao = acc[2 * p + 1];
+        const v8f ae = (p < 4) ? acc[2 * p + 0] : mqa_ld_v8f(acc_hi[2 * (p - 4) + 0][lane]);
+        const v8f ao = (p < 4) ? acc[2 * p + 1] : mqa_ld_v8f(acc_hi[2 * (p - 4) + 1][lane]);
         const uint4 w0 = make_uint4(
             DT16<0>::pk(ae[0] * inv, ao[0] * inv),
             DT16<0>::pk(ae[1] * inv, ao[1] * inv),
@@ -1354,9 +1463,17 @@ __device__ __forceinline__ void mqa_store_out_h32_bq1(
  * Kernel 6: H=32 BQ=1 Barrier-Free High-Occupancy Sparse MQA Prefill
  * (1 query row/WG, 2 waves/WG x 16 heads/wave, 16,384 B LDS -> 4 WGs/CU = 8 waves/CU)
  * ============================================================================ */
-__global__ __launch_bounds__(64)
+struct alignas(16) MqaH32Bq1Smem {
+    alignas(16) uint32_t s_q[2][16][4][32];
+    alignas(16) float    s_acc_hi[2][8][32][8];
+};
+
+__global__ __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(8)))
 void nemo_mqa_sparse_h32_bq1_h256_kernel(const MqaArgs a) {
-    __shared__ alignas(16) uint32_t s_q[2][16][4][32]; /* 16,384 B exact */
+    extern __shared__ __align__(16) unsigned char s_raw[];
+    auto& sm       = *reinterpret_cast<MqaH32Bq1Smem*>(s_raw);
+    auto& s_q      = sm.s_q;
+    auto& s_acc_hi = sm.s_acc_hi;
     const uint32_t r0 = blockIdx.x;
     if (r0 >= (uint32_t)a.rows) return;
 
@@ -1374,9 +1491,12 @@ void nemo_mqa_sparse_h32_bq1_h256_kernel(const MqaArgs a) {
     mqa_stage_q_lds(s_q[warp],
                     a.q + r0_z * (size_t)a.q_r + (size_t)(h_base + c) * (size_t)a.q_h, lane, h);
 
-    v8f acc[16];
+    v8f acc[8];
 #pragma unroll
-    for (int dt = 0; dt < 16; ++dt) acc[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    for (int dt = 0; dt < 8; ++dt) {
+        acc[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        mqa_st_v8f(s_acc_hi[warp][dt][lane], acc[dt]);
+    }
     float m_ref = -3.0e38f;
     float l_i   = 0.0f;
 
@@ -1386,10 +1506,10 @@ void nemo_mqa_sparse_h32_bq1_h256_kernel(const MqaArgs a) {
         const bool ok_c  = (raw_sl >= 0 && raw_sl < a.max_slots);
         const uint32_t my_mask = (uint32_t)(__ballot(lane < 16 && ok_c) & 0xFFFFu);
         const int my_sl = ok_c ? raw_sl : 0;
-        mqa_step_16keys_fp8(a, my_sl, my_mask, s_q[warp], acc, m_ref, l_i, lane, c, h);
+        mqa_step_16keys_fp8(a, my_sl, my_mask, s_q[warp], acc, s_acc_hi[warp], m_ref, l_i, lane, c, h);
     }
 
-    mqa_store_out_h32_bq1(a, acc, l_i, s_q[warp], r0, h_base, lane, c, h);
+    mqa_store_out_h32_bq1(a, acc, s_acc_hi[warp], l_i, s_q[warp], r0, h_base, lane, c, h);
 }
 
 bool mqa_h32_bq1_on() {
@@ -1545,22 +1665,22 @@ extern "C" int r4d_rad_nemo_mqa_sparse_pair_h256(const RadArgs* a, RadStream s) 
     if (heads == 8) {
         const int64_t pairs = (M + 1) / 2;
         const dim3 grid((unsigned)((pairs + kWavesPerWg - 1) / kWavesPerWg), 1u, 1u);
-        return R4D_EMIT(st, nemo_mqa_sparse_bq2_h256_kernel, grid, dim3(kWavesPerWg * 32), 0, m);
+        return R4D_EMIT(st, nemo_mqa_sparse_bq2_h256_kernel, grid, dim3(kWavesPerWg * 32), (uint32_t)sizeof(MqaPerWgSmem), m);
     } else if (heads == 4) {
         const int64_t quads = (M + 3) / 4;
         const dim3 grid((unsigned)((quads + kWavesPerWg - 1) / kWavesPerWg), 1u, 1u);
-        return R4D_EMIT(st, nemo_mqa_sparse_bq4_h256_kernel, grid, dim3(kWavesPerWg * 32), 0, m);
+        return R4D_EMIT(st, nemo_mqa_sparse_bq4_h256_kernel, grid, dim3(kWavesPerWg * 32), (uint32_t)sizeof(MqaPerWgSmem), m);
     } else if (heads == 32) {
         if (mqa_h32_bq1_on()) {
             const dim3 grid((unsigned)M, 1u, 1u);
-            return R4D_EMIT(st, nemo_mqa_sparse_h32_bq1_h256_kernel, grid, dim3(64u), 0, m);
+            return R4D_EMIT(st, nemo_mqa_sparse_h32_bq1_h256_kernel, grid, dim3(64u), (uint32_t)sizeof(MqaH32Bq1Smem), m);
         }
         const dim3 grid((unsigned)((M + 1) / 2), 1u, 1u);
-        return R4D_EMIT(st, nemo_mqa_sparse_h32_bq2_h256_kernel, grid, dim3(128u), 0, m);
+        return R4D_EMIT(st, nemo_mqa_sparse_h32_bq2_h256_kernel, grid, dim3(128u), (uint32_t)sizeof(MqaH32Bq2Smem), m);
     } else if (heads == 16 && M >= 2 && mqa_h16_bq2_on()) {
         const dim3 grid((unsigned)((M + 1) / 2), 1u, 1u);
-        return R4D_EMIT(st, nemo_mqa_sparse_h16_bq2_h256_kernel, grid, dim3(128u), 0, m);
+        return R4D_EMIT(st, nemo_mqa_sparse_h16_bq2_h256_kernel, grid, dim3(128u), (uint32_t)sizeof(MqaH16Bq2Smem), m);
     }
     const dim3 grid((unsigned)((M + kWavesPerWg - 1) / kWavesPerWg), 1u, 1u);
-    return R4D_EMIT(st, nemo_mqa_sparse_bq1_h256_kernel, grid, dim3(kWavesPerWg * 32), 0, m);
+    return R4D_EMIT(st, nemo_mqa_sparse_bq1_h256_kernel, grid, dim3(kWavesPerWg * 32), (uint32_t)sizeof(MqaPerWgSmem), m);
 }

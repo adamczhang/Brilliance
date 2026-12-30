@@ -216,8 +216,8 @@ struct Calib {
         tap(c, y.lout, T);
     }
     void after_engram(RadCtx* c, int l, int64_t T) { tap(c, layers[(size_t)l].eng, T); }
-    void after_step(RadCtx* c, int64_t T) {
-        tap(c, head, T);
+    void after_step(RadCtx* c, int64_t T, bool tap_head = true) {
+        if (tap_head) tap(c, head, T);
         cf.after_step(c, T);
     }
 };

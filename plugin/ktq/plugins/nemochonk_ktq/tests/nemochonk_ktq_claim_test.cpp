@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* nemochonk_ktq_claim_test.cpp: Verify ABI 52 exports, probe, and chat format via dlopen. */
+/* nemochonk_ktq_claim_test.cpp: Verify ABI 53 exports, probe, and chat format via dlopen. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
 #include <rad_builder.h>
@@ -101,9 +101,12 @@ void verify_so(const std::string& so) {
     check(opt_cnt != nullptr && opt_at != nullptr, "rad_plugin_option_{count,at} present");
     if (opt_cnt && opt_at) {
         const int nopt = opt_cnt();
-        check(nopt == 2, "2 plugin options exported (expert-split + mtp-kv-fp8)");
-        const char* want[] = { "expert-split", "mtp-kv-fp8" };
-        for (int i = 0; i < 2 && i < nopt; ++i) {
+        check(nopt == 5,
+              "5 plugin options exported (expert-split, mtp-kv-fp8, mtp-draft-head-q2, draft-vocab, draft-vocab-rows)");
+        const char* want[] = {
+            "expert-split", "mtp-kv-fp8", "mtp-draft-head-q2", "draft-vocab", "draft-vocab-rows"
+        };
+        for (int i = 0; i < 5 && i < nopt; ++i) {
             const RadOptionSpec* os = opt_at(i);
             check(os != nullptr && os->key && std::strcmp(os->key, want[i]) == 0 &&
                   os->deflt != nullptr && os->help != nullptr,
@@ -117,6 +120,18 @@ void verify_so(const std::string& so) {
         check(mk != nullptr && mk->type == RAD_OPT_BOOL &&
               std::strcmp(mk->deflt, "false") == 0 && mk->n_values == 0,
               "mtp-kv-fp8 bool spec valid (default false)");
+        const RadOptionSpec* q2 = opt_at(2);
+        check(q2 != nullptr && q2->type == RAD_OPT_ENUM &&
+              std::strcmp(q2->deflt, "on") == 0 && q2->n_values == 3,
+              "mtp-draft-head-q2 enum spec valid (auto|on|off)");
+        const RadOptionSpec* dv = opt_at(3);
+        check(dv != nullptr && dv->type == RAD_OPT_STRING &&
+              std::strcmp(dv->deflt, "") == 0 && dv->n_values == 0,
+              "draft-vocab string spec valid");
+        const RadOptionSpec* dvr = opt_at(4);
+        check(dvr != nullptr && dvr->type == RAD_OPT_INT &&
+              std::strcmp(dvr->deflt, "49152") == 0 && dvr->n_values == 0,
+              "draft-vocab-rows int spec valid (default 49152)");
         check(opt_at(-1) == nullptr && opt_at(nopt) == nullptr, "option out-of-range nullptr");
     }
     check_probe(h);

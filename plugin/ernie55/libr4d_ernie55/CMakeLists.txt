@@ -64,6 +64,7 @@ set(R4D_ERNIE55_UNITS
   "r4d_prefetch|"
   "r4d_idx_util|"
   "r4d_hc_bf16|"
+  "r4d_hc_bf16_tiled|"
   "r4d_ds41_walk|"
   # Brilliance: not r4d_ar_entry, r4d_ar_gather_2rank, r4d_ar_gather_Nrank, r4d_ar_oneshot_2rank_exact,
   # r4d_ar_oneshot_2rank_wht6, r4d_ar_oneshot_Nrank_exact, r4d_ar_twoshot_Nrank_exact,

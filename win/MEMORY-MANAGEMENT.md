@@ -6,7 +6,7 @@ measurements on the test machine and the first Brilliance's records. Read the qu
 first; the rest explains it.
 
 This is the working copy, with the evidence paths and the agents' rules. The package ships a
-trimmed public version, `win/MEMORY.md` (`MEMORY.md` in the package); a change to a limit, a figure
+trimmed public version, `win/SUPPORT.md` (`docs/SUPPORT.md` in the package); a change to a limit, a figure
 or a setting here goes there too.
 
 ## 1. Quick reference (agents start here)
@@ -84,6 +84,21 @@ sit in tiers 1-2. Two levers matter most:
   experts on the cards. On ERNIE at four cards it doubled decode (9.46 to 18.60 tok/s) with
   bit-identical output, at the same memory.
 
+### Learning a starting placement
+
+Expert history is an **opt-in preview**. The default, `expert-history: off`,
+leaves saved counts untouched and keeps live promotion available. With
+`expert-history: on`, eligible dynamic MoE loads can use a local record
+of which experts the model selected during previous decode steps. This
+helps most when sessions start with similar work and only some experts fit on the
+cards. A change of workload can make the previous ranking less useful. Use
+`expert-history: off` when comparing runs that must start from the same placement.
+
+The ranking applies to the planner after the plugin declares the experts on each
+rank. It leaves the router, expert split, card budgets and pinned memory limits
+alone. Live promotion still reacts to the current session. Prefill can influence
+live promotion even though only decode counts feed the next session.
+
 ## 3. Pinned memory on Windows
 
 With `vision-tower-placement: ram`, the tower stays in pinned system memory.
@@ -127,7 +142,7 @@ predict another process's allocations. Under a Windows job-object limit, the sta
 must also fit alongside the process's private commit, including the charge for planned `hipMalloc`
 pools. An unavailable private-commit reading refuses that check; no active limit needs no reading.
 
-The [Windows commit example](MEMORY.md#windows-commit-and-the-page-file) comes from
+The [Windows commit example](SUPPORT.md#windows-commit-and-the-page-file) comes from
 a four-card Flash IQ3R-S start with one 512K slot. The reported increase of
 about 243 GB agrees with 123.40 GiB pinned plus four times 29.95 GiB. Use
 the plan's own total when available. A zero page file usage counter says
@@ -137,7 +152,7 @@ first error before retrying.
 At pin time the cap is cached but Available is read again. The live check keeps 1 GiB of physical
 RAM in reserve, distinct from the load floor and staging space. Unreadable Available refuses the
 pin. Only the live path may proceed without either DXGI or a WDDM estimate: it logs a warning
-and still enforces any lower override, physical check and PPC ledger. See [the refusal codes](MEMORY.md#3-the-budget-windows-gives-pinned-memory).
+and still enforces any lower override, physical check and PPC ledger. See [the refusal codes](SUPPORT.md#3-the-budget-windows-gives-pinned-memory).
 
 ### 3.2 How a pin is charged (measured 2026-11-30)
 
@@ -176,8 +191,8 @@ A pinned-memory probe on the test machine pinned memory in steps with a GPU copy
 
 ## 4. Process per card (PPC)
 
-For the user-facing explanation, see [how experts move](MEMORY.md#how-experts-move-during-a-session)
-and [PPC and overflow policies](MEMORY.md#4-one-process-a-card).
+For the user-facing explanation, see [how experts move](SUPPORT.md#how-experts-move-during-a-session)
+and [PPC and overflow policies](SUPPORT.md#4-one-process-a-card).
 Keep the following decisions independent when diagnosing a profile.
 
 - `server.process-per-card` controls process count. Auto checks pin capacity.
@@ -187,7 +202,7 @@ Keep the following decisions independent when diagnosing a profile.
   divided among ranks. A positive ordinary RAM store requires
   `weights-disk-tier: true`. Explicit `false` and a zero store require all
   routed weights to fit in VRAM or the pinned pool.
-- `expert-profile` seeds resident priority. `expert-pin-top` protects hot
+- `expert-profile` takes priority over learned history. `expert-pin-top` protects hot
   residents with slots. Both process layouts allow live promotion by default.
   `deterministic: true` fixes residency and prevents loans. `prefill-stage: on`
   can still stage temporary copies.
@@ -200,7 +215,7 @@ Keep the following decisions independent when diagnosing a profile.
 Keep single-process GLM 5.3 fixed to avoid file evictions. The base PPC
 and PPC MTP profiles also stay fixed for latency and total time respectively.
 The separate PPC decode profile remains dynamic. For the profile matrix and
-comparisons, see [shipped examples](MEMORY.md#examples-from-shipped-profiles).
+comparisons, see [shipped examples](SUPPORT.md#examples-from-shipped-profiles).
 
 Because the budget is per process, giving each card its own process gives each card the whole
 budget. The first Brilliance shipped this as process-per-card serving (`--process-per-card`, chosen

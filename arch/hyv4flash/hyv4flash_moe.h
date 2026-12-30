@@ -176,6 +176,15 @@ struct Ffn {
     MoeWire w{};
     Lin lat_in{}, lat_out{};
     MoeQ moe{};
+    /* The latent's E4M3 codes for unrotated 4-bit experts (w4a8, Hy4.1-flash-INT4), written behind
+     * lat_in: MoeQ writes the rotated pair itself (`hr`) and reads this one as its producer's. */
+    rad_op op_lat_q = 0;
+    void quant_latent(RadCtx* c, int64_t r0, int64_t n) const {
+        const int64_t L = lat_in.N;
+        if (op_lat_q && n > 0)
+            RAD_ISSUE_N(c, op_lat_q, n, brow_slice(w.lat.x, r0, n, L), brow_slice(w.lat.q, r0, n, L),
+                        brow_slice(w.lat.s, r0, n, scale_groups(L)));
+    }
     GatedMlp shared{};
     rad_op op_join = 0, op_ar = 0;
     rad_weight post_gain = 0;
@@ -231,6 +240,11 @@ struct Ffn {
                 return RAD_E_UNSUPPORTED;
             }
             c.expert_token_fp8 = true;
+        } else if (c.expert_w4 && !c.expert_rot) {
+            /* Radiance W4A8 uses one scale per 128 columns, so the clamped SwiGLU can
+             * write the down projection's FP8 input directly. The Windows import above
+             * needs a scale across the full row. */
+            c.swiglu_quant = 1;
         }
         return RAD_OK;
     }
@@ -338,6 +352,13 @@ struct Ffn {
                                         { nm.ckpt("%s.routed_expert_down_proj.weight", mp) },
                                         act(xf), w.lat.x));
             lat_in.fed_codes = nullptr;
+            /* The Windows INT4 producer lives in MoeQ and uses a full-row scale. */
+            if (!src->cfg.expert_bf16 && !src->cfg.expert_ktqi && !src->cfg.expert_rot &&
+                !src->cfg.expert_token_fp8) {
+                op_lat_q = decl_quant_act(b, "quant_act_fp8", T, s.latent, RAD_SCALE_GROUP,
+                                          w.lat.x, w.lat.q, w.lat.s);
+                HY4_NEED(op_lat_q, "quant_act_fp8");
+            }
             Geom ge = g;
             ge.n_embd = s.latent;
             ge.n_ff_all = s.n_ff_exp;
@@ -447,6 +468,7 @@ struct Ffn {
             return;
         }
         lat_in.step(c, act(xf), w.lat.x, T, r0, n);
+        quant_latent(c, r0, n);
         moe.pass(c, T, r0, n, false);
         lat_out.step(c, w.lat, w.routed, T, r0, n);
         shared.step(c, xf, w.sout, T, r0, n);
@@ -471,6 +493,7 @@ struct Ffn {
         } else {
             lat_in.step(c, act(xf), w.lat.x, T);
             t_routed_in.step(c, brows(w.lat.x, T), T);
+            quant_latent(c, 0, T);
             moe.step(c, batch);
             t_logits.step(c, brows(w.moe.logits, T), T);
             t_ids.step(c, brows(w.moe.ids, T), T);

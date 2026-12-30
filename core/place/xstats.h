@@ -52,11 +52,6 @@ namespace rad {
 enum XsKind : int { kXsPrefill = 0, kXsDecode = 1, kXsMixed = 2, kXsDraft = 3 };
 constexpr int kXsKinds = 4;
 
-/* A trunk pass's kind from its batch shape (RadBatch::n_seq_decode). */
-inline int xs_trunk_kind(int64_t n_seq, int64_t n_seq_decode) {
-    return n_seq_decode <= 0 ? kXsPrefill : n_seq_decode >= n_seq ? kXsDecode : kXsMixed;
-}
-
 /* Which model-wide expert each index of each rank's histogram row is. */
 struct XsMap {
     static constexpr int32_t kElsewhere = -1;   /* a lower rank holds and counts this expert */
@@ -172,9 +167,8 @@ private:
     uint64_t credited_ = 0, unmapped_ = 0, unclassified_ = 0, dropped_ = 0;
 };
 
-/* Renders a snapshot as the file's JSON. */
-std::string xs_json(const XsSnapshot& s);
-/* Writes `text` to `path` through `path`.tmp and a rename, so a reader never sees half a file. */
+/* Writes `text` to `path` through a unique temporary file and rename, so a reader never sees
+ * half a file. */
 int xs_write_atomic(const std::string& path, const std::string& text);
 
 /* Where rank `rank` of a process-per-card job leaves its tally for the leader, beside the file. */
@@ -189,7 +183,8 @@ std::string xs_part_path(const std::string& path, int rank);
 class ExpertStats {
 public:
     ~ExpertStats();
-    /* Writes the file once, empty, so a path that cannot be written fails at boot. */
+    /* Writes the file once, empty, so a path that cannot be written fails at boot. An empty `path`
+     * is memory-only (automatic expert history): no initial, periodic or final file write. */
     int  init(const std::string& path, const XsMap& map, XsSnapshot info, double interval_s = 30.0,
               int only = -1);
     /* Null for a rank that counts nothing (every expert it holds a lower rank counts): its rank
@@ -201,7 +196,6 @@ public:
     bool counts(int rank) const {
         return rank >= 0 && (size_t)rank < counts_on_.size() && counts_on_[(size_t)rank];
     }
-    const XsMap& map() const { return map_; }
     const std::string& path() const { return path_; }
 
     void start();
@@ -213,10 +207,14 @@ public:
      * part, `left(rank)` says it is gone, or `bound_ms` has passed. Returns the ranks whose last
      * counts are missing; the file then has what they wrote before. */
     std::vector<int> collect(const std::function<bool(int rank)>& left, int bound_ms);
+    /* Memory-only mode's verified rank parts (job-specific paths, no model text): one part per
+     * rank written before a process-per-card follower leaves, read by the leader at clean close. */
+    int  save_history_part(int rank, const std::string& part_path, bool final_);
+    bool load_history_part(int rank, const std::string& part_path);
 
 private:
-    /* Reads rank `rank`'s part into its tally; true when it is that rank's last. */
-    bool        read_part(int rank);
+    /* Reads rank `rank`'s final part from `part` into its tally; true when it carries final counts. */
+    bool        read_part(int rank, const std::string& part = std::string());
 
     int         only_ = -1;               /* the one rank this process counts; -1: all */
     std::string path_;

@@ -66,7 +66,7 @@ static void run(const Case& c, const std::vector<int>& Ms, bool time_it) {
     for (auto& q : suh) q = ktq_half_from_double((rnd() & 1 ? -1.0 : 1.0) * (0.5 + (rnd() & 1023) / 1024.0));
     for (auto& q : svh) q = ktq_half_from_double((rnd() & 1 ? -1.0 : 1.0) * (0.25 + (rnd() & 1023) / 2048.0));
     int Mx = 16;
-    for (int m_rows : Ms) if (m_rows > Mx) Mx = m_rows;
+    for (int m0 : Ms) if (m0 > Mx) Mx = m0;
     std::vector<uint16_t> x((size_t)Mx * K);
     for (auto& q : x) { const float f = ((int)(rnd() & 0xFFFF) - 32768) / 8192.0f; q = c.x_f16 ? ktq_half_from_double(f) : f2bf(f); }
     // the stored form, by the row's own hook (= ktqi_dense's)
@@ -122,6 +122,7 @@ static void run(const Case& c, const std::vector<int>& Ms, bool time_it) {
                     const uint32_t u = rnd() % 64;
                     g = u == 0 ? -1 : u == 1 ? (int32_t)(N + rnd() % 5) : (int32_t)(rnd() % N);
                     if (r < 6) g = (int32_t)((mi * 977 + r) % N);   // neighbours: shared blocks
+                    else if (r < 14 && M > 1) g = (int32_t)(((r * 131071) + (mi & 1)) % N);   // cross-row hot Zipf tokens
                     dup = false;
                     for (int q = 0; q < r; ++q) dup |= in[(size_t)mi * R + q] == g && g >= 0 && g < N;
                 } while (dup);
@@ -141,7 +142,16 @@ static void run(const Case& c, const std::vector<int>& Ms, bool time_it) {
                          hpair.data(), M, R, N, K, voff, first, count, m, cb, c.r16);
         int32_t *din = dput(in), *dix; float *dva, *dpr;
         HIPCHECK(hipMalloc(&dix, (size_t)M * R * 4)); HIPCHECK(hipMalloc(&dva, (size_t)M * R * 4)); HIPCHECK(hipMalloc(&dpr, (size_t)M * R * 8));
-        auto launch = [&](int32_t* idx_in, int32_t* idx, bool pairs) {
+        void* dsc = nullptr;
+        int64_t dsc_bytes = 0;
+        if (RR->scratch) {
+            std::vector<RadParam> ps = { RAD_INT("M", M), RAD_INT("R", R), RAD_INT("N", N), RAD_INT("K", K),
+                                         RAD_STR("rate", c.rate), RAD_STR("codebook", c.cb) };
+            RadArgs sa{}; sa.p = ps.data(); sa.n_p = (int)ps.size(); sa.world_size = 1;
+            dsc_bytes = RR->scratch(&sa);
+            if (dsc_bytes > 0) HIPCHECK(hipMalloc(&dsc, (size_t)dsc_bytes));
+        }
+        auto launch = [&](int32_t* idx_in, int32_t* idx, bool pairs, bool use_sc = true) {
             std::vector<RadParam> p = { RAD_INT("M", M), RAD_INT("R", R), RAD_INT("N", N), RAD_INT("K", K),
                                         RAD_STR("rate", c.rate), RAD_STR("codebook", c.cb) };
             if (clipped) {
@@ -160,6 +170,7 @@ static void run(const Case& c, const std::vector<int>& Ms, bool time_it) {
             if (pairs) { t[7] = tensor(dpr, RAD_F32, M, R * 2); }
             RadArgs a{};
             a.t = t; a.n_t = KTQI_RR_N_OPD; a.p = p.data(); a.n_p = (int)p.size(); a.world_size = 1;
+            if (use_sc && dsc) { a.scratch = dsc; a.scratch_bytes = dsc_bytes; }
             return RR->launch(&a, nullptr);
         };
         HIPCHECK(hipMemset(dva, 0xFF, (size_t)M * R * 4));
@@ -177,9 +188,9 @@ static void run(const Case& c, const std::vector<int>& Ms, bool time_it) {
                 std::printf("    row %zu slot %zu: device %d %.9g, host %d %.9g\n", q / R, q % R, didx[q], dval[q], hidx[q], hval[q]);
                 ++shown;
             }
-        // in place, and again: the same bytes
+        // in place, and without scratch (exercises in-WG LDS rotation fallback): the same bytes
         int32_t* dip = dput(in);
-        rc = launch(dip, dip, false);
+        rc = launch(dip, dip, false, false);
         HIPCHECK(hipDeviceSynchronize());
         const bool ip_ok = rc == RAD_OK && dget<int32_t>(dip, (size_t)M * R) == didx && dget<float>(dva, (size_t)M * R) == dval;
         if (!ip_ok) std::printf("    in place / second launch differs\n");
@@ -254,6 +265,7 @@ static void run(const Case& c, const std::vector<int>& Ms, bool time_it) {
                     (long long)N, (long long)K, c.rate, c.cb, c.r16 ? "r16" : "nat", c.x_f16 ? "f16" : "bf16", M, (long long)R,
                     bad ? "!=" : "==", worst, (long long)K, t8, tt, bad ? "  FAIL" : "");
         FAILS += bad != 0;
+        if (dsc) HIPCHECK(hipFree(dsc));
         HIPCHECK(hipFree(din)); HIPCHECK(hipFree(dip)); HIPCHECK(hipFree(dix)); HIPCHECK(hipFree(dva)); HIPCHECK(hipFree(dpr));
     }
     HIPCHECK(hipFree(drec)); HIPCHECK(hipFree(dsuh)); HIPCHECK(hipFree(dsvh)); HIPCHECK(hipFree(dx)); HIPCHECK(hipFree(dy));
@@ -283,10 +295,86 @@ int main(int argc, char** argv) {
     if (!RR || !RF || !schema) { std::fprintf(stderr, "no ktqi_rerank row / schema\n"); return 2; }
     const Case big[] = { { 248320, 5120, "4", "mad", 1, 0 }, { 248320, 5120, "4.125", "mad", 1, 0 } };
     const Case small[] = { { 4096, 5120, "2.5", "mad", 0, 0 }, { 2048, 1024, "7", "mad", 0, 1 }, { 4096, 2048, "2.5", "mad", 1, 0 },
-                           { 4096, 1024, "0.5", "mad", 1, 0 }, { 2048, 1024, "6.5", "mad", 1, 0 } };
+                           { 4096, 1024, "0.5", "mad", 1, 0 }, { 2048, 1024, "6.5", "mad", 1, 0 },
+                           { 2048, 1024, "4.5", "cub", 1, 0 }, { 2048, 1024, "5", "cub", 0, 1 },
+                           { 2048, 1024, "6.5", "cub", 1, 0 }, { 2048, 1024, "7", "cub", 1, 1 } };
     if (!small_only)
-        for (const Case& c : big) run(c, quick ? std::vector<int>{ 7 } : std::vector<int>{ 1, 7, 16 }, true);
-    for (const Case& c : small) run(c, { 1, 2, 7, 24 }, false);
+        for (const Case& c : big) run(c, quick ? std::vector<int>{ 7 } : std::vector<int>{ 1, 7, 16, 32 }, true);
+    for (const Case& c : small) run(c, { 1, 7, 24 }, false);
+    // TP2 padded natural-order head seam test (covers both direct M=2 and cone-grouped M=24 paths):
+    {
+        const int64_t N = 1152, K = 1024, R = 32;
+        const int m = ktqi_rate_parse("4"), cb = KTQI_CB_MAD, rw = (int)ktqi_row_words(K, m);
+        std::vector<uint32_t> rec((size_t)(N / 16) * rw), tiles((size_t)(N / 16) * rw);
+        std::vector<uint16_t> suh((size_t)K), svh((size_t)N);
+        for (uint32_t& u : rec) u = rnd() ^ (rnd() << 16);
+        for (uint16_t& u : suh) u = ktq_half_from_double(0.75);
+        for (uint16_t& u : svh) u = ktq_half_from_double(0.5);
+        for (int64_t tn = 0; tn < N / 16; ++tn)
+            for (int64_t tk = 0; tk < K / 16; ++tk)
+                std::memcpy(tiles.data() + (tk * (N / 16) + tn) * (m / 2),
+                            rec.data()   + (tn * (K / 16) + tk) * (m / 2), (size_t)(m / 2) * 4);
+        uint32_t* drec = dput(tiles); uint16_t *dsuh = dput(suh), *dsvh = dput(svh);
+        for (int M : { 2, 24 }) {
+            std::vector<uint16_t> x((size_t)M * K, f2bf(0.25f));
+            uint16_t* dx = dput(x);
+            std::vector<int32_t> in((size_t)M * R);
+            for (int mi = 0; mi < M; ++mi)
+                for (int r = 0; r < R; ++r) {
+                    const int32_t base = (r < 16) ? (1020 + r * 9) : (2096 + (r - 16) * 6);
+                    in[(size_t)mi * R + r] = base;
+                }
+            int32_t *din = dput(in), *dix0, *dix1; float *dva0, *dva1, *dpr0, *dpr1;
+            HIPCHECK(hipMalloc(&dix0, (size_t)M * R * 4)); HIPCHECK(hipMalloc(&dix1, (size_t)M * R * 4));
+            HIPCHECK(hipMalloc(&dva0, (size_t)M * R * 4)); HIPCHECK(hipMalloc(&dva1, (size_t)M * R * 4));
+            HIPCHECK(hipMalloc(&dpr0, (size_t)M * R * 8)); HIPCHECK(hipMalloc(&dpr1, (size_t)M * R * 8));
+            auto run_rk = [&](int64_t voff, int64_t ooff, int64_t on, int32_t* dix, float* dva, float* dpr) {
+                std::vector<RadParam> p = {
+                    RAD_INT("M", M), RAD_INT("R", R), RAD_INT("N", N), RAD_INT("K", K),
+                    RAD_STR("rate", "4"), RAD_STR("codebook", "mad"),
+                    RAD_INT("vocab_off", voff), RAD_INT("own_off", ooff), RAD_INT("own_n", on)
+                };
+                RadTensor t[KTQI_RR_N_OPD]{};
+                t[0] = tensor(dx, RAD_BF16, M, K); t[1] = tensor(drec, KTQI_DT_TILES, N / 16, rw);
+                t[2] = tensor(dsuh, RAD_F16, 1, K); t[3] = tensor(dsvh, RAD_F16, N, 1);
+                t[4] = tensor(din, RAD_I32, M, R); t[5] = tensor(dix, RAD_I32, M, R);
+                t[6] = tensor(dva, RAD_F32, M, R); t[7] = tensor(dpr, RAD_F32, M, R * 2);
+                RadArgs a{}; a.t = t; a.n_t = KTQI_RR_N_OPD; a.p = p.data(); a.n_p = (int)p.size(); a.world_size = 2;
+                const int64_t sb = RR->scratch(&a); void* dsc = nullptr;
+                if (sb > 0) HIPCHECK(hipMalloc(&dsc, (size_t)sb));
+                a.scratch = dsc; a.scratch_bytes = sb;
+                const int rc = RR->launch(&a, nullptr);
+                HIPCHECK(hipDeviceSynchronize());
+                if (dsc) HIPCHECK(hipFree(dsc));
+                return rc;
+            };
+            std::vector<int32_t> h0((size_t)M * R), h1((size_t)M * R);
+            std::vector<float> hv0((size_t)M * R), hv1((size_t)M * R), hp0((size_t)M * R * 2), hp1((size_t)M * R * 2);
+            ktqi_rerank_ref_own(x.data(), K, 0, rec.data(), suh.data(), svh.data(), in.data(),
+                                h0.data(), hv0.data(), hp0.data(), M, R, N, K, 0, 0, 1056, m, cb, 0);
+            ktqi_rerank_ref_own(x.data(), K, 0, rec.data(), suh.data(), svh.data(), in.data(),
+                                h1.data(), hv1.data(), hp1.data(), M, R, N, K, 1024, 1056, 1056, m, cb, 0);
+            int64_t bad = (run_rk(0, 0, 1056, dix0, dva0, dpr0) != RAD_OK) +
+                       (run_rk(1024, 1056, 1056, dix1, dva1, dpr1) != RAD_OK);
+            const auto d0 = dget<int32_t>(dix0, (size_t)M * R), d1 = dget<int32_t>(dix1, (size_t)M * R);
+            const auto v0 = dget<float>(dva0, (size_t)M * R),   v1 = dget<float>(dva1, (size_t)M * R);
+            bad += (d0 != h0) + (d1 != h1) + (std::memcmp(v0.data(), hv0.data(), v0.size() * 4) != 0) +
+                   (std::memcmp(v1.data(), hv1.data(), v1.size() * 4) != 0);
+            for (int mi = 0; mi < M; ++mi)
+                for (int r = 0; r < R; ++r) {
+                    const int32_t g0 = d0[(size_t)mi * R + r];
+                    if (g0 >= 0) {
+                        for (int q = 0; q < R; ++q)
+                            if (d1[(size_t)mi * R + q] == g0) ++bad;
+                    }
+                }
+            std::printf("TP2 seam GPU M %2d: %s (%ld bad)\n", M, bad ? "FAIL" : "device == host, 0 dupes", bad);
+            FAILS += bad != 0;
+            HIPCHECK(hipFree(dx)); HIPCHECK(hipFree(din)); HIPCHECK(hipFree(dix0)); HIPCHECK(hipFree(dix1));
+            HIPCHECK(hipFree(dva0)); HIPCHECK(hipFree(dva1)); HIPCHECK(hipFree(dpr0)); HIPCHECK(hipFree(dpr1));
+        }
+        HIPCHECK(hipFree(drec)); HIPCHECK(hipFree(dsuh)); HIPCHECK(hipFree(dsvh));
+    }
     std::printf("%s (%d failures)\n", FAILS ? "TEST_RERANK FAIL" : "TEST_RERANK PASS", FAILS);
     return FAILS ? 1 : 0;
 }

@@ -1,6 +1,7 @@
 """Keep the Desktop's switch estimate in sync with host and process-per-card admission."""
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -12,12 +13,12 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "win/dashboard"))
 import catalog
-from discover import GIB, describe, normalize, profile_fit
+from profile_fit import GIB, profile_fit
 
 HOST = "core/place/host_admit.h"
 PPC = "core/ppc/job.h"
 CARDS = [{"bytes": 32 * GIB}] * 4
-ROWS = 40 << 20  # a job of two's rows section: 32 MiB down and one follower's 8 MiB up
+ROWS = (40 << 20) + 8192  # 32 MiB down, 8 MiB up, one header and one reply
 SOURCE = ("server:\n  process-per-card: false\nmodels:\n  sample:\n    model: sample.rad\n"
           "    tp: 2\n    placement: expert_tiered\n    host-pool-mib: 4096\n    expert-ram-mib: 1024\n")
 
@@ -49,6 +50,8 @@ def engine_bytes(header, name):
 
 class HostMemoryTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"BRILLIANCE_MAILBOX_SECTIONS": "",
+                                                "BRILLIANCE_PPC_PIN_LIMIT_GIB": ""}))
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.win = Path(scratch.name)
@@ -82,7 +85,8 @@ class HostMemoryTests(unittest.TestCase):
         def fit(source):
             return profile_fit(profile.info([], self.win, source), CARDS)
         self.assertEqual(fit(SOURCE)["state"], "fits")
-        self.assertIn("pin cap", fit(SOURCE.replace("4096", "4097"))["reason"])
+        self.assertEqual(fit(SOURCE.replace("4096", "4097"))["state"], "fits")  # whole MiB per rank
+        self.assertIn("pin cap", fit(SOURCE.replace("4096", "4098"))["reason"])
         four = SOURCE.replace("tp: 2", "tp: 4")
         self.assertEqual(fit(four)["state"], "short")
         self.assertEqual(fit(four.replace("4096", "0"))["state"], "fits")
@@ -95,29 +99,50 @@ class HostMemoryTests(unittest.TestCase):
         auto = SOURCE.replace("  process-per-card: false\n", "  port: 8000\n")
         self.assertEqual(profile.info([], self.win, auto)["pin_ranks"], 1)          # 4 GiB, all the room there is
         self.assertEqual(profile.switch_host_bytes(auto), 21 * GIB)
-        for more in (auto.replace("4096", "4097"), auto + "    prefix-cache-mib: 1\n"):
+        for more, extra in ((auto.replace("4096", "4098"), 2), (auto + "    prefix-cache-mib: 1\n", 1),
+                            (auto + "    handoff-pool-mib: 1\n", 1)):
             item = profile.info([], self.win, more)
             self.assertEqual(item["pin_ranks"], 2)
             self.assertEqual(item["pin_room"], 11 * GIB)
-            self.assertEqual(item["host_bytes"], 29 * GIB + ROWS + (1 << 20))
+            self.assertEqual(item["host_bytes"], 29 * GIB + ROWS + (extra << 20))
+        disabled = auto + "    prefix-cache-mib: 1\n    no-prefix-cache: true\n"
+        self.assertEqual(profile.info([], self.win, disabled)["pin_ranks"], 1)
+        self.assertEqual(profile.switch_host_bytes(disabled), 21 * GIB)
         one = auto.replace("tp: 2", "tp: 1").replace("4096", "20480")
         self.assertEqual(profile.info([], self.win, one)["pin_ranks"], 1)
         self.assertEqual(self.profile(None).info([], self.win, auto.replace("4096", "65536"))["pin_ranks"], 1)
 
-    def test_unknown_cap_stays_unknown_even_in_discover(self):
+    def test_auto_needs_supported_ranks_and_more_pin_capacity(self):
+        budget = block()
+        budget["caps"].append({"visible": 9, "proc_pin_cap": 0, "pin_room": 0})
+        profile = self.profile(budget)
+        auto = SOURCE.replace("false", "auto").replace("4096", "4098")
+        def ranks(text):
+            return profile.info([], self.win, text)["pin_ranks"]
+        self.assertEqual(ranks(auto), 2)
+        self.assertEqual(ranks(auto.replace("tp: 2", "tp: 9")), 1)
+        self.assertEqual(ranks(auto + "    p2p: on\n"), 1)
+        self.assertEqual(ranks(auto.replace("auto", "auto\n  ppc-pin-limit-gib: 5")), 1)
+        with patch.dict(os.environ, {"BRILLIANCE_PPC_PIN_LIMIT_GIB": "4.5"}):
+            self.assertEqual(ranks(auto), 1)
+            self.assertEqual(ranks(auto.replace("auto", "true")), 2)
+        with patch.dict(os.environ, {"BRILLIANCE_MAILBOX_SECTIONS": "off"}):
+            self.assertEqual(ranks(auto), 1)
+        budget["caps"][1].update(proc_pin_cap=2 * GIB, pin_room=GIB)
+        self.assertEqual(self.profile(budget).info([], self.win, auto)["pin_ranks"], 1)
+        single = SOURCE.replace("false", "true").replace("tp: 2", "tp: 1")
+        self.assertEqual(profile.switch_host_bytes(single), 21 * GIB)
+
+    def test_unknown_cap_stays_unknown_in_local_fit(self):
         budget = block()
         budget["caps"][0].update(proc_pin_cap=None, pin_room=None)
         item = self.profile(budget).info([], self.win)
-        item.update(profile="sample", recommended=True,
-                    downloads=[{"kind": "model", "repo": "sample/test", "file": "sample.rad"}])
-        repo = normalize({"id": "sample/test", "sha": "a" * 40, "downloads": 5, "likes": 3, "tags": [],
-                          "siblings": [{"rfilename": "sample.rad", "size": GIB}]})
-        row = describe(repo, [item], set(), CARDS)
-        self.assertEqual(row["fit"]["state"], "unknown")
-        self.assertIn("Pin cap unknown", row["fit"]["reason"])
+        hint = profile_fit(item, CARDS)
+        self.assertEqual(hint["state"], "unknown")
+        self.assertIn("Pin cap unknown", hint["reason"])
         self.assertFalse(item["host_estimated"])
         item["entries"][0]["placement"] = None
-        self.assertIn("Pin cap unknown", describe(repo, [item], set(), CARDS)["fit"]["reason"])
+        self.assertIn("Pin cap unknown", profile_fit(item, CARDS)["reason"])
         item["download_gib"] = 120
         self.assertEqual(profile_fit(item, CARDS)["state"], "short")
 
@@ -134,6 +159,10 @@ class HostMemoryTests(unittest.TestCase):
         self.assertIsNone(catalog.machine_budget(self.win / "missing.exe"))
 
     def test_switch_host_allowances(self):
+        header = (ROOT / PPC).read_text(encoding="utf-8")
+        self.assertRegex(header, rf"\bkMaxRanks\s*=\s*{catalog.PPC_MAX_RANKS};")
+        self.assertRegex(header, rf"\bkRowsReplyBytes\s*=\s*{catalog.PPC_ROWS_REPLY};")
+        self.assertRegex(header, rf"\b{catalog.PPC_ROWS_HEADER}\s*\+\s*kRowsDownBytes")
         for desktop, header, name in (
             ("HOST_RAM_FLOOR_MIB", HOST, "kHostRamFloor"),
             ("HOST_RAM_FLOOR_MIB", PPC, "kDefaultFloor"),

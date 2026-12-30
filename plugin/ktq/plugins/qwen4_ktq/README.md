@@ -1,8 +1,9 @@
 # qwen4_ktq
 
-Output plugin: `architectures/qwen4_ktq.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
+Output plugin: `architectures/qwen4_ktq.so` (Plugin ABI 53, stock Radiance `v2.13.0`).
 
-Multi-claim KTQ architecture plugin for the Qwen 4 family. Registers canonical `ktq` claims and legacy `exl3` compatibility claims:
+This multi-claim KTQ architecture plugin serves the Qwen 4 model family.
+It registers canonical `ktq` claims and legacy `exl3` compatibility claims:
 
 - `("qwen4moe", "ktq")` / `("qwen4moe", "exl3")`: `model_type: "qwen4_moe"` (`Qwen/Qwen4-35B-A3B`, Tier 1 First Citizen).
 - `("qwen4exp", "ktq")` / `("qwen4exp", "exl3")`: `model_type: "qwen4_exp"` (Qwen3.8-Flash-Next and Qwen4-35B-A3B-1118, Tier 4 WIP).
@@ -10,18 +11,28 @@ Multi-claim KTQ architecture plugin for the Qwen 4 family. Registers canonical `
 
 ## Architecture Coverage
 
-- **Hybrid decoder:** Gated DeltaNet (`linear_attention`, `output_gate_type` in `{"sigmoid", "silu"}`) interleaved with gated GQA and optional QSA sparse block selection (`full_attention`, `qwen_sparse_attention`, or `indexed_attention`). Supports `bf16`, `i8`, `i4r`, and `i6r` KV cache quantization, `--prefill-span`, `state_f16_ok = 1` (`--state-cache-dtype f16`), `kv_stream_ok = 1` (`--kv-resident`), `ckpt_snap_ok = 1` (`--prefill-tail-snapshot`), `control_vector_ok = 1`, `shape_probe_ok = 1`, `chain_pays = RAD_CHAIN_ALWAYS`, and `RAD_ARCH_MULTI_INSTANCE`.
-- **Wide GatedResidual (HyperConn):** `hc_count` parallel residual streams, low-rank read mixer (`hc_lowrank`), per-stream inject write with fused TP all-reduce, and final `hyper_connection_mixer`. HyperConn emits BF16 directly (`quant = 0`) for KTQ projections.
-- **Per-Layer Embedding (PLE, MoE builds only):** Supports zero, one, or multiple 1-indexed `ple_layer_ids` on `linear_attention` layers, in BF16 (`38.15 GiB`), lossless FP8 E4M3 (`19.07 GiB`), or 4-bit per-group affine (`embed_lookup_planes`, `~10.7 GiB` host RAM and `.rad` size). Dense `qwen4` rejects PLE tables.
-- **QSA indexer:** Supports `indexer_head_dim` 128 and 256, `indexer_n_heads` up to 16 (covered by both stock `v2.11.0` `libr4d.so` and Wave32 WMMA `qsa_score_bf16_h16` in `libr4d_qwen4moe.so`), `indexer_kv_heads = 1`, `indexer_compress_ratio = 4`, and exactness switching at `indexer_budget + indexer_compress_ratio - 1`.
-- **Feed-forward:**
-  - Routed MoE (`MoeQKTQ`) for `qwen4moe` and `qwen4exp`: width-sharded TP when `moe_intermediate_size % (128 * world) == 0` (unless `RADIANCE_EXPERTS_WHOLE=1`), whole-expert EP when `num_experts % world == 0`.
-  - Dense SwiGLU MLP (`MlpHcKTQ`) for `qwen4`: stacked KTQ or BF16 `gate_proj | up_proj` and `down_proj` with optional fused `silu_mul` activation quantization (`KtqAq`) and fused TP all-reduce in `HyperConn::write`.
-- **Multimodal and speculation:** Preserves the 27-block BF16 vision/video tower (`VisionTower`, M-RoPE) and supports both the 1-layer QSA MTP draft head (`MtpHcKTQ` / `MtpHcDenseKTQ`) and DFlash2 block-diffusion drafters (`Dflash2` tapping `layers[id + 1].hc_mix.read_pieces` with `ktqi_rerank` at TP1/TP2/TP4, for example `RadixArk/Qwen4-35B-A3B-Dflash2`).
+- **Hybrid decoder:** Interleaves Gated DeltaNet (`linear_attention`) with gated GQA and optional QSA sparse block selection.
+  Supports `bf16`, `i8`, `i4r`, and `i6r` KV cache quantization.
+  Supports `--prefill-span`, `--state-cache-dtype f16`, `--kv-resident`, `--prefill-tail-snapshot`, `control_vector_ok = 1`, `shape_probe_ok = 1`, `RAD_CHAIN_ALWAYS`, and `RAD_ARCH_MULTI_INSTANCE`.
+- **Wide GatedResidual (HyperConn):** Uses `hc_count` parallel residual streams, a low-rank read mixer, per-stream inject writes with fused TP all-reduce, and `hyper_connection_mixer`.
+  Emits BF16 HyperConn weights (`quant = 0`) for KTQ projections.
+- **Per-Layer Embedding (PLE, MoE builds only):** Supports zero, one, or multiple 1-indexed `ple_layer_ids` on `linear_attention` layers.
+  Accepts BF16, lossless FP8 E4M3, or 4-bit per-group affine (`embed_lookup_planes`) tables.
+  Dense `qwen4` rejects PLE tables.
+- **QSA indexer:** Supports `indexer_head_dim` 128 and 256, `indexer_n_heads` up to 16, `indexer_kv_heads = 1`, and `indexer_compress_ratio = 4`.
+  Switches to exactness at `indexer_budget + indexer_compress_ratio - 1`.
+- **Feed-forward (`qwen4moe` and `qwen4exp`):** Runs routed MoE (`MoeQKTQ`).
+  Uses width-sharded TP when `moe_intermediate_size % (128 * world) == 0` unless `RADIANCE_EXPERTS_WHOLE=1`.
+  Uses whole-expert EP when `num_experts % world == 0`.
+- **Feed-forward (`qwen4` dense):** Runs dense SwiGLU MLP (`MlpHcKTQ`) with stacked KTQ or BF16 projections.
+  Supports optional fused `silu_mul` activation quantization (`KtqAq`) and fused TP all-reduce in `HyperConn::write`.
+- **Multimodal and speculation:** Preserves the 27-block BF16 vision/video tower (`VisionTower`, M-RoPE).
+  Supports the 1-layer QSA MTP draft head (`MtpHcKTQ` / `MtpHcDenseKTQ`) and DFlash2 block-diffusion drafters (`ktqi_rerank` at TP1/TP2/TP4).
 
 ## Conversion Notes (`Qwen/Qwen4-35B-A3B`)
 
-`Qwen/Qwen4-35B-A3B` ships `tiktoken.model` at the repository root and places the Hugging Face compatible tokenizer and Jinja template under `tokenizer-compat/`. Pass both paths explicitly to `rad-convert`:
+`Qwen/Qwen4-35B-A3B` places `tiktoken.model` at the checkpoint root and Hugging Face tokenizer files under `tokenizer-compat/`.
+Pass both `tokenizer-compat/` paths explicitly to `rad-convert`:
 
 ```bash
 rad-convert <checkpoint> \
@@ -32,8 +43,10 @@ rad-convert <checkpoint> \
   -o qwen4-35b-a3b-ktq.rad
 ```
 
-- **DFlash2 recipe:** Pass `--draft-model <dflash2-checkpoint>` with `plugins/ktquant/recipes/qwen4-35b-a3b-ktq-df2.recipe` (and optionally `--reuse <existing.rad>` to copy trunk, PLE, and vision weights without re-quantizing).
-- **Hybrid recipe:** Use `plugins/ktquant/recipes/qwen4-35b-a3b-ktq-hybrid-df2.recipe` for KTQ (`mad`) routed experts paired with rotated `i8` (`fwht128`) dense trunk and DFlash2 layers, unrotated `i8` `output.weight` for direct stock `logit_rerank`, 100% BF16 HyperConn, FP8 E4M3 PLE, and BF16 vision.
+- **DFlash2 recipe:** Pass `--draft-model <dflash2-checkpoint>` with `plugins/ktquant/recipes/qwen4-35b-a3b-ktq-df2.recipe`.
+  Add `--reuse <existing.rad>` to copy trunk, PLE, and vision weights without re-quantizing.
+- **Hybrid recipe:** Use `plugins/ktquant/recipes/qwen4-35b-a3b-ktq-hybrid-df2.recipe` to pair KTQ (`mad`) routed experts with rotated `i8` (`fwht128`) dense trunk and DFlash2 layers.
+  This recipe also keeps `output.weight` unrotated `i8` for `logit_rerank`, HyperConn in BF16, PLE in FP8 E4M3, and vision in BF16.
 
 ## Serving Notes (`Qwen/Qwen4-35B-A3B`)
 
@@ -57,7 +70,7 @@ See [`examples/qwen4-35b-a3b-tp2.yaml`](../../examples/qwen4-35b-a3b-tp2.yaml) f
 
 ```bash
 cmake -S . -B build-qwen4 -G Ninja \
-  -DCMAKE_PREFIX_PATH=<radiance-v2.11.0-sdk> \
+  -DCMAKE_PREFIX_PATH=<radiance-v2.13.0-sdk> \
   -DKTQ_BUILD_HIP=OFF
 cmake --build build-qwen4 --target qwen4_ktq qwen4_ktq_test qwen4_ktq_claim_test libr4d_qwen4moe_host_test -j
 ctest --test-dir build-qwen4 -R '^(qwen4_ktq|libr4d_qwen4moe)' -L host --output-on-failure

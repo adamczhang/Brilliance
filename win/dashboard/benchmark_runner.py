@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from benchmarks import benchmark_patch, scheduler_script
-from catalog import local_path
+from catalog import canonical_profile, local_path
 from dashboard import Dashboard, HERE, KEY_NAME, LOOPBACK, model_file
 from user_data import load_json, store_json
 
@@ -85,19 +85,25 @@ def run(folder):
 
         check_model()
         user = Path(config["user_dir"])
+        # Pin the worker to the validated engine chosen by the Dashboard; never
+        # fall back to a relative engine folder alongside the Desktop assets.
         options = SimpleNamespace(user_dir=user, desktop=config.get("desktop", False),
+                                  engine_root=config.get("engine_root", config.get("engine")),
                                   state_dir=folder / "engine", port=0, engine_port=port,
-                                  observe=None, model_dir=[], goose=None,
-                                  exe=Path(config["engine"]) if config["engine"] else None)
+                                  observe=None, model_dir=[], upi=None,
+                                  exe=Path(config["exe"]) if config.get("exe") else None)
         os.environ["BRILLIANCE_NO_UPDATE_CHECK"] = "1"
         app = Dashboard(options)
+        # This private Dashboard never displays fit estimates. Resolving a
+        # profile must not start a second machine report during a benchmark.
+        app.catalog.budget = None
         # The scheduler may have a different cache environment. Use the folder
         # selected at submission for this private Dashboard only.
         if app.desktop and config.get("download_store"):
-            app.catalog.stores[config["launch"]["profile"]] = {
+            app.catalog.stores[canonical_profile(config["launch"]["profile"])] = {
                 "base": app.catalog.download_root, "folder": str(local_path(config["download_store"]))}
         resolved = app.launch_options(config["launch"])
-        name, profile, source, *_ = resolved
+        name, profile, source, info, *_ = resolved
         if profile.path != Path(config["profile"]) or hashlib.sha256(source.encode("utf-8")).hexdigest() != config["profile_sha256"]:
             raise ValueError(f"The {name} profile changed. Queue the run again.")
         step, logs = "BetterBench runtime check", "betterbench.log"
@@ -105,7 +111,7 @@ def run(folder):
         run_cli(config["betterbench_python"], folder, app.child_environment(), ["--check"])
         step, logs = "Model startup", ""
         check_model()
-        selected = benchmark_patch(config["launch"], model, source)
+        selected = benchmark_patch(config["launch"], model, source, app.require_engine())
         if selected != config.get("selected_plugin", selected):
             raise ValueError("The model patch selection changed. Queue the run again.")
         status("starting", "Loading the benchmark model.")
@@ -113,11 +119,9 @@ def run(folder):
         key = app.key
         logs = f"engine/{app.logs[0].parent.name}/ (launcher.log and server.log)"
         deadline = time.monotonic() + 1200
+        expected_id = info["entries"][0]["id"]
         while time.monotonic() < deadline:
-            engine = app.status()
-            if engine["ready"] and len(engine["models"]) == 1:
-                selected_id = engine["models"][0]
-                break
+            engine = app.status(include_log=False)
             if engine["stage"] == "unauthorized":
                 raise ValueError("The private benchmark server rejected its temporary API key.")
             if engine["stage"] == "failed":
@@ -127,6 +131,19 @@ def run(folder):
                 if cause.get("cause") in ("host-pool", "host-ram") and cause.get("next"):
                     detail += " " + cause["next"]
                 raise ValueError(detail)
+            if engine["ready"]:
+                # Ready covers all capabilities. The same profile ID can also
+                # serve different files (notably native-local's local-model).
+                active = engine.get("active") or {}
+                if engine["models"] != [expected_id] or active.get("chat_model") != expected_id:
+                    raise ValueError("The private server did not start the selected chat model.")
+                if active.get("model_path") and Path(active["model_path"]) != model:
+                    raise ValueError("The private server loaded a different model file.")
+                provider = config["launch"].get("provider")
+                if provider and active.get("provider") and active["provider"] != provider:
+                    raise ValueError("The private server loaded a different model provider.")
+                selected_id = expected_id
+                break
             time.sleep(0.5)
         if not selected_id:
             raise ValueError("The benchmark model did not become ready.")

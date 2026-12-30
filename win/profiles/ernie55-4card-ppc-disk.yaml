@@ -1,0 +1,38 @@
+# Brilliance profile: ERNIE 5.5 Flash IQ8R with DSpark on four cards, disk overflow, dynamic placement.
+# Based on ernie55-4card-ppc-stream.yaml.
+# Read experts beyond VRAM and the pinned pool from the original .rad file.
+# No ordinary RAM expert store. File reads can make responses much slower.
+# Live promotion can move hot experts into VRAM as demand changes.
+# The file tier gives each rank whole experts. Rounding can change the generated text.
+# brilliance-fetch: gostar77/ernie-5.5-flash-iq8r-dspark-radiance fa3a97b1a3ee093a904118d3a0632a1bac165f2e
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d_ernie55,libr4d
+  ppc-pin-limit-gib: 100
+scheduler:
+  load-timeout: 1200s
+models:
+  ernie-5.5-flash:
+    model: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-iq8r-dspark.rad
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 24576
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    max-num-seqs: 1
+    max-model-len: 16384
+    max-num-batched-tokens: 2048
+    override-chat-template: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-chat-template.jinja
+    # brilliance-fetch-template: gostar77/ernie-5.5-flash-iq8r-dspark-radiance fa3a97b1a3ee093a904118d3a0632a1bac165f2e ernie55-chat-template.jinja
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    shard-trunk: on
+    shard-attn: on
+    prefill-stage: on
+    expert-profile: ernie55-expert-profile.json
+    weight-prefetch: off

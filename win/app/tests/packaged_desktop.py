@@ -48,6 +48,8 @@ def require_private_desktop():
 
 
 def extract_candidate(archive, destination):
+    name = re.fullmatch(r"Brilliance-(\d+\.\d+\.\d+)-([0-9a-f]{7,40})-win64-full\.zip", archive.name)
+    assert name, "Expected a versioned Brilliance Full ZIP"
     with archive.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     assert archive.with_suffix(".zip.sha256").read_text(encoding="ascii").split() == [
@@ -57,8 +59,7 @@ def extract_candidate(archive, destination):
     with ZipFile(archive) as package:
         package.extractall(destination)
     manifest = json.loads((destination / "MANIFEST.json").read_bytes())
-    name = re.fullmatch(r"Brilliance-(\d+\.\d+\.\d+)-([0-9a-f]{7,40})-win64\.zip", archive.name)
-    assert name, "Expected a versioned Brilliance Desktop ZIP"
+    assert "handoff" not in manifest and manifest["edition"] == "full" and manifest["package"] == archive.stem
     assert manifest["brilliance"] == name[1] and not manifest["source_dirty"]
     assert manifest["source_commit"].startswith(name[2])
     print(f"ZIP SHA-256 {digest}, source {manifest['source_commit']}", flush=True)
@@ -72,9 +73,8 @@ def write_json(path, data):
 
 def isolated_env(work, debug_port, *, gpu=False):
     if ct.windll.shell32.IsUserAnAdmin():
-        raise RuntimeError("Run the Desktop fixture without elevation so its local update feed applies")
-    # Inherit only Windows startup and scheduler variables. External providers
-    # and feeds come from explicit loopback fixtures.
+        raise RuntimeError("Run the Desktop fixture without elevation")
+    # Inherit only Windows startup and scheduler variables.
     env = {key: value for key, value in os.environ.items()
            if key.upper() in {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "NUMBER_OF_PROCESSORS",
                               "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "SYSTEMDRIVE",
@@ -87,15 +87,10 @@ def isolated_env(work, debug_port, *, gpu=False):
         directory = work / subdir
         directory.mkdir(parents=True, exist_ok=True)
         env[key] = str(directory)
-    feed = work / "feed.json"
-    if not feed.exists():
-        write_json(feed, [])
-    env.update(BRILLIANCE_UPDATE_API=feed.as_uri(), BRILLIANCE_NO_UPDATE_CHECK="1",
-               GOOSE_TELEMETRY_OFF="1", GOOSE_DISABLE_KEYRING="1",
-               WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=(
-                   "--disable-gpu --disable-gpu-compositing "
-                   f"--remote-debugging-port={debug_port}"
-               ))
+    env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+        "--disable-gpu --disable-gpu-compositing "
+        f"--remote-debugging-port={debug_port}"
+    )
     if not gpu:
         env["HIP_VISIBLE_DEVICES"] = "-1"
     return env

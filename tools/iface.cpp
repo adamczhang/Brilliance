@@ -10,7 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #if defined(_WIN32)
-#include "os/os.h"   /* Brilliance: os::default_home */
+#include "os/provider_home.h"
 #endif
 #include <sys/stat.h>
 
@@ -20,15 +20,24 @@ namespace rad {
  * install prefix; the home is a directory below it, so the tools would find a different plugin
  * tree. */
 std::string rad_home() {
+    return rad_home(rad_hierarchy_from_env());
+}
+
+std::string rad_home(const std::vector<std::string>& hierarchy, const RadFile* file) {
     if (const char* e = std::getenv("RADIANCE_HOME")) if (*e) return e;
 #if defined(_WIN32)
     /* Brilliance: the engine's fallback on Windows (core/config.cpp): the home beside the
      * executable, so the tools in an unzipped package find the same plugins it does. */
-    return os::default_home();
-#elif defined(RAD_DEFAULT_HOME)
+    const auto provider = file ? os::container_provider(*file) : os::Provider::Stock;
+    return os::provider_home(os::default_home(), hierarchy, provider);
+#else
+    (void)hierarchy;
+    (void)file;
+#if defined(RAD_DEFAULT_HOME)
     return RAD_DEFAULT_HOME;
 #else
     return ".";
+#endif
 #endif
 }
 

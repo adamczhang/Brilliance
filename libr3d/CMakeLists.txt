@@ -29,7 +29,7 @@ rad_plugin_gpu_targets(R3D_GPU_TARGETS "^gfx11")
 # Offline tools select stored weight layouts without a live device. Windows has no KFD
 # topology check, so a single build must never offer both families to these tools.
 if(WIN32 AND R3D_GPU_TARGETS AND "${RAD_GPU_TARGETS}" MATCHES "(^|;)gfx12")
-  message(FATAL_ERROR "Build gfx1100 and RDNA4 in separate Windows checkouts.")
+  message(FATAL_ERROR "Build RDNA3 and RDNA4 in separate Windows checkouts.")
 endif()
 if("gfx11-generic" IN_LIST R3D_GPU_TARGETS)
   list(FILTER R3D_GPU_TARGETS EXCLUDE REGEX "^gfx115[0-9]$")
@@ -327,7 +327,9 @@ target_include_directories(libr3d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelc
 # (core/plugin/loader.cpp, target_covers). A library built for two archs says two.
 string(REPLACE ";" " " R3D_BUILD_TARGET "${R3D_GPU_TARGETS}")
 target_compile_definitions(libr3d PRIVATE R3D_BUILD_TARGET="${R3D_BUILD_TARGET}")
-target_compile_definitions(libr3d PRIVATE R3D_DENSE_IQR R3D_EXPERT_IQR HALO_QUANT_SINGLE_PASS)
+# HALO_NO_BF16_STRIDE_SPLIT: skip libhalo's 2/4 KiB LPDDR5X stride-conflict split-K on discrete RDNA3.
+target_compile_definitions(libr3d PRIVATE R3D_DENSE_IQR R3D_EXPERT_IQR HALO_QUANT_SINGLE_PASS
+                                          HALO_NO_BF16_STRIDE_SPLIT)
 
 # Catalogue dump: prints every row and, on a card, calls each launch with a minimal valid input, to
 # catch transcription errors in the constraint table. It dlopens the plugin so an undefined symbol

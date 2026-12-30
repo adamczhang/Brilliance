@@ -1,0 +1,36 @@
+# Brilliance profile: Qwen4 35B DFlash2, 15 GiB cap, disk overflow, fixed placement.
+# Based on qwen4-35b-1card-16g-brad-stream.yaml.
+# Read experts beyond VRAM and the pinned pool from the original .rad file.
+# No ordinary RAM expert store. File reads can make responses much slower.
+# Fixed placement disables live expert promotion and cache loans.
+# Adapted from jazzatar's RX 7800 XT profile (Brilliance PR #69).
+# Keep the 15 GiB card budget and both slots. The vision tower still needs pinned RAM.
+# brilliance-fetch: davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2 7cec5d629cdc6d933266bef30302212e95e1ba53 qwen4-35b-a3b-iq4r-v4-df2.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-memory-mib: 15360
+scheduler:
+  load-timeout: 600s
+models:
+  qwen4-35b-a3b:
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 2
+    max-model-len: 65536
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: true
+    prefix-cache-mib: 0
+    checkpoint-slots: 4
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    vision-tower-placement: ram
+    ngram-placement: disk

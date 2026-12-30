@@ -4,7 +4,7 @@
 /* r4d_flash_nrank_decl.h: Declarations for NemoChonk-Flash-422B N-rank (TP4/TP8) collectives,
  * WHT6 prefill collectives, and local n=5632 sequential MTP join kernels.
  *
- * Include this header from r4d_plugin.h / r4d_rows.cpp / r4d_shapes.cpp during integration.
+ * Include this header from r4d_plugin.h, r4d_rows.cpp, and r4d_shapes.cpp.
  */
 #ifndef R4D_FLASH_NRANK_DECL_H
 #define R4D_FLASH_NRANK_DECL_H

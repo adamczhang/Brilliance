@@ -31,6 +31,9 @@ public:
     int  init(int64_t plan_bytes, int64_t scratch_bytes, int kind, int regions = 1,
               int64_t scratch_bytes1 = -1);
     void release();
+    /* Exact plan and effective lane sizes, even when two layouts round to the same pages. */
+    bool matches(int64_t plan_bytes, int64_t scratch_bytes, int kind, int regions = 1,
+                 int64_t scratch_bytes1 = -1) const;
 
     char*   base()          const { return base_; }
     /* Region `r`, or region 0 when the arena holds fewer. */
@@ -45,6 +48,7 @@ public:
         return r > 0 && r < scratch_regions_ ? scratch_bytes1_ : scratch_bytes_;
     }
     int     scratch_regions() const { return scratch_regions_; }
+    int64_t buffer_limit()  const { return scratch_off_; }
     int64_t bytes()         const { return bytes_; }
     bool    live()          const { return base_ != nullptr; }
 
@@ -52,6 +56,7 @@ private:
     char*   base_ = nullptr;
     int     kind_ = RAD_MEM_DEVICE;
     int64_t bytes_ = 0;
+    int64_t plan_bytes_ = 0;        /* before padding to scratch_off_ */
     int64_t scratch_off_ = 0;
     int64_t scratch_bytes_ = 0;
     int64_t scratch_pitch_ = 0;     /* scratch_bytes_ padded to RAD_ALIGN_UNIT */
@@ -61,9 +66,8 @@ private:
 };
 
 
-/* The arena's size, computed without allocating it. Shared by Ctx::bind_arena (allocates at the
- * end of startup) and the VRAM budget resolver (subtracts it before the pools are allocated), so
- * the two cannot drift apart and overcommit the card.
+/* The arena's size, computed without allocating it. The VRAM budget, early reservation and final
+ * binding all use this calculation so the charge and the allocation cannot drift apart.
  *
  * `dev_out` is the plan_bytes the device arena's init() receives; `total_out` is what it
  * allocates, plan and scratch both padded to RAD_ALIGN_UNIT as Arena::init pads them.

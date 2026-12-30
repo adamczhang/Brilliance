@@ -1,22 +1,93 @@
-Brilliance runs local AI models on Windows with AMD Radeon GPUs.
+Welcome to Brilliance Full
 
-One package for Radeon AI PRO R9700 cards (gfx1201) and, as a preview the maintainers have not run, RX 9070
-series (gfx1201) and RX 9060 series (gfx1200) cards. On a 16 GB card start with minicpm5-2b-1card, then
-qwen4-35b-1card-16g; an 8 GB card runs minicpm5-2b-1card only. RX 9060 and RX 9070 owners:
-docs\VALIDATE-RDNA4.md is a ten-minute check whose report you can file as a GitHub issue.
+This is the Full edition of Brilliance 3. Chat in Desktop with the bundled
+µPi client or run Server with its Fleet web dashboard. See Tools below
+for speed tests, model conversion and troubleshooting.
 
-Double-click Brilliance Desktop.exe for the desktop sandbox. Load a model, chat with Goose agents, run benchmarks and monitor your system.
-For the production API server, open Command Prompt here and run ".\Brilliance Server.cmd" <profile>.
-In PowerShell, run & ".\Brilliance Server.cmd" <profile>. Double-click Brilliance Server.cmd for recommended profiles.
-For multiple cards, add -Advise to compare memory plans. See docs\MEMORY.md for expert pinning and streaming.
-Connect Open WebUI, OpenCode or your own client on this PC or the LAN. For PowerShell scripts, setup and updates, use serve.ps1.
+Get started
 
-Coming from LM Studio or llama.cpp? A .rad file is a Radiance container, not a GGUF. IQ4R and IQ8R are quant levels,
-like Q4 and Q8. A profile is a model preset plus its launch settings. TP2 or TP4 splits a model across 2 or 4 GPUs.
-Desktop's local API uses a bearer key at /v1. Brilliance Server.cmd uses the profile's key policy.
-Shipped profiles default to keyless inference on loopback. Administration still requires credentials.
+Use Windows 11 x64 and an AMD Radeon driver. Check your card in
+docs\SUPPORT.md. Extract the entire ZIP into a new, empty, writable folder
+such as C:\Brilliance. The launchers go directly in that folder. Spaces
+are fine. Avoid ! and %. Keep the full path within 146 characters,
+including room for \versions\<version> when the updater installs a version.
 
-Read docs\PREVIEW.md for the quick start and docs\DASHBOARD.md for the desktop guide.
-For local coding agents, read docs\AGENT-INSTRUCTIONS.md. For API commands, read docs\SERVER.md.
-Extract to a writable folder whose full path is at most 146 characters. Leave room for \versions\<version> when updating.
-Requires Windows 11 x64 and the AMD Radeon driver. Tested with Adrenalin 26.11.2 (32.0.32029.2010).
+Your first chat
+
+1. Double-click Brilliance Desktop.exe. In Models, open Verified models.
+   Search for MiniCPM5 and choose MiniCPM5 2B IQ8R. Check that Load profile
+   shows minicpm5-2b-1card.
+   For an existing file, use Installed or Open .rad… instead. Desktop
+   uses it in place. Check or select minicpm5-2b-1card under Preset.
+2. Under GPUs, pick one card by PCI bus. Automatic selection uses saved
+   choices or the first discrete GPU. To connect an app, see below first.
+3. Choose Load if available. Otherwise choose Review download… and check
+   the source, folder and free space. Use Browse for an external folder
+   or type a path and choose Check folder. Choose Download and load for
+   the 3.04 GiB file, or Load without downloading if already present.
+4. Wait for Ready, open Chat and ask “What makes the sky blue?” Press
+   Enter to send. Copy replies before switching or quitting. Chats stay
+   in memory with no save prompt.
+5. Select another local model and choose Switch, or choose Stop in the
+   server bar to free the card. Stop before downloading a different model
+   or choosing Run speed test in BetterBench.
+
+Connect an app
+
+Desktop generates a private chat key by default. Before loading, open
+Advanced and choose Enable local API. Enter a reference to your own key,
+such as env:RADIANCE_API_KEY for a variable available to Desktop. Reload
+to apply changes. Copy the URL and model ID from Details. Give only a
+trusted client the actual key. See docs\DASHBOARD.md for examples.
+
+To serve independently, stop the Desktop model. Double-click
+Brilliance Server.cmd to list profiles. For a shared download folder and other
+defaults, run this command in PowerShell in this folder.
+
+  & ".\Brilliance Server.cmd" -Setup
+
+Keep using the launchers in this folder after updates. Back up user and
+any external models before changing installations. Desktop normally saves
+downloads in user\models. Deleting this folder deletes those models.
+Server uses a separate cache by default. To reuse an existing file, use
+Model file → Copy path in Desktop and pass that path to Server with -Model.
+
+Tools
+
+Open PowerShell in the extracted folder, or in current after an update.
+Replace the example paths with your own.
+
+  Check your GPU and memory
+    .\bin\radiance.exe --machine-report
+    For an RX 9060 or RX 9070 functional test, see docs\VALIDATE-RDNA4.md.
+
+  Inspect a model without loading its weights
+    .\bin\rad-info.exe "C:\Models\model.rad"
+
+  Convert a checkpoint on the CPU or export a fine-tune
+    .\bin\rad-convert.exe --help
+    .\bin\rad-export.cmd --list-recipes
+    See docs\REFERENCE.md for options and a dry run.
+
+  Run BetterBench
+    In Full's Desktop, select an installed chat model and stop any running
+    model. Choose BetterBench → Run speed test.
+
+  Create a local support report
+    .\runtime\python\python.exe -I -B engine\manage.py support -Prepare `
+        -Log C:\Reports\server.log -OutputDirectory C:\Reports\review
+    Use a fresh output folder. Review the files before sharing anything.
+
+  Troubleshoot a stalled server
+    See “Stalls and crashes” in docs\TROUBLESHOOTING.md to save stacks
+    with bin\brl-stacks.exe while the server is running. Never force it
+    to exit. In Full, see tools\STACKS.md to resolve function names.
+
+Offline guides
+
+  docs\DASHBOARD.md        Chat, Agent, local files, WebView2 and BetterBench
+  docs\SERVER.md           API requests, clients, LAN and Windows services
+  docs\SUPPORT.md          Models, supported cards and memory planning
+  docs\PERFORMANCE.md      Speed measurements and tuning
+  docs\TROUBLESHOOTING.md  Startup problems, updates and recovery
+  docs\REFERENCE.md        Advanced settings and command options

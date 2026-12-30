@@ -60,6 +60,18 @@ void ktqi_ref_a8_gemm_dev(const int8_t* aq, const float* sa, const int8_t* w8, c
 void ktqi_ref_a8_gemm_dev_cb(const int8_t* aq, const float* sa, const int8_t* w8, const uint16_t* svh, int mats,
                               int64_t M, int64_t N, int64_t K, int cb, int y_dt, void* y, int64_t y_pitch);
 
+/* RDNA 4 FP8 (OCP E4M3) and per-128 signed INT8 (i8g128) two-pass prefill references (ktqi_fp8.h). */
+uint8_t ktqi_ref_fp8_e4m3_encode(float v);
+float   ktqi_ref_fp8_e4m3_decode(uint8_t b);
+int     ktqi_ref_fp8_wdec(const KtqiView* v, int64_t c0, int64_t nc, uint8_t* wq, float* ws);
+void    ktqi_ref_fp8_actq(const uint16_t* x, int64_t x_pitch, int x_bf16, const uint16_t* suh, const uint16_t* suh1,
+                          int mats, int64_t M, int64_t K, int64_t group, uint8_t* aq, float* sa);
+void    ktqi_ref_fp8_gemm(const uint8_t* aq, const float* sa, const uint8_t* wq, const float* ws,
+                          const uint16_t* svh, int mats, int64_t M, int64_t N, int64_t K, double* out);
+int     ktqi_ref_i8g_wdec(const KtqiView* v, int64_t c0, int64_t nc, int8_t* wq, float* ws);
+void    ktqi_ref_i8g_gemm(const int8_t* aq, const float* sa, const int8_t* wq, const float* ws,
+                          const uint16_t* svh, int mats, int64_t M, int64_t N, int64_t K, double* out);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

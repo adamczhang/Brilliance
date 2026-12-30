@@ -9,15 +9,6 @@
  * prepare, and the only device call besides the launch is rad_event_wait, which does not block
  * the host. See ctx.h for the cost budget (spec §3.2).
  */
-#include <algorithm>
-#include <cstdint>
-#include <chrono>
-#include <functional>
-#include <unordered_map>
-#include <utility>
-#include <vector>
-#include <cstdio>
-#include <cstdlib>
 #include "ctx.h"
 #include "device/device.h"
 #include "kvstream/bind.h"
@@ -28,7 +19,16 @@
 #include "device/coll_trace.h"   /* Brilliance: win/device, the collective trace a stall prints */
 #endif
 
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace rad {
 
@@ -541,21 +541,11 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
             void* p = nullptr;
             RAD_TRY(resolve(e, &p));
             ++walked;
-            for (uint32_t i = 0; i < b.patch.n; ++i)
-                if (b.slot[i] == slot && b.ent[i] == e) { b.patch.val[i] = p; return RAD_OK; }
-            if (t.cur[(size_t)e] == p) return RAD_OK;
-            const uint32_t k = b.patch.n;
-            b.patch.dst[k] = static_cast<void**>(t.dev) + e;
-            b.patch.val[k] = p;
-            b.slot[k] = slot;
-            b.ent[k] = e;
-            if (++b.patch.n == (uint32_t)kWtabPatch) {
-                const int rc = wtab_dispatch(b);
-                if (rc < 0)
-                    return abort_step_msg(h, rc,
-                                          fmt("operand %d: the weight table could not be patched",
-                                              operand));
-            }
+            const int rc = wtab_append(b, slot, e, p);
+            if (rc < 0)
+                return abort_step_msg(h, rc,
+                                      fmt("operand %d: the weight table could not be patched",
+                                          operand));
             return RAD_OK;
         };
         if (t.full) {
@@ -578,6 +568,20 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
                             std::chrono::steady_clock::now() - t_wt0).count();
         dbg_wtab_e_  += walked;
     }
+    return RAD_OK;
+}
+
+int Ctx::wtab_append(WtabBatch& b, size_t slot, int64_t e, void* p) {
+    for (uint32_t i = 0; i < b.patch.n; ++i)
+        if (b.slot[i] == slot && b.ent[i] == e) { b.patch.val[i] = p; return RAD_OK; }
+    WeightTable& t = wtabs_[slot];
+    if (t.cur[(size_t)e] == p) return RAD_OK;
+    const uint32_t k = b.patch.n;
+    b.patch.dst[k] = static_cast<void**>(t.dev) + e;
+    b.patch.val[k] = p;
+    b.slot[k] = slot;
+    b.ent[k] = e;
+    if (++b.patch.n == (uint32_t)kWtabPatch) return wtab_dispatch(b);
     return RAD_OK;
 }
 
@@ -936,6 +940,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
      * stale ones, since args.n_t covers every schema slot (rad_plugin.h). */
     for (int i = n_opd; i < p.n_opd_schema; ++i) t[i] = RadTensor{};
     bool touches_host = false;   /* a host-domain buffer among the operands; see host_touch_ev_ */
+    bool any_raw = false;        /* a raw operand among the operands; gates kv_used_max_h scan */
     /* Where the lifetime check below judges this op. A core-appended op (runtime LoRA) is judged
      * at the op it rides on: it touches that op's activation and output inside that op's issue,
      * never after it. Loop-invariant, so computed once here rather than per buffer operand. */
@@ -1030,11 +1035,16 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                 const auto bias = program_->lora_replacements.find(wh);
                 if (bias != program_->lora_replacements.end()) {
                     const auto& slot = bias->second;
-                    const auto& buffer = buf_tmpl_[slot.slots];
-                    if (!buffer.data || gen_lora_slot_ >= buffer.shape[0])
+                    if (slot.slots == RAD_NULL_HANDLE || (size_t)slot.slots >= buf_tmpl_.size() ||
+                        slot.rows < 0)
                         return abort_step_msg(h, RAD_E_STATE, "generator LoRA replacement slot is unavailable");
-                    tt.data = static_cast<char*>(buffer.data) +
-                              2 * gen_lora_slot_ * slot.rows;
+                    const auto& buffer = buf_tmpl_[slot.slots];
+                    int64_t delta = 0;
+                    if (!buffer.data || gen_lora_slot_ >= buffer.shape[0] ||
+                        !byte_delta(rad_dtype_bits(buffer.dtype),
+                                    (int64_t)gen_lora_slot_ * (int64_t)slot.rows, &delta))
+                        return abort_step_msg(h, RAD_E_STATE, "generator LoRA replacement slot is unavailable");
+                    tt.data = static_cast<char*>(buffer.data) + delta;
                 }
             }
 #if defined(_WIN32)
@@ -1113,6 +1123,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         }
 
         case RAD_OPK_RAW:
+            any_raw = true;
             /* A pointer the core did not allocate, usually a RadBatch field. No BufferInfo, so
              * dtype and shape come from the op's schema; the core carries the pointer and the
              * optional row count. */
@@ -1131,7 +1142,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                                           fmt("operand %d raw element offset %lld is not byte-aligned "
                                               "for dtype %u", i, (long long)o.offset,
                                               (unsigned)o.dtype));
-                tt.data = static_cast<char*>(o.raw) + delta;
+                tt.data = o.raw ? static_cast<char*>(o.raw) + delta : nullptr;
             } else {
                 tt.data = o.raw;
             }
@@ -1208,7 +1219,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     /* The rest of RadArgs was filled in at prepare; args.t already points at tbuf_. There is one
      * entry per schema operand, the trailing optional ones the issue left out null. */
     ip.args.n_t = std::max(n_opd, (int)p.n_opd_schema);
-    ip.args.kv_used_max_h = issue_kv_used_max_h(batch_, t, ip.args.n_t);
+    ip.args.kv_used_max_h = any_raw ? issue_kv_used_max_h(batch_, t, ip.args.n_t) : -1;
     /* Decode, verify and draft passes are recorded (pass_key), and a played pass keeps the
      * arguments it was recorded with, so a launch there must not read a bound the key does not:
      * it gets the step's context bound plus its longest query, both keyed, which crosses a bucket
@@ -1219,7 +1230,10 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         batch_->phase != RAD_PHASE_PREFILL && batch_->phase != RAD_PHASE_MIXED)
         ip.args.kv_used_max_h = (int32_t)std::min<int64_t>(
             INT32_MAX, (int64_t)batch_->max_ctx_len + batch_->max_q_len);
-    p.issued    = true;
+    if (!p.issued) {
+        p.issued = true;
+        issued_dirty_ = true;
+    }
     ++n_issues_;
 
     /* All-reduce link accounting: `n` is the collective's numel (its ranged parameter) and operand
@@ -1360,6 +1374,18 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         scratch_n_[lane_] = n;
     }
 
+    bool stage_failed = false;
+    auto stage_vision = [&]() -> int {
+        if (!stage_bytes) return RAD_OK;
+        /* The region base keeps page alignment even after a smaller scratch user.
+         * The preceding join and the following GEMM use this same stream. */
+        void* staged = arena_.scratch(lane_);
+        const int rc = rad_memcpy_async(staged, t[1].data, stage_bytes, cur_stream());
+        if (rc < 0) { stage_failed = true; return rc; }
+        t[1].data = staged;
+        return RAD_OK;
+    };
+
     /* A host-site op while recording: cut the tape and keep the op, to be joined and rerun on
      * these operands at every play. Its launch is not recorded, or anything it submitted would be
      * submitted twice. */
@@ -1422,13 +1448,8 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     // Keep the copy inside the same profiling interval and stream as its
     // consumer. A failed copy goes through the usual issue cleanup.
     auto launch = [&]() -> int {
-        if (stage_bytes) {
-            void* staged = arena_.scratch(lane_);
-            const int rc = rad_memcpy_async(staged, t[1].data, stage_bytes, cur_stream());
-            if (rc < 0) return rc;
-            t[1].data = staged;
-        }
-        return ip.launch(la, cur_stream());
+        const int rc = stage_vision();
+        return rc == RAD_OK ? ip.launch(la, cur_stream()) : rc;
     };
     if (peer) rad_dev_peer_launch(1);
     int s;
@@ -1445,8 +1466,8 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         prof_calls_[(size_t)h] += 1;
         if ((size_t)h < prof_host_.size()) prof_host_[(size_t)h] = 1;
     } else if (profiling_) {
-        /* Spec §16 per-op timing: events around the launch, read by a sync at the end of the
-         * step (which is why profiled runs are not comparable). */
+        /* Spec §16 per-op timing: events around the launch (and any staging copy
+         * so it is not misattributed as idle wait), read by a sync at step end. */
         if (prof_n_ < prof_ring_.size()) {
             ProfSlot& ps = prof_ring_[prof_n_++];
             ps.op = (int32_t)h;
@@ -1544,7 +1565,9 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     }
     if (host_paused) tape_pause(false);
 
-    if (s < 0) return abort_step(h, b, dom, ip, n, s);
+    if (s < 0)
+        return stage_failed ? abort_step_msg(h, s, "could not stage the vision matrix")
+                            : abort_step(h, b, dom, ip, n, s);
     if (rec_ && !host_paused) haz_note(p, ip, t, n_opd, rec0, tape_mark());
 
     if (dom == RAD_DOMAIN_HOST) {

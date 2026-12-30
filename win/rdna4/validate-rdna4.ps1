@@ -21,8 +21,8 @@
     cards       radiance --list-cards: the HIP runtime's devices and their PCI buses; picks the
                 card (-Bus, or the only discrete card), and names it and its VRAM from Windows
     target      rad-info --plugins on that card: the card's architecture must be one this
-                package was built for (MANIFEST.json, toolchain.gpu_targets), and every kernel
-                plugin must cover all listed chips. A CARD THE PACKAGE IS NOT BUILT FOR STOPS THE KIT
+                package was built for, and both the stock and KTQ kernel declarations must
+                cover the package targets. A CARD THE PACKAGE IS NOT BUILT FOR STOPS THE KIT
                 HERE: its kernels cannot run there, so nothing more is run on it. The card is then
                 sorted: an RX 9060 series card (gfx1200) and an RX 9070 series card (gfx1201, not a
                 Radeon AI PRO) are results to file; on a Radeon AI PRO card, the maintainers' own,
@@ -31,7 +31,7 @@
     selftest    bin\r4d_selftest.exe, named cases only (--case), one at a time, each checked
                 with --which first; never its default catalogue
     model       serve.ps1 minicpm5-2b-1card -Model <file> -Bus <bus> -Background on this card,
-                until /health answers
+                on loopback with a fresh private key, until /health answers
     chat        one chat request to it
     stop        tools\stop-server.ps1: Ctrl-Break, then the log must end "radiance exit status 0".
                 Nothing is ever ended by force
@@ -39,7 +39,7 @@
                 the same three for Qwen4-35B-A3B on a 16 GB card (serve.ps1 qwen4-35b-1card-16g
                 -Model <-Qwen4Model>), the recommended model for these cards. Skipped without
                 -Qwen4Model, on a card with less than 16 GB, and on a machine with less than 32 GB
-                of RAM
+                of RAM. A second model requires a verified clean stop of the first
 
   Without -Model the model, chat and stop steps are skipped (the kit downloads nothing).
   The report (report.md, beside every step's log in -Out) holds the results and the system details
@@ -81,7 +81,7 @@ param(
   [string]$Bus = '',
   [string]$Model = '',
   [string]$Qwen4Model = '',
-  [int]$Port = 8000,
+  [ValidateRange(1, 65535)][int]$Port = 8000,
   [string]$Out = '',
   [int]$StepTimeoutMin = 20,
   [switch]$IgnoreOtherProcesses
@@ -184,8 +184,11 @@ function Set-BrlProcessEnv([string]$Name, $Value) {
 }
 function Invoke-Step([string]$exe, [string[]]$argv, [string]$log, [hashtable]$envs = @{}) {
   $saved = @{}
-  foreach ($k in $envs.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process'); Set-BrlProcessEnv $k $envs[$k] }
   try {
+    foreach ($k in $envs.Keys) {
+      $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
+      Set-BrlProcessEnv $k $envs[$k]
+    }
     $quoted = @($argv | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } })
     $err = "$log.stderr"
     $p = Start-Process -FilePath $exe -ArgumentList $quoted -WindowStyle Hidden -PassThru `
@@ -231,16 +234,98 @@ function Get-DeviceFailures([string]$text) {
 }
 # Check the other chip too, even when all local cards are gfx1201 (issue 58).
 function Get-KernelTargets([string]$info, [string[]]$chips) {
-  $rows = [regex]::Matches($info, '(?m)^\s+\d+\s+(\S+)\s+\S+\s+kernels\s+.*built for ([^\r\n]+)')
+  # rad-info prints each plugin's source DLL immediately below its row.
+  $pattern = '(?m)^[ \t]+\d+[ \t]+(\S+)[ \t]+\S+[ \t]+kernels[ \t]+(\d+) kernel\(s\),[^\r\n]*built for ([^\r\n]+)' +
+             '(?:\r?\n[ \t]+([^\r\n]+\.dll)[ \t]*\r?$)?'
+  $rows = [regex]::Matches($info, $pattern)
   foreach ($row in $rows) {
-    $targets = $row.Groups[2].Value.Trim()
+    $targets = $row.Groups[3].Value.Trim()
     $missing = @()
     if ($targets -notmatch '^(host|anything)\b') {
       $tokens = @($targets -split '[,;\s]+')
       $missing = @($chips | Where-Object { $tokens -notcontains $_ })
     }
-    [pscustomobject]@{ Name = $row.Groups[1].Value; For = $targets; Missing = $missing }
+    [pscustomobject]@{ Name = $row.Groups[1].Value; For = $targets; Missing = $missing
+                       KernelCount = [int]$row.Groups[2].Value; Path = $row.Groups[4].Value }
   }
+}
+# Full and the headless tools workspace share the Server receipt. Older ZIPs
+# listed the files only in the root manifest, sometimes with KTQ inside stock.
+function Get-KtqTargetProblem($manifest, [string]$stockInfo, [string[]]$chips, [string]$chip, [string]$ordinal) {
+  $receipt = Join-Path $Pkg 'components\server\MANIFEST.json'
+  $split = Test-Path -LiteralPath $receipt -PathType Leaf
+  if (!$split -and $manifest.schema -ceq 'brilliance.validation.v1') {
+    return 'missing components/server/MANIFEST.json in the tools workspace'
+  }
+  if ($split) {
+    try { $paths = ((Read-Log $receipt) | ConvertFrom-Json).paths }
+    catch { return 'cannot read components/server/MANIFEST.json for the KTQ target check' }
+  } else {
+    $paths = @($manifest.files.PSObject.Properties.Name)
+    $split = $manifest.components.schema -eq 2 -or ($paths -match '^share/radiance-ktq/')
+  }
+  $ktqHome = $Home_
+  $required = @('ktqi')
+  $listing = $stockInfo
+  if ($split) {
+    $ktqHome = Join-Path $Pkg 'share\radiance-ktq'
+    $required = @(foreach ($path in $paths) {
+      if ($path -match '^share/radiance-ktq/kernels/([a-z0-9_]+)\.dll$') { $Matches[1] }
+    })
+    if ($required -cnotcontains 'ktqi') { return 'inventory is missing share/radiance-ktq/kernels/ktqi.dll' }
+    foreach ($name in $required) {
+      if (Test-Path -LiteralPath (Join-Path $Home_ "kernels\$name.dll")) {
+        return "unexpected $name.dll in share/radiance/kernels (split KTQ package)"
+      }
+      if (!(Test-Path -LiteralPath (Join-Path $ktqHome "kernels\$name.dll") -PathType Leaf)) {
+        return "missing share/radiance-ktq/kernels/$name.dll"
+      }
+    }
+    # Match the launcher's home order. Automatic discovery deliberately omits
+    # the NemoChonk and Muse Glimmer deltas. Name the whole provider for this
+    # inventory only, leaving all subsequent steps on their stock environment.
+    $homes = "$ktqHome;$Home_"
+    $envs = @{
+      HIP_VISIBLE_DEVICES = $ordinal
+      RADIANCE_HOME = $homes
+      RADIANCE_KERNELS = ($required + @('libr4d', 'libgeneric', 'libavx', 'libref', 'nano_r4d')) -join ','
+    }
+    $log = Join-Path $Out 'target-ktq.log'
+    $exitCode = Invoke-Step (Join-Path $BinDir 'rad-info.exe') @('--plugins', '--home', $homes) $log $envs
+    if ($null -eq $exitCode) { Stop-Stuck target }
+    $listing = Read-Log $log
+    $lines = @($listing -split "`r?`n" | Where-Object { $_ -match 'device\(s\)|^plugins on |kernels |[\\/]kernels[\\/]|no device code|^[WE] ' })
+    Add-Excerpt 'rad-info --plugins (KTQ and stock, target declarations only)' ($lines -join "`n")
+    if ($exitCode -ne 0) { return "KTQ rad-info exit $exitCode (see target-ktq.log)" }
+    if ($listing -notmatch '(?m)^1 visible device\(s\) \[0:(gfx[0-9a-z]+)(?::[^\s\]]+)?\]\r?$' -or $Matches[1] -ne $chip) {
+      return "KTQ rad-info did not report the same single $chip card (HIP device $ordinal)"
+    }
+  } elseif ($paths -notcontains 'share/radiance/kernels/ktqi.dll' -and $stockInfo -notmatch '(?m)^\s+\d+\s+ktqi\s') {
+    return  # a stock-only legacy package
+  }
+  $rows = @(Get-KernelTargets $listing $chips)
+  if ($split) {
+    $stock = @($rows | Where-Object { $_.Name -ceq 'libr4d' })
+    if ($stock.Count -ne 1 -or $stock[0].Path.Replace('\', '/') -ne "$Home_/kernels/libr4d.dll".Replace('\', '/')) {
+      return 'KTQ rad-info did not register libr4d from share/radiance/kernels'
+    }
+  }
+  $verified = @()
+  foreach ($name in $required) {
+    $found = @($rows | Where-Object { $_.Name -ceq $name })
+    if ($found.Count -ne 1) { return "KTQ rad-info expected one $name kernel plugin, found $($found.Count)" }
+    $row = $found[0]
+    if ($row.Path.Replace('\', '/') -ne "$ktqHome/kernels/$name.dll".Replace('\', '/')) {
+      return "KTQ $name did not register from share/$(Split-Path -Leaf $ktqHome)/kernels/$name.dll"
+    }
+    if (!$row.KernelCount -or $row.For -match '^(host|anything)\b|no device code' -or
+        $listing -match "kernel plugin '$name' has no device code") {
+      return "KTQ $name has no usable GPU declaration for $chip ($($row.For))"
+    }
+    if ($row.Missing.Count) { return "KTQ $name built for $($row.For), missing $($row.Missing -join ', ')" }
+    $verified += "$name=$($row.For)"
+  }
+  $script:Facts['KTQ targets (inventory only, no kernel dispatch)'] = "$ktqHome - $($verified -join ', ')"
 }
 function Get-Tail([string]$log, [int]$n) {
   $t = Read-Log $log
@@ -444,29 +529,50 @@ function Test-ModelServe([string]$prof, [string]$file, [string]$prefix, [string]
   $serve = Join-Path $Pkg 'serve.ps1'
   $psExe = Join-Path $PSHOME 'powershell.exe'
   $startLog = Join-Path $Out "serve-start$tag.log"
-  $env:BRILLIANCE_NO_UPDATE_CHECK = '1'
-  $rc = Invoke-Step $psExe @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $serve, $prof,
-                             '-Model', $file, '-Bus', "$($pick.Bus)", '-Port', "$Port", '-Background', '-Log', $srvLog, '-NoPrompt') $startLog
-  if ($null -eq $rc) { Stop-Stuck $mStep }
-  $startText = Read-Log $startLog
+  # Explicit switches override settings.json. Only the variable name reaches argv and the
+  # launcher's environment summary. Invoke-Step restores the caller before the first request.
+  try {
+    $bytes = New-Object byte[] 32
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $key = 'sk-' + [BitConverter]::ToString($bytes).Replace('-', '')
+    Add-Scrub $key '<key>'
+    $launchEnv = @{ HIP_VISIBLE_DEVICES = $null; BRILLIANCE_NO_UPDATE_CHECK = '1'; RADIANCE_API_KEY = $key }
+    $rc = Invoke-Step $psExe @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $serve, $prof,
+                               '-Model', $file, '-Bus', "$($pick.Bus)", '-Listen', '127.0.0.1', '-Port', "$Port",
+                               '-ApiKey', 'env:RADIANCE_API_KEY', '-Background', '-Log', $srvLog, '-NoPrompt') $startLog $launchEnv
+    if ($null -eq $rc) { Stop-Stuck $mStep }
+    $startText = Read-Log $startLog
+  } catch {
+    Add-Result $mStep fail "could not confirm the launch of $prof; check the start log and running processes"
+    foreach ($s in $cStep, $sStep) { Add-Result $s skip 'no confirmed server PID' }
+    return
+  }
   $srvPid = 0
   foreach ($l in ($startText -split "`r?`n")) { if ($l.Trim() -match '^\d+$') { $srvPid = [int]$l.Trim() } }
-  if ($rc -ne 0 -or -not $srvPid) {
-    Add-Result $mStep fail "serve.ps1 $prof exit $rc, no server process"
+  if (-not $srvPid) {
+    Add-Result $mStep fail "serve.ps1 $prof exit $rc, no server PID"
     Add-Excerpt "serve.ps1 $prof (start)" (Get-Tail $startLog 30)
     Add-Excerpt "$prof server log (errors and warnings)" (Get-Problems (Read-Log $srvLog))
     Add-Excerpt "$prof server log (the end)" (Get-Tail $srvLog 40)
     foreach ($s in $cStep, $sStep) { Add-Result $s skip 'no server' }
     return
   }
-  $base = "http://127.0.0.1:$Port"
-  $ready = $false
   # Whatever goes wrong from here on, the stop below still runs: never leave the server behind.
   try {
+    if ($rc -ne 0) {
+      Add-Result $mStep fail "serve.ps1 $prof exit $rc"
+      Add-Result $cStep skip 'launch failed'
+      return
+    }
+    $base = "http://127.0.0.1:$Port"
+    $auth = @{ Headers = @{ Authorization = "Bearer $key" }; MaximumRedirection = 0; ErrorAction = 'Stop' }
+    if ($PSVersionTable.PSVersion.Major -ge 6) { $auth.NoProxy = $true }
+    $ready = $false
     $t0 = Get-Date
     while (((Get-Date) - $t0).TotalSeconds -lt $readyS) {
       if (-not (Get-Process -Id $srvPid -ErrorAction SilentlyContinue)) { break }
-      try { $h = Invoke-WebRequest -UseBasicParsing -Uri "$base/health" -TimeoutSec 5; if ($h.StatusCode -eq 200) { $ready = $true; break } } catch { }
+      try { $h = Invoke-WebRequest @auth -UseBasicParsing -Uri "$base/health" -TimeoutSec 5; if ($h.StatusCode -eq 200) { $ready = $true; break } } catch { }
       Start-Sleep -Seconds 2
     }
     $loadS = [int]((Get-Date) - $t0).TotalSeconds
@@ -476,12 +582,12 @@ function Test-ModelServe([string]$prof, [string]$file, [string]$prefix, [string]
     else { Add-Result $mStep fail "$prof not ready after $loadS s$(if (-not (Get-Process -Id $srvPid -ErrorAction SilentlyContinue)) { '; the server exited' })" }
     if ($ready) {
       try {
-        $models = Invoke-RestMethod -Uri "$base/v1/models" -TimeoutSec 30
+        $models = Invoke-RestMethod @auth -Uri "$base/v1/models" -TimeoutSec 30
         $mid = "$(@($models.data)[0].id)"
         $body = @{ model = $mid; temperature = 0; max_tokens = $maxTokens
                    messages = @(@{ role = 'user'; content = 'In one short sentence: what is the capital of France?' }) } | ConvertTo-Json -Depth 5
         $c0 = Get-Date
-        $resp = Invoke-RestMethod -Method Post -Uri "$base/v1/chat/completions" -ContentType 'application/json' -Body $body -TimeoutSec 600
+        $resp = Invoke-RestMethod @auth -Method Post -Uri "$base/v1/chat/completions" -ContentType 'application/json' -Body $body -TimeoutSec 600
         $chatS = [math]::Round(((Get-Date) - $c0).TotalSeconds, 1)
         $answer = "$(@($resp.choices)[0].message.content)".Trim()
         $toks = "$($resp.usage.completion_tokens)"
@@ -489,26 +595,42 @@ function Test-ModelServe([string]$prof, [string]$file, [string]$prefix, [string]
         if ($answer) { Add-Result $cStep pass "$toks tokens in $chatS s$(if ($answer -notmatch 'Paris') { '; the answer does not name Paris' })" }
         else { Add-Result $cStep fail 'an empty answer' }
       } catch {
-        Add-Result $cStep fail "the request failed: $($_.Exception.Message)"
+        # An HTTP exception may quote request headers or the response body.
+        Add-Result $cStep fail 'the model list or chat request failed; see the server log'
       }
     } else { Add-Result $cStep skip 'the server was not ready' }
   } catch {
-    Add-Result $cStep fail "the kit stopped on an error: $($_.Exception.Message)"
+    Add-Result $mStep fail 'could not check server readiness'
+    Add-Result $cStep skip 'the server was not ready'
+  } finally {
+    try {
+      Stop-ModelServe $prof $srvPid $srvLog $tag $sStep
+    } catch {
+      Add-Result $sStep fail "could not verify shutdown of pid $srvPid; check the logs and running processes"
+    }
   }
+}
+
+function Stop-ModelServe([string]$prof, [int]$srvPid, [string]$srvLog, [string]$tag, [string]$sStep) {
   # Stop: Ctrl-Break through the package's stop script, then wait. Never ended by force.
+  $psExe = Join-Path $PSHOME 'powershell.exe'
   $stopLog = Join-Path $Out "stop$tag.log"
   $rc = Invoke-Step $psExe @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Pkg 'tools\stop-server.ps1'), '-ProcessId', "$srvPid", '-WaitS', '180') $stopLog
   if ($null -eq $rc) { Stop-Stuck $sStep }
   $tries = 0
   while ((Get-Process -Id $srvPid -ErrorAction SilentlyContinue) -and $tries -lt 30) { Start-Sleep -Seconds 2; $tries++ }
   $srv = Read-Log $srvLog
-  $exitLine = @($srv -split "`r?`n" | Where-Object { $_ -match 'radiance exit status' }) | Select-Object -Last 1
+  $exitLine = ($srv.TrimEnd() -split "`r?`n")[-1]
   $alive = [bool](Get-Process -Id $srvPid -ErrorAction SilentlyContinue)
-  if (-not $alive -and $exitLine -match 'radiance exit status 0\b') { Add-Result $sStep pass 'Ctrl-Break; radiance exit status 0' }
-  elseif ($alive) {
+  if ($alive) {
     Add-Result $sStep fail "the server (pid $srvPid) is still running after Ctrl-Break; left running, never ended by force"
     Say "The server (process $srvPid) did not stop. Do not end it by force: run tools\stop-server.ps1 -ProcessId $srvPid again, or restart Windows."
-  } else { Add-Result $sStep fail "the log ends: $exitLine" }
+  } elseif ($rc -ne 0) {
+    # The supervisor may be gone with a rank still running.
+    Add-Result $sStep fail "stop-server.ps1 exit $rc; check the stop log for remaining processes"
+  } elseif ($exitLine -ceq 'radiance exit status 0') {
+    Add-Result $sStep pass 'Ctrl-Break; radiance exit status 0'
+  } else { Add-Result $sStep fail 'the server log did not end with radiance exit status 0' }
   # The level prefixes are case-sensitive and anchored ("W " and "E " start a warning or an error
   # line): matched without case, any line holding "w " or "e " filled the excerpt (issue #22).
   Add-Excerpt "$prof server log (the start report)" ((@($srv -split "`r?`n" | Where-Object { $_ -cmatch '^serve:|^[WE] ' -or $_ -match 'device|kernel plugin|model |listening' } | Select-Object -First 40)) -join "`n")
@@ -517,8 +639,61 @@ function Test-ModelServe([string]$prof, [string]$file, [string]$prefix, [string]
   Add-Excerpt "stop-server.ps1 ($prof)" (Get-Tail $stopLog 10)
 }
 
+function Invoke-ModelChecks {
+  # ---- model, chat, stop: MiniCPM5-2B, the starter model
+  if (-not $Model) {
+    foreach ($s in 'model', 'chat', 'stop') { Add-Result $s skip 'no -Model given (minicpm5-2b-iq8r.rad)' }
+  } else {
+    Test-ModelServe 'minicpm5-2b-1card' $Model '' '' 64 600
+  }
+
+  # ---- qwen4: Qwen4-35B-A3B on a 16 GB card, the recommended model for these cards
+  $q4 = @('qwen4_model', 'qwen4_chat', 'qwen4_stop')
+  $stop = $script:Results | Where-Object { $_.Step -eq 'stop' } | Select-Object -Last 1
+  $ramGiB = $os.TotalVisibleMemorySize / 1MB
+  if (-not $Qwen4Model) {
+    foreach ($s in $q4) { Add-Result $s skip 'no -Qwen4Model given (qwen4-35b-a3b-iq4r-v4-df2.rad)' }
+  } elseif ($Model -and $stop.Verdict -ne 'pass') {
+    foreach ($s in $q4) { Add-Result $s skip 'the first server was not confirmed stopped cleanly' }
+  } elseif ($card.VramGiB -and $card.VramGiB -lt 15.5) {
+    foreach ($s in $q4) { Add-Result $s skip "this card has $($card.VramGiB) GiB; qwen4-35b-1card-16g needs a 16 GB card" }
+  } elseif ($ramGiB -lt 29.5) {
+    foreach ($s in $q4) { Add-Result $s skip ('this machine has {0:N1} GiB of RAM; qwen4-35b-1card-16g needs 32 GB' -f $ramGiB) }
+  } else {
+    Say 'qwen4-35b-1card-16g holds the card to 14 GiB in all, counting what the desktop already uses. If this card also drives your monitors, close GPU-heavy apps; lower gpu-memory-mib if loading fails.'
+    Test-ModelServe 'qwen4-35b-1card-16g' $Qwen4Model 'qwen4' '-qwen4' 512 900
+  }
+}
+
+# A tools workspace is a local build artifact. It must not look like an updatable installation.
+function Read-ValidationMetadata([string]$Root) {
+  $manifest = Join-Path $Root 'MANIFEST.json'
+  if (Test-Path -LiteralPath $manifest) {
+    return ([IO.File]::ReadAllText($manifest) | ConvertFrom-Json)
+  }
+  $path = Join-Path $Root 'components\validation.json'
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+    throw 'Run this check from an extracted Full package or a staged tools workspace.'
+  }
+  $meta = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+  $chips = $meta.toolchain.gpu_targets
+  if ($meta.schema -isnot [string] -or $meta.package -isnot [string] -or
+      $meta.brilliance -isnot [string] -or $meta.source_commit -isnot [string] -or
+      $meta.schema -cne 'brilliance.validation.v1' -or
+      $meta.source_commit -cnotmatch '^[0-9a-f]{40}$' -or
+      $meta.brilliance -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$' -or
+      $meta.package -cnotin @("Brilliance-$($meta.brilliance)-$($meta.source_commit.Substring(0,7))-win64-full",
+                              "Brilliance-$($meta.brilliance)-$($meta.source_commit.Substring(0,7))-dirty-win64-full") -or
+      ($null -ne $meta.hip_runtime -and ($meta.hip_runtime -isnot [string] -or $meta.hip_runtime -notmatch '^[A-Za-z0-9][A-Za-z0-9 ._+(),-]{0,127}$')) -or
+      $chips -isnot [array] -or $chips.Count -ne 2 -or
+      $chips -cnotcontains 'gfx1200' -or $chips -cnotcontains 'gfx1201') {
+    throw 'Expected a two-target Windows HIP tools workspace. Stage it again from Full.'
+  }
+  return $meta
+}
+
 # ================================================================== the steps
-if (-not (Test-Path -LiteralPath (Join-Path $Pkg 'MANIFEST.json'))) { throw "no MANIFEST.json in ${Pkg}: run this from tools\ of the unzipped package" }
+$man = Read-ValidationMetadata $Pkg
 if (-not $Out) { $Out = Join-Path $Pkg ('user\validation\' + (Get-Date -Format 'yyyyMMdd-HHmmss')) }
 $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 New-Item -ItemType Directory -Force $Out | Out-Null
@@ -529,7 +704,6 @@ Initialize-Scrub
 Say "logs and the report go to $Out"
 
 # ---- preflight
-$man = [IO.File]::ReadAllText((Join-Path $Pkg 'MANIFEST.json')) | ConvertFrom-Json
 # The chips the package's GPU code is built for: MANIFEST.json's toolchain.gpu_targets (0.4.5 on),
 # or an older package's single toolchain.gpu_target.
 $tcm = $man.toolchain
@@ -575,9 +749,7 @@ Add-Result preflight pass "$($man.package), $($script:Facts['GPU'])"
 # ---- cards
 $cardsLog = Join-Path $Out 'cards.log'
 $cardsOut = Join-Path $Out 'cards.txt'
-$saveMask = $env:HIP_VISIBLE_DEVICES
-Remove-Item Env:HIP_VISIBLE_DEVICES -ErrorAction SilentlyContinue
-$rc = Invoke-Step (Join-Path $BinDir 'radiance.exe') @('--list-cards', '--out', $cardsOut) $cardsLog
+$rc = Invoke-Step (Join-Path $BinDir 'radiance.exe') @('--list-cards', '--out', $cardsOut) $cardsLog @{ HIP_VISIBLE_DEVICES = $null }
 if ($null -eq $rc) { Stop-Stuck cards }
 $lines = @(); if (Test-Path -LiteralPath $cardsOut) { $lines = @([IO.File]::ReadAllLines($cardsOut) | Where-Object { $_ }) }
 $devs = @()
@@ -619,7 +791,7 @@ Add-Result cards pass "PCI bus $($pick.Bus), HIP device $ord"
 # ---- target
 $infoLog = Join-Path $Out 'target.log'
 $cardEnv = @{ HIP_VISIBLE_DEVICES = $ord; RADIANCE_HOME = $Home_ }
-$rc = Invoke-Step (Join-Path $BinDir 'rad-info.exe') @('--plugins', '--home', $Home_) $infoLog $cardEnv
+$rc = Invoke-Step (Join-Path $BinDir 'rad-info.exe') @('--plugins', '--home', $Home_) $infoLog ($cardEnv + @{ RADIANCE_KERNELS = $null })
 if ($null -eq $rc) { Stop-Stuck target }
 $info = Read-Log $infoLog
 $arch = ''
@@ -657,13 +829,19 @@ if ($rc -ne 0 -or !$plugins.Count) {
 } elseif ($badPlugins.Count) {
   Add-Result target fail "incomplete kernel targets: $($badPlugins -join ', ')"
 } else {
-  Add-Result target pass "card $arch; kernel plugins: $($targets -join ', ')"
+  $problem = Get-KtqTargetProblem $man $info $wants $arch $ord
+  if ($problem) { Add-Result target fail $problem }
+  else {
+    if ($script:Facts['KTQ targets (inventory only, no kernel dispatch)']) { $targets += 'KTQ declarations checked (see report)' }
+    Add-Result target pass "card $arch; kernel plugins: $($targets -join ', ')"
+  }
 }
 
 # ---- device_test
 $dtLog = Join-Path $Out 'device_test.log'
-$tmp = Join-Path $Out 'tmp'
-New-Item -ItemType Directory -Force $tmp | Out-Null
+# Remove only our scratch directory. A caller-supplied -Out may already contain a tmp folder.
+$tmp = Join-Path $Out ('device-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp | Out-Null
 $rc = Invoke-Step (Join-Path $BinDir 'device_test.exe') @('-perf_') $dtLog ($cardEnv + @{ RAD_TEST_TMPDIR = $tmp })
 if ($null -eq $rc) { Stop-Stuck device_test }
 $dt = Read-Log $dtLog
@@ -707,27 +885,7 @@ foreach ($c in $Cases) {
 if ($stFails.Count) { Add-Result selftest fail "$stPass of $($Cases.Count) cases passed; failed: $($stFails -join '; ')" }
 else { Add-Result selftest pass "$stPass of $($Cases.Count) named cases passed" }
 
-# ---- model, chat, stop: MiniCPM5-2B, the starter model
-if (-not $Model) {
-  foreach ($s in 'model', 'chat', 'stop') { Add-Result $s skip 'no -Model given (minicpm5-2b-iq8r.rad)' }
-} else {
-  Test-ModelServe 'minicpm5-2b-1card' $Model '' '' 64 600
-}
-
-# ---- qwen4: Qwen4-35B-A3B on a 16 GB card, the recommended model for these cards
-$q4 = @('qwen4_model', 'qwen4_chat', 'qwen4_stop')
-$ramGiB = $os.TotalVisibleMemorySize / 1MB
-if (-not $Qwen4Model) {
-  foreach ($s in $q4) { Add-Result $s skip 'no -Qwen4Model given (qwen4-35b-a3b-iq4r-v4-df2.rad)' }
-} elseif ($card.VramGiB -and $card.VramGiB -lt 15.5) {
-  foreach ($s in $q4) { Add-Result $s skip "this card has $($card.VramGiB) GiB; qwen4-35b-1card-16g needs a 16 GB card" }
-} elseif ($ramGiB -lt 29.5) {
-  foreach ($s in $q4) { Add-Result $s skip ('this machine has {0:N1} GiB of RAM; qwen4-35b-1card-16g needs 32 GB' -f $ramGiB) }
-} else {
-  Say 'qwen4-35b-1card-16g holds the card to 14 GiB in all, counting what the desktop already uses. If this card also drives your monitors, close GPU-heavy apps; lower gpu-memory-mib if loading fails.'
-  Test-ModelServe 'qwen4-35b-1card-16g' $Qwen4Model 'qwen4' '-qwen4' 512 900
-}
-if ($saveMask) { $env:HIP_VISIBLE_DEVICES = $saveMask }
+Invoke-ModelChecks
 
 $fails = @($script:Results | Where-Object { $_.Verdict -eq 'fail' }).Count
 $script:Overall = $(if ($fails) { 'FAIL' } else { 'PASS' })

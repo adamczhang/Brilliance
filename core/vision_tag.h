@@ -21,8 +21,7 @@ inline bool muse_grid(const mm::Item& it) {
            (it.patch_dim == 1176 || it.patch_dim == 1536);
 }
 inline bool cache_candidate(const mm::Item& it) {
-    return (it.kind == mm::Kind::Image && !it.types.empty() && it.patch_dim == 592) ||
-           muse_grid(it);
+    return it.kind == mm::Kind::Image;
 }
 inline void attach(std::shared_ptr<mm::Item>& image, const Scope& token) {
     if (image && cache_candidate(*image) &&

@@ -35,7 +35,7 @@ struct RankFigures {
     int64_t vram = 0, pool = 0, ram = 0, drive = 0, mapped = 0;   /* routed expert bytes by tier */
     int64_t units_vram = 0, units_off = 0;                        /* routed expert units */
     int64_t ram_budget = 0;    /* this rank's share of expert-ram-mib */
-    bool    planned = false;   /* the planner ran for this rank (false: refused before it) */
+    bool    planned = false;   /* placement figures are complete for this rank */
     int64_t off_card() const { return pool + ram + drive + mapped; }
     std::string bdf;
     bool integrated = false;

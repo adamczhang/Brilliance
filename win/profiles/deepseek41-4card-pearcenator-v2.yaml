@@ -6,7 +6,8 @@
 server:
   host: 127.0.0.1
   port: 8000
-  kernels: pearce_r4d,libr4d,spechub,libavx,libref
+  # Native prefill. Use -Plugin pearcenator for the previous RDNA4 overlay.
+  kernels: libr4d,spechub,libavx,libref
   process-per-card: true
 memory:
   gpu-headroom-mib: 768

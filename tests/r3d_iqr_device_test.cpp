@@ -1,7 +1,7 @@
 #include "rad_device.h"
 #include "rad_encoding.h"
 #include "rad_plugin.h"
-#include "plugin_loader.h"
+#include "r3d_test_target.h"
 #include "rad_dev_buf.h"
 
 #include <algorithm>
@@ -465,8 +465,8 @@ int main(int argc, char** argv) try {
     for (int device = 0; device < rad_dev_count(); ++device) {
         RadDeviceProps props{};
         check(rad_dev_props(device, &props), "device properties");
-        if (props.is_host_backend || std::strcmp(props.arch, "gfx1100")) continue;
-        check(rad_dev_set(device), "select visible gfx1100");
+        if (props.is_host_backend || !r3d_test_target(props.arch)) continue;
+        check(rad_dev_set(device), "select visible RDNA3 device");
         RadStreamGuard queue;
         if (bench) { run_bench(library, halo_path); run_gated_bench(library, halo_path); return 0; }
         for (unsigned bits : {3u, 4u, 5u}) for (int run : {128, 256})
@@ -501,7 +501,7 @@ int main(int argc, char** argv) try {
         std::printf("passed 24 dense IQR differential cases on %s\n", props.name);
         return 0;
     }
-    std::fprintf(stderr, "skipped: no visible gfx1100 device\n");
+    std::fprintf(stderr, "skipped: no visible RDNA3 test device (%s)\n", R3D_TEST_TARGETS);
     return 77;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what()); return 1;

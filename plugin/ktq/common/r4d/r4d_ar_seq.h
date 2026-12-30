@@ -15,10 +15,11 @@ __device__ __forceinline__ void r4d_lds_barrier() {
     lds_barrier();
 }
 
-__device__ __forceinline__ void r4d_ar_seq_take(unsigned int* __restrict__ ctrs, unsigned int nbw,
-                                                unsigned int& s_seq, unsigned int& s_slot,
-                                                unsigned int steps = 1u) {
-    const unsigned int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+__device__ __forceinline__ void r4d_ar_seq_take_bn(unsigned int* __restrict__ ctrs, unsigned int nbw,
+                                                   unsigned int b, unsigned int nb,
+                                                   unsigned int& s_seq, unsigned int& s_slot,
+                                                   unsigned int steps = 1u) {
+    const unsigned int tid = threadIdx.x, nt = blockDim.x;
     unsigned int* const par = ctrs + nbw;
     const unsigned int pt = nt > 32u ? 32u : 0u;
     if (tid == 0) s_seq = atomicAdd(&ctrs[b], steps) + 1u;
@@ -27,16 +28,35 @@ __device__ __forceinline__ void r4d_ar_seq_take(unsigned int* __restrict__ ctrs,
     r4d_lds_barrier();
 }
 
+__device__ __forceinline__ void r4d_ar_seq_take(unsigned int* __restrict__ ctrs, unsigned int nbw,
+                                                unsigned int& s_seq, unsigned int& s_slot,
+                                                unsigned int steps = 1u) {
+    r4d_ar_seq_take_bn(ctrs, nbw, blockIdx.x, gridDim.x, s_seq, s_slot, steps);
+}
+
 #define R4D_ARCHK_SALT       0x6C8E9CF5u
+#ifndef R4D_ARCHK_U16
+#define R4D_ARCHK_U16        0x80000000u
+#endif
 #define R4D_ARCHK_DEADLINE   200000000ull
 #define R4D_AR_FLAG_DEADLINE 3000000000ull
 #define R4D_AR_SPIN_MAX      4000000000ULL
+#define R4D_AR_SPIN_DEADLINE 400000000ull
 
 __device__ __forceinline__ bool r4d_ar_spin_late(unsigned long long z, unsigned long long& t0) {
     if ((z & 0xffffull) != 0ull) return false;
     const unsigned long long now = wall_clock64();
     if (t0 == 0ull) { t0 = now; return false; }
     return now - t0 > R4D_AR_FLAG_DEADLINE;
+}
+
+__device__ __forceinline__ bool r4d_ar_spin_tick(unsigned long long& z,
+                                                  unsigned long long& t0) {
+    ++z;
+    if ((z & 63ull) != 0ull) return false;
+    const unsigned long long now = wall_clock64();
+    if (t0 == 0ull) { t0 = now; return false; }
+    return now - t0 > R4D_AR_SPIN_DEADLINE;
 }
 
 __device__ __forceinline__ unsigned int r4d_archk_mix(unsigned int v, unsigned int e) {
@@ -50,6 +70,11 @@ __device__ __forceinline__ unsigned int r4d_archk_mix(unsigned int v, unsigned i
 __device__ __forceinline__ unsigned int r4d_archk_u4(int4 v, unsigned int e) {
     return r4d_archk_mix((unsigned int)v.x, e) + r4d_archk_mix((unsigned int)v.y, e + 1u) +
            r4d_archk_mix((unsigned int)v.z, e + 2u) + r4d_archk_mix((unsigned int)v.w, e + 3u);
+}
+
+__device__ __forceinline__ unsigned int r4d_archk_u4(uint4 v, unsigned int e) {
+    return r4d_archk_mix(v.x, e) + r4d_archk_mix(v.y, e + 1u) +
+           r4d_archk_mix(v.z, e + 2u) + r4d_archk_mix(v.w, e + 3u);
 }
 
 __device__ __forceinline__ unsigned int* r4d_archk_word(unsigned int* flags, unsigned int nbw,
@@ -73,9 +98,31 @@ __device__ __forceinline__ void r4d_ar_link_wake(unsigned int* peer_flags, unsig
                            __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
+/* ABI 53 collective early link-gate release (rad_kernel_collective() == 2):
+ * Read the engine's host-resident 64-bit link gate word once on kernel start (overlapping the
+ * push), then decrement it atomically at system scope once the last block observes peer arrival. */
+__device__ __forceinline__ long long r4d_ar_link_word(const long long* gate, unsigned int tid) {
+    return gate && tid == 0u
+        ? __hip_atomic_load(gate, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)
+        : 0LL;
+}
+
+__device__ __forceinline__ void r4d_ar_link_landed(long long* gate, long long word,
+                                                   unsigned int* ctr, unsigned int nb,
+                                                   unsigned int tid) {
+    if (!gate || tid != 0u) return;
+    const unsigned int prev = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED,
+                                                     __HIP_MEMORY_SCOPE_AGENT);
+    if (prev + 1u != nb) return;
+    __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (word & 1LL)
+        __hip_atomic_fetch_add(gate, -1LL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
 __device__ __forceinline__ void r4d_archk_put(unsigned int h, unsigned int* peer_flags,
                                               unsigned int nbw, unsigned int slot,
-                                              unsigned int b, unsigned int seq) {
+                                              unsigned int b, unsigned int seq,
+                                              bool release = false) {
     __shared__ unsigned int s_ckp[32];
     const unsigned int tid = threadIdx.x, nt = blockDim.x;
     h = r4d_archk_wave_sum(h);
@@ -85,8 +132,12 @@ __device__ __forceinline__ void r4d_archk_put(unsigned int h, unsigned int* peer
         unsigned int t = 0u;
         for (unsigned int w = 0; w < (nt + 31u) / 32u; ++w) t += s_ckp[w];
         unsigned int* const cw = r4d_archk_word(peer_flags, nbw, slot, b);
-        __hip_atomic_store(cw, t + seq * R4D_ARCHK_SALT, __ATOMIC_RELAXED,
-                           __HIP_MEMORY_SCOPE_SYSTEM);
+        if (release)
+            __hip_atomic_store(cw, t + seq * R4D_ARCHK_SALT, __ATOMIC_RELEASE,
+                               __HIP_MEMORY_SCOPE_SYSTEM);
+        else
+            __hip_atomic_store(cw, t + seq * R4D_ARCHK_SALT, __ATOMIC_RELAXED,
+                               __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
 
@@ -129,12 +180,11 @@ __device__ __forceinline__ void r4d_archk_wait(unsigned int* my_flags, unsigned 
 }
 
 /* Fast P2P word handshake (LDS-only barriers, relaxed flag poll, register-held peer word). */
-template <typename P, typename F>
-__device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
-                                                      unsigned int* my_flags, unsigned int nbw,
-                                                      unsigned int slot, unsigned int b,
-                                                      unsigned int seq, const P& push,
-                                                      const F& rehash) {
+template <typename P, typename PRE, typename F>
+__device__ __forceinline__ void r4d_ar_word_handshake_prefetch(
+    unsigned int* peer_flags, unsigned int* my_flags, unsigned int nbw,
+    unsigned int slot, unsigned int b, unsigned int seq,
+    const P& push, const PRE& prefetch, const F& rehash) {
     __shared__ unsigned int s_wput[32];
     __shared__ unsigned int s_wchk[32];
     __shared__ unsigned int s_wok;
@@ -153,6 +203,10 @@ __device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
         __hip_atomic_store(cw, t + seq * R4D_ARCHK_SALT, __ATOMIC_RELAXED,
                            __HIP_MEMORY_SCOPE_SYSTEM);
         __hip_atomic_store(&peer_flags[b], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    /* Overlap local HBM reads (for example residual x) with the PCIe round-trip. */
+    prefetch();
+    if (tid == 0) {
         unsigned long long z = 0, t0 = 0ull;
         while (ktq_ar::waiting(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
                                                  __HIP_MEMORY_SCOPE_SYSTEM), seq,
@@ -186,6 +240,16 @@ __device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
         __builtin_amdgcn_s_sleep(2);
     }
+}
+
+template <typename P, typename F>
+__device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
+                                                      unsigned int* my_flags, unsigned int nbw,
+                                                      unsigned int slot, unsigned int b,
+                                                      unsigned int seq, const P& push,
+                                                      const F& rehash) {
+    r4d_ar_word_handshake_prefetch(peer_flags, my_flags, nbw, slot, b, seq,
+                                   push, []() {}, rehash);
 }
 
 template <typename V>

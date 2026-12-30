@@ -445,7 +445,8 @@ struct Decl {
         RadEncoding e{};
         if (defer && m.df.served && weight_enc(b, name, &e) && e.n_planes > 1) {
             const bool correction = std::strncmp(name, "dfly.correct_", 13) == 0 ||
-                                    std::strncmp(name, "dfly.lc_", 8) == 0;
+                                    std::strncmp(name, "dfly.lc_", 8) == 0 ||
+                                    std::strncmp(name, "dfly.logit_correct_", 19) == 0;
             if (Dfly::lin_reads(e) ||
                 (m.df.own_head && (correction ? Dfly::correction_weight(e) : Dfly::block_weight(e)))) {
                 ++m.df.n_quant;
@@ -684,12 +685,19 @@ static int drafter(RadBuilder* b, Model& m) {
         RAD_ARCH_TRY(decl_entry("dfly.fusion_gate2", "mtp_fusion.gate2", true, E, 0, false,
                                 RAD_SHARD_NONE));
     }
-    /* Pearcenator IQR-V4 calls the DFly2.1 group lc_ instead of correct_.
-     * Select one family for the whole group. Conversion and DFly2 keep the standard names. */
+    /* Keep each correction group together. Older Windows INT4 conversions used
+     * correct_, Pearcenator uses lc_, and Radiance 2.14 uses logit_correct_. */
     RadEncoding lc_enc{};
-    m.df.short_lc = m.df.enable_lc &&
-                    !weight_enc(b, nm.f("dfly.correct_embed_norm.weight"), &lc_enc) &&
-                    weight_enc(b, nm.f("dfly.lc_embed_norm.weight"), &lc_enc);
+    if (m.df.enable_lc) {
+        if (weight_enc(b, nm.f("dfly.logit_correct_embed_norm.weight"), &lc_enc))
+            m.df.lc_prefix = "dfly.logit_correct_";
+        else if (weight_enc(b, nm.f("dfly.correct_embed_norm.weight"), &lc_enc))
+            m.df.lc_prefix = "dfly.correct_";
+        else if (weight_enc(b, nm.f("dfly.lc_embed_norm.weight"), &lc_enc))
+            m.df.lc_prefix = "dfly.lc_";
+        else
+            m.df.lc_prefix = s.hy41_int4 ? "dfly.correct_" : "dfly.logit_correct_";
+    }
     if (m.df.enable_lc && m.df.lc_ff > 0 && m.df.lc_rank > 0) {
         const bool lc_split = s.world > 1 && m.df.lc_ff % s.world == 0;
         const int lc_row = lc_split ? RAD_SHARD_ROW : RAD_SHARD_NONE;
@@ -750,7 +758,7 @@ static int drafter(RadBuilder* b, Model& m) {
         const char* name = nm.f("dfly.output.weight");
         RAD_ARCH_TRY(map_copy(b, name, nm.ckpt("%s.lm_head.weight", dp)));
         RadEncoding e{};
-        if (m.df.served && (!weight_enc(b, name, &e) || !Dfly::block_weight(e)))
+        if (s.hy41_int4 && m.df.served && (!weight_enc(b, name, &e) || !Dfly::block_weight(e)))
             return RAD_E_DTYPE;
         RAD_ARCH_TRY(ds.linear(name, {s.n_vocab, E}, RAD_SHARD_ROW));
     }
@@ -1068,7 +1076,7 @@ struct TailLayout {
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
-        rad_build_slot(ctx) >= MAX_SLOTS)
+        rad_build_slot(ctx) < 0 || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
     if (ctx->kv_dtype != RAD_DT_INVALID && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_I8)
         return refuse("the latent cache is int8 or bf16; run with --kv-cache-dtype i8 or bf16");
@@ -1170,7 +1178,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * forms (the ops take an even width shard, 768 / 384 at TP2 / TP4); RADIANCE_HY4_EXPERTS_WHOLE=1
      * (or RADIANCE_EXPERTS_WHOLE=1) serves them whole a rank instead, as keptn's plugin offers. */
     const bool ktqi_whole = any_ktqi && rad::ktq::experts_whole_env("RADIANCE_HY4_EXPERTS_WHOLE");
-    RAD_ARCH_TRY(Ffn::place(s, calib || ktqi_whole || (!any_quant && !any_ktqi)));
+    /* Both direct reads and on-demand relayout need whole expert projections. */
+    RAD_ARCH_TRY(Ffn::place(s, ctx->expert_file_tier || calib || ktqi_whole || (!any_quant && !any_ktqi)));
     for (int l = 0; l < (int)s.n_layer; ++l)
         if (s.is_moe[(size_t)l]) Ffn::apply(s, msrc[(size_t)l].cfg);
 
@@ -1402,8 +1411,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                       ? "coupled proposals (x~Q, Q the T1 softmax of each chain "
                                         "step's top 8, mtp_couple_propose a step)"
                                       : "greedy proposals",
-                                  m.df.own_head ? "private FP8 head and INT4 correction" :
-                                  m.df.n_quant ? nm.f("%d of its linears int8", m.df.n_quant)
+                                  m.df.own_head ? "private draft head and logit correction" :
+                                  m.df.n_quant ? nm.f("%d of its linears quantised", m.df.n_quant)
                                                : "bf16 linears")
                            : "declared (not served)",
              vit ? "served" : vit_weights ? "declared (not served)" : "left out",
@@ -1614,7 +1623,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (!l.sliding && !l.ix.step(c, batch, lp, queries, rows)) return;
         if (!rows.n) {
             const auto* kb = kv_batch(batch, l.attn.kv);
-            if (!l.j_mid && kb && kb->stream) kv_stage_next(c, l.attn.kv, l.attn.layer);
+            if (kb && kb->stream) kv_stage_next(c, l.attn.kv, l.attn.layer);
+            m.calib.after_step(c, T, /*tap_head=*/false);
             return;
         }
         if (!l.sliding) m.df.snap_step(c, (int)i, m.iw, lp.select, rows);

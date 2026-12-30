@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * SPDX-FileCopyrightText: Copyright 2026 keptn42
- * ktqi_schema_probe.c -- host-only test module exporting ktqi ABI 52 schemas for rad-schemas CI.
+ * ktqi_schema_probe.c -- host-only test module exporting ktqi ABI 53 schemas for rad-schemas CI.
  */
 #include "ktqi.h"
 #include "ktqi_rerank.h"

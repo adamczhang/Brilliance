@@ -460,7 +460,7 @@ Advice advise(const MachineInfo& m, int64_t floor, int64_t job_limit) {
     a.ppc_per_card = one_process_cap(a.budget, 1);
     if (m.ram_total > 0) a.ppc_room = std::max<int64_t>(0, m.ram_total - kWindowsReserve - floor);
     if (a.n == 0) {
-        a.verdict = "no discrete card: radiance serves on the CPU (serve.ps1 -Cpu); process-per-card "
+        a.verdict = "no discrete card: radiance serves on the CPU (launcher option -Cpu); process-per-card "
                     "does not apply";
         return a;
     }
@@ -1860,6 +1860,7 @@ static int supervise_impl(int argc, char** argv, const std::vector<Config>& mode
         RAD_INFO("process-per-card: BRILLIANCE_PPC_LAST_RESORT=off: a rank that does not stop is reported "
                  "and left running");
     lri.stacks_base = base;
+    lri.stacks_exe = stacks_for_rank_image(sibling);
     for (int r = 0; r < (int)procs.size(); ++r)
         lri.cards.push_back(host ? std::string("the host (rank ") + std::to_string(r) + ")"
                                  : "HIP device " + std::to_string(phys[(size_t)r]) +

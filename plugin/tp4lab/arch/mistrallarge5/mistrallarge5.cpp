@@ -68,7 +68,7 @@
 #include "../../../nemochonk/arch/mistrallarge5/rad_block_gdp.h"
 #include "../../../nemochonk/arch/mistrallarge5/rad_block_sdsa.h"
 #include "rad_block_latent_moe.h"
-#include "../../../nemochonk/arch/mistrallarge5/chat.h"
+#include "../../../../arch/mistrallarge5/chat.h"
 #include "../../../nemochonk/arch/mistrallarge5/rad_block_ml5_mtp.h"
 
 #include <cctype>

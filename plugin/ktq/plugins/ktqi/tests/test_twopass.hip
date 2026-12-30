@@ -29,6 +29,7 @@
 #include <hip/hip_runtime.h>
 #include "ktqi.h"
 #include "ktqi_a8.h"
+#include "ktqi_fp8.h"
 #include "ktqi_pin.h"
 #include "ktqi_decode.h"
 #include "ktq_decode.h"
@@ -69,6 +70,9 @@ static const RadPluginInfo* INFO = nullptr;
 static void (*PIN)(int, int64_t) = nullptr;   // the plugin's ktqi_test_pin (ktqi_pin.h)
 static void (*FREED)(const void*, int64_t) = nullptr;   // rad_plugin_freed: recycles per-output KS/A8 counter slots
 static void (*ENV_RELOAD)(void) = nullptr;              // ktqi_ks_env_reload_for_test: reloads cached env knobs
+static uint64_t (*WCACHE_HITS)(void) = nullptr;
+static uint64_t (*WCACHE_MISSES)(void) = nullptr;
+static void (*WCACHE_RESET)(void) = nullptr;
 static int64_t PINS[KTQI_PIN_N] = {};        // what this test pinned, for the arena it expects
 static void test_pin(int k, int64_t v) { PINS[k] = v; PIN(k, v); }
 
@@ -90,6 +94,9 @@ static void open_plugin(const char* path) {
     if (!PIN) { std::fprintf(stderr, "%s: no ktqi_test_pin\n", path); std::exit(2); }
     FREED = (void (*)(const void*, int64_t))dlsym(PH, "rad_plugin_freed");
     ENV_RELOAD = (void (*)(void))dlsym(PH, "ktqi_ks_env_reload_for_test");
+    WCACHE_HITS = (uint64_t (*)(void))dlsym(PH, "ktqi_wcache_hits_for_test");
+    WCACHE_MISSES = (uint64_t (*)(void))dlsym(PH, "ktqi_wcache_misses_for_test");
+    WCACHE_RESET = (void (*)(void))dlsym(PH, "ktqi_wcache_reset_for_test");
 }
 
 // ============================================================================= a weight, stored through the hooks
@@ -451,13 +458,17 @@ static void test_t2_planes() {
             }
             ++n; bad += !ok;
         }
-    // B2: T2 BM=64/BN=256 register-streamed wfetch + MALL-aware t2_group: N=256 (TP1 attn_k/v),
-    // N=512 stacked (same/distinct suh1), N=6656 wide o_proj, exact 2048-wave cliff (M=2048, N=2048),
-    // and KTQI_T2_CHUNK_MB + KTQI_T2_GROUP parity.
+    // B2: T2 BM=64 and BM=128 (BN=256) register-streamed wfetch + MALL-aware t2_group:
+    // N=256 (TP1 attn_k/v), N=512 stacked (same/distinct suh1), N=6656 wide o_proj,
+    // exact 2048-wave cliff (M=2048, N=2048), non-128 row tails (M=513, 600, 1000),
+    // bit-exact 0.0 diff between BM=64 and BM=128, plus KTQI_T2_CHUNK_MB / KTQI_T2_GROUP / KTQI_T2_BM parity.
     {
         struct T2Case { const char* name; int M, N, K, m; bool stacked, same_suh; };
         const T2Case t2c[] = {
             { "N256_K6656",      512,  256, 6656, 48, false, false },
+            { "M513_tail",       513,  256,  512, 48, false, false },
+            { "M600_stk_tail",   600,  512,  512, 64, true,  false },
+            { "M1000_stk_tail", 1000,  512, 2048, 40, true,  true  },
             { "N512_stk_diff",   512,  512, 6656, 64, true,  false },
             { "N512_stk_same",   512,  512, 6656, 64, true,  true  },
             { "N6656_K2048",    1024, 6656, 2048, 40, false, false },
@@ -474,22 +485,35 @@ static void test_t2_planes() {
             Xin x;
             make_x(r, tc.K, &x);
             test_pin(KTQI_PIN_T2_OFF, 0);
+            test_pin(KTQI_PIN_T2_BM, 0);
             Out o_t2 = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_BM, 64);
+            Out o_64 = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_BM, 128);
+            Out o_128 = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_BM, 0);
             test_pin(KTQI_PIN_T2_OFF, 1);
             Out o_nt = launch(RF, pa, w, d, r, x, false);
             test_pin(KTQI_PIN_T2_OFF, 0);
-            bool ok = expect(o_t2.rc == RAD_OK && o_nt.rc == RAD_OK, tag + ": launch");
+            bool ok = expect(o_t2.rc == RAD_OK && o_64.rc == RAD_OK && o_128.rc == RAD_OK && o_nt.rc == RAD_OK,
+                             tag + ": launch");
             if (ok) {
-                double mx = 0.0, mr = 0.0;
+                double max_64_128 = 0.0;
                 const size_t cnt = (size_t)tc.M * tc.N;
+                for (size_t i = 0; i < cnt; ++i)
+                    max_64_128 = std::max(max_64_128, std::fabs((double)out_val(o_128.y, RAD_BF16, i) -
+                                                                (double)out_val(o_64.y, RAD_BF16, i)));
+                ok &= expect(o_128.y == o_64.y && max_64_128 == 0.0 && o_t2.y == o_128.y,
+                             tag + ": BM=128 vs BM=64 bit-exact parity");
+                double mx = 0.0, mr = 0.0;
                 for (size_t i = 0; i < cnt; ++i) {
-                    const double a = out_val(o_t2.y, RAD_BF16, i), b = out_val(o_nt.y, RAD_BF16, i);
+                    const double a = out_val(o_128.y, RAD_BF16, i), b = out_val(o_nt.y, RAD_BF16, i);
                     if (!std::isfinite(a) || !std::isfinite(b)) { mx = 1e30; break; }
                     mx = std::max(mx, std::fabs(a - b));
                     mr = std::max(mr, std::fabs(b));
                 }
                 char sb[160];
-                std::snprintf(sb, sizeof sb, "%s: T2 vs nt_pass max |d| %.3g / %.3g (rel %.3g)", tag.c_str(), mx, mr,
+                std::snprintf(sb, sizeof sb, "%s: T2 BM128 vs nt_pass max |d| %.3g / %.3g (rel %.3g)", tag.c_str(), mx, mr,
                               mr > 0.0 ? mx / mr : 0.0);
                 ok &= expect(mr > 0.0 && mx <= mr / 128.0, sb);
             }
@@ -511,6 +535,9 @@ static void test_t2_planes() {
                 const char* prev_g = std::getenv("KTQI_T2_GROUP");
                 std::string saved_g = prev_g ? prev_g : "";
                 const bool had_g = prev_g != nullptr;
+                setenv("KTQI_T2_GROUP", "4", 1);
+                ENV_RELOAD();
+                Out og4 = launch(RF, pa, w, d, r, x, false);
                 setenv("KTQI_T2_GROUP", "8", 1);
                 ENV_RELOAD();
                 Out og8 = launch(RF, pa, w, d, r, x, false);
@@ -520,13 +547,28 @@ static void test_t2_planes() {
                 if (had_g) setenv("KTQI_T2_GROUP", saved_g.c_str(), 1);
                 else unsetenv("KTQI_T2_GROUP");
                 ENV_RELOAD();
-                ok &= expect(og8.rc == RAD_OK && og16.rc == RAD_OK && og8.y == o_t2.y && og16.y == o_t2.y,
-                             tag + ": KTQI_T2_GROUP 8/16/auto byte-identical");
+                ok &= expect(og4.rc == RAD_OK && og8.rc == RAD_OK && og16.rc == RAD_OK &&
+                             og4.y == o_t2.y && og8.y == o_t2.y && og16.y == o_t2.y,
+                             tag + ": KTQI_T2_GROUP 4/8/16/auto byte-identical");
+                const char* prev_b = std::getenv("KTQI_T2_BM");
+                std::string saved_b = prev_b ? prev_b : "";
+                const bool had_b = prev_b != nullptr;
+                setenv("KTQI_T2_BM", "64", 1);
+                ENV_RELOAD();
+                Out ob64 = launch(RF, pa, w, d, r, x, false);
+                setenv("KTQI_T2_BM", "128", 1);
+                ENV_RELOAD();
+                Out ob128 = launch(RF, pa, w, d, r, x, false);
+                if (had_b) setenv("KTQI_T2_BM", saved_b.c_str(), 1);
+                else unsetenv("KTQI_T2_BM");
+                ENV_RELOAD();
+                ok &= expect(ob64.rc == RAD_OK && ob128.rc == RAD_OK && ob64.y == o_t2.y && ob128.y == o_t2.y,
+                             tag + ": KTQI_T2_BM 64/128/auto byte-identical");
             }
             ++n; bad += !ok;
         }
     }
-    std::printf("B T2 planes & BM64/BN256: %d cases: %d failed\n", n, bad);
+    std::printf("B T2 planes & BM64/BM128/BN256: %d cases: %d failed\n", n, bad);
 }
 
 // ============================================================================= C: the selftest matrix
@@ -634,7 +676,7 @@ static void test_matrix() {
         }
         test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
     }
-    // Upgraded ktqi_8a8 (v2.12.0 sched_group_barrier, peeled tail, dynamic kGroupM=16 for K<=8192):
+    // Upgraded ktqi_8a8 (sched_group_barrier, peeled tail, dynamic kGroupM=16 for K<=8192):
     // K=128 single-block peel edge case + Muse-Glimmer K=6656 at M=256/512 (fused & unfused).
     for (int fuse_off : { 0, 1 }) {
         test_pin(KTQI_PIN_A8_FUSE_OFF, fuse_off);
@@ -920,6 +962,561 @@ static void test_mad() {
             }
         std::printf("M4 mad dispatch by rows: %d wrong\n", bad);
     }
+    if (WCACHE_HITS && WCACHE_MISSES && WCACHE_RESET && FREED && ENV_RELOAD) {
+        // M5: opt-in KTQI_WCACHE=1 top-of-scratch decoded plane cache across 2-slice interleaved gate_up + down
+        unsetenv("KTQI_WCACHE");
+        ENV_RELOAD();
+        setenv("KTQI_WCACHE", "1", 1);
+        ENV_RELOAD();
+        int bad = 0;
+        for (int mode = 0; mode < 4; ++mode) {
+            const RadKernelInfo* row = mode == 0 ? RA : RF;
+            const char* ac = mode == 0 ? "a8g128" : mode == 1 ? "f16" : mode == 2 ? "fp8g128" : "i8g128";
+            const int cb_m5 = mode < 2 ? KTQI_CB_MAD : KTQI_CB_CUB;
+            const char* cb_s = mode < 2 ? "mad" : "cub";
+            const int m_gu = mode < 2 ? 58 : 88, m_dn = mode < 2 ? 64 : 112;
+            const int M = 512, N_gu = 1024, K_gu = 512, N_dn = 512, K_dn = 512;
+            Weight w_gu = make_weight(m_gu, cb_m5, N_gu, K_gu, true);
+            Weight w_dn = make_weight(m_dn, cb_m5, N_dn, K_dn, false);
+            Params p_gu_ref(1024, N_gu, K_gu, rate_s(m_gu).c_str(), cb_s, ac);
+            Params p_dn_ref(1024, N_dn, K_dn, rate_s(m_dn).c_str(), cb_s, ac);
+            Params p_gu_wc = p_gu_ref, p_dn_wc = p_dn_ref;
+            p_gu_wc.p.push_back(RAD_INT("wcache", 1));
+            p_dn_wc.p.push_back(RAD_INT("wcache", 1));
+            Dev d_gu, d_dn;
+            if (!expect(store_weight(row, w_gu, p_gu_ref, &d_gu) == RAD_OK &&
+                        store_weight(row, w_dn, p_dn_ref, &d_dn) == RAD_OK, "M5 store_weight")) continue;
+            const Run run{M, RAD_BF16, RAD_BF16, 0, false};
+            Xin xa_gu, xb_gu, xa_dn, xb_dn;
+            make_x(run, K_gu, &xa_gu); make_x(run, K_gu, &xb_gu);
+            make_x(run, K_dn, &xa_dn); make_x(run, K_dn, &xb_dn);
+            Out ref_a_gu = launch(row, p_gu_ref, w_gu, d_gu, run, xa_gu, false);
+            Out ref_b_gu = launch(row, p_gu_ref, w_gu, d_gu, run, xb_gu, false);
+            Out ref_a_dn = launch(row, p_dn_ref, w_dn, d_dn, run, xa_dn, false);
+            Out ref_b_dn = launch(row, p_dn_ref, w_dn, d_dn, run, xb_dn, false);
+
+            RadArgs sa_gu{}, sa_dn{};
+            sa_gu.p = p_gu_wc.p.data(); sa_gu.n_p = (int)p_gu_wc.p.size();
+            sa_dn.p = p_dn_wc.p.data(); sa_dn.n_p = (int)p_dn_wc.p.size();
+            const int64_t sb = std::max(row->scratch(&sa_gu), row->scratch(&sa_dn));
+            void* sc = nullptr;
+            HIPCHECK(hipMalloc(&sc, (size_t)sb));
+            WCACHE_RESET();
+
+            auto run_shared = [&](const Params& pa, const Weight& w, const Dev& d, const Xin& x) -> std::vector<char> {
+                RadTensor t[6]{};
+                t[0] = tensor(x.dev, RAD_BF16, M, w.K, x.pitch);
+                t[1] = tensor(d.rec, KTQI_DT_TILES, w.N / 16, ktqi_row_words(w.K, w.m));
+                t[2] = tensor(d.suh, RAD_F16, 1, w.K);
+                t[3] = tensor(d.svh, RAD_F16, w.N, 1);
+                t[4] = tensor(w.stacked ? d.suh1 : nullptr, RAD_F16, 1, w.K);
+                const size_t yb = (size_t)M * w.N * 2;
+                void* dy = nullptr;
+                HIPCHECK(hipMalloc(&dy, yb));
+                t[5] = tensor(dy, RAD_BF16, M, w.N);
+                RadArgs a{};
+                a.t = t; a.n_t = 6; a.p = pa.p.data(); a.n_p = (int)pa.p.size(); a.world_size = 1;
+                a.scratch = sc; a.scratch_bytes = sb;
+                const int rc = row->launch(&a, nullptr);
+                HIPCHECK(hipDeviceSynchronize());
+                std::vector<char> out(yb);
+                if (rc == RAD_OK) HIPCHECK(hipMemcpy(out.data(), dy, yb, hipMemcpyDeviceToHost));
+                else out.clear();
+                FREED(dy, (int64_t)yb);
+                dfree(dy);
+                return out;
+            };
+
+            const auto wc_a_gu = run_shared(p_gu_wc, w_gu, d_gu, xa_gu);
+            const auto wc_a_dn = run_shared(p_dn_wc, w_dn, d_dn, xa_dn);
+            const uint64_t m_after_a = WCACHE_MISSES(), h_after_a = WCACHE_HITS();
+            const auto wc_b_gu = run_shared(p_gu_wc, w_gu, d_gu, xb_gu);
+            const auto wc_b_dn = run_shared(p_dn_wc, w_dn, d_dn, xb_dn);
+            const uint64_t m_after_b = WCACHE_MISSES(), h_after_b = WCACHE_HITS();
+            FREED(d_gu.rec, (int64_t)(N_gu / 16) * ktqi_row_words(K_gu, m_gu) * 4);
+            const auto wc_c_gu = run_shared(p_gu_wc, w_gu, d_gu, xa_gu);
+            const uint64_t m_after_c = WCACHE_MISSES();
+
+            const bool ok = expect(m_after_a == 2 && h_after_a == 0 && m_after_b == 2 && h_after_b == 2 && m_after_c == 3 &&
+                                   wc_a_gu == ref_a_gu.y && wc_b_gu == ref_b_gu.y &&
+                                   wc_a_dn == ref_a_dn.y && wc_b_dn == ref_b_dn.y && wc_c_gu == ref_a_gu.y,
+                                   std::string("M5 wcache ") + ac + ": interleaved miss/hit/freed byte-exact");
+            bad += !ok;
+            FREED(sc, sb);
+            dfree(sc);
+            dfree(xa_gu.dev); dfree(xb_gu.dev); dfree(xa_dn.dev); dfree(xb_dn.dev);
+            dfree(d_gu.rec); dfree(d_gu.suh); dfree(d_gu.suh1); dfree(d_gu.svh);
+            dfree(d_dn.rec); dfree(d_dn.suh); dfree(d_dn.suh1); dfree(d_dn.svh);
+        }
+        std::printf("M5 wcache interleaved A8 + T2: %d failed\n", bad);
+
+        // M5b (Issue #621): sub-allocated bump-ring Ctx::scratch_take overlap on cub K=8 (i8t, i8g128, fp8g128)
+        // must produce byte-exact outputs under both default KTQI_WCACHE=0 and opt-in KTQI_WCACHE=1.
+        int bad621 = 0;
+        for (int opt = 0; opt < 2; ++opt) {
+            if (opt == 0) unsetenv("KTQI_WCACHE");
+            else          setenv("KTQI_WCACHE", "1", 1);
+            ENV_RELOAD();
+            for (const char* ac : { "i8t", "i8g128", "fp8g128" }) {
+                const int M = 256, M_decl = 512, K = 512;
+                // Choose N_qg, N_k, N_v so sb_kv > 16 MiB (KTQI_WCACHE_FLOOR) and 2 * sb_kv <= sb_big,
+                // while piece 1 qg at off=0 physically overlaps piece 0 v's cached plane at off=sb_kv.
+                const int N_qg = 6144, N_kv = 1024;
+                Weight w_qg = make_weight(128, KTQI_CB_CUB, N_qg, K, false);
+                Weight w_k  = make_weight(128, KTQI_CB_CUB, N_kv, K, false);
+                Weight w_v  = make_weight(128, KTQI_CB_CUB, N_kv, K, false);
+                Params p_qg_ref(M_decl, N_qg, K, "8", "cub", ac);
+                Params p_kv_ref(M_decl, N_kv, K, "8", "cub", ac);
+                Params p_qg_wc = p_qg_ref, p_kv_wc = p_kv_ref;
+                p_qg_wc.p.push_back(RAD_INT("wcache", 1));
+                p_kv_wc.p.push_back(RAD_INT("wcache", 1));
+                Dev d_qg, d_k, d_v;
+                if (!expect(store_weight(RF, w_qg, p_qg_ref, &d_qg) == RAD_OK &&
+                            store_weight(RF, w_k,  p_kv_ref, &d_k)  == RAD_OK &&
+                            store_weight(RF, w_v,  p_kv_ref, &d_v)  == RAD_OK, "M5b store_weight")) continue;
+                const Run run{M, RAD_BF16, RAD_BF16, 0, false};
+                Xin x0, x1;
+                make_x(run, K, &x0); make_x(run, K, &x1);
+                Out ref_v1 = launch(RF, p_kv_ref, w_v, d_v, run, x1, false);
+
+                // Force arena s_max = 40 MiB and sub-slices sb_kv = 19 MiB, sb_qg = 39 MiB so
+                // piece 0 k=[0..19M), v=[19M..38M) (cached plane at [37.48M..38.00M)), and piece 1
+                // qg=[0..39M) (cached plane at [35.90M..39.00M)) directly overwrites v's cached plane.
+                const int64_t sb_kv = 19LL << 20, sb_qg = 39LL << 20, s_max = 40LL << 20;
+                void* sc = nullptr;
+                HIPCHECK(hipMalloc(&sc, (size_t)s_max));
+                WCACHE_RESET();
+                int64_t cur = 0;
+                auto run_sub = [&](const Params& pa, const Weight& w, const Dev& d, const Xin& x, int64_t sb_op) -> std::vector<char> {
+                    int64_t off = cur;
+                    if (off + sb_op > s_max) off = 0;
+                    cur = off + sb_op;
+                    RadTensor t[6]{};
+                    t[0] = tensor(x.dev, RAD_BF16, M, w.K, x.pitch);
+                    t[1] = tensor(d.rec, KTQI_DT_TILES, w.N / 16, ktqi_row_words(w.K, w.m));
+                    t[2] = tensor(d.suh, RAD_F16, 1, w.K);
+                    t[3] = tensor(d.svh, RAD_F16, w.N, 1);
+                    t[4] = tensor(nullptr, RAD_F16, 1, w.K);
+                    const size_t yb = (size_t)M * w.N * 2;
+                    void* dy = nullptr;
+                    HIPCHECK(hipMalloc(&dy, yb));
+                    t[5] = tensor(dy, RAD_BF16, M, w.N);
+                    RadArgs a{};
+                    a.t = t; a.n_t = 6; a.p = pa.p.data(); a.n_p = (int)pa.p.size(); a.world_size = 2;
+                    a.scratch = (char*)sc + off; a.scratch_bytes = sb_op;
+                    const int rc = RF->launch(&a, nullptr);
+                    HIPCHECK(hipDeviceSynchronize());
+                    std::vector<char> out(yb);
+                    if (rc == RAD_OK) HIPCHECK(hipMemcpy(out.data(), dy, yb, hipMemcpyDeviceToHost));
+                    else out.clear();
+                    FREED(dy, (int64_t)yb);
+                    dfree(dy);
+                    return out;
+                };
+                (void)run_sub(p_qg_wc, w_qg, d_qg, x0, sb_qg);
+                (void)run_sub(p_kv_wc, w_k,  d_k,  x0, sb_kv);
+                (void)run_sub(p_kv_wc, w_v,  d_v,  x0, sb_kv);
+                (void)run_sub(p_qg_wc, w_qg, d_qg, x1, sb_qg);
+                (void)run_sub(p_kv_wc, w_k,  d_k,  x1, sb_kv);
+                const auto got_v1 = run_sub(p_kv_wc, w_v, d_v, x1, sb_kv);
+                const bool ok = expect((opt == 0 ? WCACHE_HITS() == 0 : WCACHE_HITS() == 0) &&
+                                       got_v1 == ref_v1.y,
+                                       std::string("M5b Issue #621 sub-allocated cub K8 ") + ac +
+                                       (opt ? " KTQI_WCACHE=1" : " default KTQI_WCACHE=0") + " byte-exact");
+                bad621 += !ok;
+                FREED(sc, s_max);
+                dfree(sc);
+                dfree(x0.dev); dfree(x1.dev);
+                dfree(d_qg.rec); dfree(d_qg.suh); dfree(d_qg.svh);
+                dfree(d_k.rec);  dfree(d_k.suh);  dfree(d_k.svh);
+                dfree(d_v.rec);  dfree(d_v.suh);  dfree(d_v.svh);
+            }
+        }
+        unsetenv("KTQI_WCACHE");
+        ENV_RELOAD();
+        std::printf("M5b Issue #621 sub-allocated cub K8 scratch overlap: %d failed\n", bad621);
+    }
+}
+
+static double cosine_sim(const std::vector<char>& y, uint32_t dt, const std::vector<double>& ref) {
+    double dot = 0.0, sy = 0.0, sr = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double v = out_val(y, dt, i);
+        dot += v * ref[i];
+        sy += v * v;
+        sr += ref[i] * ref[i];
+    }
+    return (sy > 0.0 && sr > 0.0) ? dot / std::sqrt(sy * sr) : 0.0;
+}
+
+static KtqiFp8Plan fp8_plan_of(int64_t T, const Weight& w, int64_t group) {
+    const int64_t cm = PINS[KTQI_PIN_A8_CHUNK_MB];
+    KtqiFp8Plan p{};
+    ktqi_fp8_plan(T, w.N, w.K, w.stacked, group, cm > 0 ? cm << 20 : KTQI_FP8_CHUNK_BYTES,
+                  a8_min_rows(), &p);
+    return p;
+}
+
+struct Fp8Case {
+    int m = 48, N = 256, K = 256, Md = 2048;
+    int cb = KTQI_CB_MAD;
+    bool stacked = false;
+    const char* act = "fp8g128";
+    int64_t group = 128;
+    Run r{512, RAD_BF16, RAD_BF16, 0, false};
+    bool planes = false;
+    bool exact = true;
+};
+
+static bool fp8_case(const Fp8Case& c, const std::string& tag, double* worst_rel_x = nullptr, double* worst_cos = nullptr) {
+    Weight w = make_weight(c.m, c.cb, c.N, c.K, c.stacked);
+    Params pa(c.Md, c.N, c.K, rate_s(c.m).c_str(), ktqi_codebook_name(c.cb), c.act);
+    Dev d;
+    if (!expect(store_weight(RF, w, pa, &d) == RAD_OK, tag + ": hooks")) return false;
+    Xin x;
+    make_x(c.r, c.K, &x);
+    Out o = launch(RF, pa, w, d, c.r, x, c.planes);
+    if (!expect(o.rc == RAD_OK, tag + ": launch returned " + std::to_string(o.rc))) return false;
+    const int M = c.r.M;
+    const bool is_a8_route = (std::strcmp(c.act, "i8g128") == 0) && (c.cb == KTQI_CB_MAD);
+    const KtqiFp8Plan p = fp8_plan_of(M, w, c.group);
+    const KtqiA8Plan pa8 = a8_plan(M, w, 128);
+    bool ok = true;
+    if (M >= a8_min_rows()) {
+        const bool is_i8g = std::strncmp(c.act, "i8", 2) == 0;
+        const int mats = c.stacked ? 2 : 1;
+        std::vector<uint16_t> xr = x_rows(x, M, c.K);
+        std::vector<uint8_t> aq((size_t)mats * M * c.K);
+        std::vector<float> sa((size_t)mats * M * (c.K / 128));
+        if (is_i8g) {
+            ktqi_ref_actq(xr.data(), c.K, c.r.xdt == RAD_BF16, w.suh.data(), w.suh1.data(), mats, M, c.K, c.group,
+                          (int8_t*)aq.data(), sa.data());
+        } else {
+            ktqi_ref_fp8_actq(xr.data(), c.K, c.r.xdt == RAD_BF16, w.suh.data(), w.suh1.data(), mats, M, c.K, c.group,
+                              aq.data(), sa.data());
+        }
+        std::vector<uint8_t> wq((size_t)c.N * c.K);
+        std::vector<float> ws((size_t)c.N * (c.K / 128));
+        KtqiView v = w.view();
+        if (is_a8_route) ktqi_ref_i8plane(&v, 0, c.N, (int8_t*)wq.data());
+        else if (is_i8g) ktqi_ref_i8g_wdec(&v, 0, c.N, (int8_t*)wq.data(), ws.data());
+        else ktqi_ref_fp8_wdec(&v, 0, c.N, wq.data(), ws.data());
+        if (c.planes) {
+            const char* s = o.scratch.data();
+            const int64_t aq_off = is_a8_route ? pa8.aq_off : p.aq_off;
+            const int64_t sa_off = is_a8_route ? pa8.sa_off : p.sa_off;
+            const int64_t w_off  = is_a8_route ? pa8.w_off  : p.w_off;
+            const int64_t chunk  = is_a8_route ? pa8.chunk  : p.chunk;
+            ok &= expect(!std::memcmp(s + sa_off, sa.data(), sa.size() * 4), tag + ": twopass sa scales differ");
+            size_t aq_diff = 0;
+            for (size_t i = 0; i < aq.size(); ++i)
+                if ((uint8_t)s[aq_off + i] != aq[i]) ++aq_diff;
+            ok &= expect(aq_diff == 0, tag + ": twopass aq differs in " + std::to_string(aq_diff) + " bytes");
+            if (chunk >= c.N) {
+                if (!is_a8_route)
+                    ok &= expect(!std::memcmp(s + p.ws_off, ws.data(), ws.size() * 4), tag + ": twopass ws scales differ");
+                size_t wq_diff = 0;
+                for (size_t i = 0; i < wq.size(); ++i)
+                    if ((uint8_t)s[w_off + i] != wq[i]) ++wq_diff;
+                ok &= expect(wq_diff == 0, tag + ": twopass wq differs in " + std::to_string(wq_diff) + " bytes");
+            } else {
+                const int64_t c0 = (c.N - 1) / chunk * chunk, nc = c.N - c0;
+                std::vector<uint8_t> last_w((size_t)(nc * c.K));
+                std::vector<float> last_ws((size_t)(nc * (c.K / 128)));
+                if (is_a8_route) ktqi_ref_i8plane(&v, c0, nc, (int8_t*)last_w.data());
+                else if (is_i8g) ktqi_ref_i8g_wdec(&v, c0, nc, (int8_t*)last_w.data(), last_ws.data());
+                else ktqi_ref_fp8_wdec(&v, c0, nc, last_w.data(), last_ws.data());
+                if (!is_a8_route)
+                    ok &= expect(!std::memcmp(s + p.ws_off, last_ws.data(), last_ws.size() * 4), tag + ": last chunk ws differs");
+                size_t wq_diff = 0;
+                for (size_t i = 0; i < last_w.size(); ++i)
+                    if ((uint8_t)s[w_off + i] != last_w[i]) ++wq_diff;
+                ok &= expect(wq_diff == 0, tag + ": last chunk wq differs in " + std::to_string(wq_diff) + " bytes");
+            }
+        }
+        std::vector<double> ref((size_t)M * c.N);
+        if (is_a8_route) {
+            ktqi_ref_a8_gemm_cb((const int8_t*)aq.data(), sa.data(), (const int8_t*)wq.data(),
+                                w.svh.data(), mats, M, c.N, c.K, c.cb, ref.data());
+        } else if (is_i8g) {
+            ktqi_ref_i8g_gemm((const int8_t*)aq.data(), sa.data(), (const int8_t*)wq.data(), ws.data(),
+                              w.svh.data(), mats, M, c.N, c.K, ref.data());
+        } else {
+            ktqi_ref_fp8_gemm(aq.data(), sa.data(), wq.data(), ws.data(), w.svh.data(), mats, M, c.N, c.K, ref.data());
+        }
+        const Cmp q = compare(o.y, c.r.ydt, ref, 6e-3);
+        const double cos_q = cosine_sim(o.y, c.r.ydt, ref);
+        const double lim = c.r.ydt == RAD_BF16 ? 4e-3 : 1.5e-3;
+        char sb[220];
+        std::snprintf(sb, sizeof sb, "%s: vs fp8 operands rel rms %.3g (lim %.3g), cos %.6f%s",
+                      tag.c_str(), q.rel, lim, cos_q, q.finite ? "" : ", NOT FINITE");
+        ok &= expect(q.finite && q.rel < lim && cos_q > 0.99998, sb);
+    }
+    if (c.exact) {
+        const std::vector<double> ref = exact_ref(w, x, M);
+        const Cmp e = compare(o.y, c.r.ydt, ref, 0.20);
+        const double cos_x = cosine_sim(o.y, c.r.ydt, ref);
+        if (worst_rel_x) *worst_rel_x = std::max(*worst_rel_x, e.rel);
+        if (worst_cos) *worst_cos = std::min(*worst_cos, cos_x);
+        char sb[220];
+        std::snprintf(sb, sizeof sb, "%s: vs x . W^T rel rms %.4f, cos %.6f%s",
+                      tag.c_str(), e.rel, cos_x, e.finite ? "" : ", NOT FINITE");
+        ok &= expect(e.finite && e.rel < 0.05 && cos_x > 0.9985, sb);
+    }
+    return ok;
+}
+
+static void test_fp8() {
+    int n = 0, bad = 0;
+    double worst_rel_x = 0.0, worst_cos = 1.0;
+    auto go = [&](const Fp8Case& c, const std::string& tag) {
+        ++n;
+        bad += !fp8_case(c, tag, &worst_rel_x, &worst_cos);
+    };
+    // Exact bit-for-bit fallback below 129 rows (M = 1, 17, 128) for fp8g128 and fp8t
+    for (const char* act : { "fp8g128", "fp8t" }) {
+        for (int M : { 1, 17, KTQI_FP8_MIN_ROWS - 1 }) {
+            Weight w = make_weight(48, KTQI_CB_MAD, 256, 512, true);
+            Params p8(2048, 256, 512, "3", "mad", act), pf(2048, 256, 512, "3", "mad", "f16");
+            Dev d8, df;
+            store_weight(RF, w, p8, &d8);
+            store_weight(RF, w, pf, &df);
+            const Run r{M, RAD_BF16, RAD_BF16, 0, false};
+            Xin x;
+            make_x(r, 512, &x);
+            test_pin(KTQI_PIN_T2_OFF, 1);
+            Out o8 = launch(RF, p8, w, d8, r, x, false), of = launch(RF, pf, w, df, r, x, false);
+            test_pin(KTQI_PIN_T2_OFF, 0);
+            ++n;
+            bad += !expect(o8.rc == RAD_OK && of.rc == RAD_OK && o8.y == of.y,
+                           std::string("F ") + act + " M " + std::to_string(M) + ": exact f16 fallback parity");
+        }
+    }
+    // Prefill shapes & odd row tails: M = 129, 300, 1024, 2048, stacked suh1, f16/bf16/f32
+    const int Ms[] = { 129, 300, 1024, 2048 };
+    const uint32_t ydts[] = { RAD_BF16, RAD_F16, RAD_F32 };
+    int idx = 0;
+    for (int M : Ms) {
+        if (QUICK && M > 1024) continue;
+        Fp8Case c;
+        c.m = idx % 2 ? 48 : 40; c.N = 512; c.K = 512; c.Md = 2048;
+        c.stacked = idx % 2 == 1;
+        c.r = Run{M, (uint32_t)(idx % 2 ? RAD_BF16 : RAD_F16), ydts[idx % 3], idx % 2 ? 64 : 0, false};
+        c.planes = true;
+        c.exact = M <= 1024;
+        go(c, "F fp8g128 M " + std::to_string(M) + (c.stacked ? " stacked" : "") + " " + dtn(c.r.ydt));
+        ++idx;
+    }
+    // fp8t and fp8g256 / fp8g512 groups
+    for (auto g : std::initializer_list<std::pair<const char*, int64_t>>{
+             { "fp8t", 1024 }, { "fp8g256", 256 }, { "fp8g512", 512 } }) {
+        Fp8Case c;
+        c.m = 64; c.N = 256; c.K = 1024; c.act = g.first; c.group = g.second;
+        c.r = Run{512, RAD_BF16, RAD_BF16, 0, false}; c.planes = true; c.exact = true;
+        go(c, std::string("F ") + g.first + " K 1024");
+    }
+    // Rates (int + frac + K7) + fused vs unfused parity
+    for (int m : { 2, 32, 48, 64, 80, 112 }) {
+        Fp8Case c;
+        c.m = m; c.N = 512; c.K = 512; c.stacked = true;
+        c.r = Run{256, RAD_BF16, RAD_BF16, 0, false}; c.planes = true; c.exact = false;
+        go(c, "F rate K" + rate_s(m) + " fused");
+        test_pin(KTQI_PIN_A8_FUSE_OFF, 1);
+        go(c, "F rate K" + rate_s(m) + " unfused");
+        test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
+    }
+    // CUB + FP8 (K4.5 .. K8.0, exact f16 fallback below 129 rows + fused/unfused FP8 two-pass prefill)
+    {
+        Weight wc = make_weight(84, KTQI_CB_CUB, 256, 512, true);
+        Params p8(2048, 256, 512, "5.25", "cub", "fp8g128"), pf(2048, 256, 512, "5.25", "cub", "f16");
+        Dev d8, df;
+        store_weight(RF, wc, p8, &d8);
+        store_weight(RF, wc, pf, &df);
+        for (int M : { 1, 17, KTQI_FP8_MIN_ROWS - 1 }) {
+            const Run r{M, RAD_BF16, RAD_BF16, 0, false};
+            Xin x;
+            make_x(r, 512, &x);
+            test_pin(KTQI_PIN_T2_OFF, 1);
+            Out o8 = launch(RF, p8, wc, d8, r, x, false), of = launch(RF, pf, wc, df, r, x, false);
+            test_pin(KTQI_PIN_T2_OFF, 0);
+            ++n;
+            bad += !expect(o8.rc == RAD_OK && of.rc == RAD_OK && o8.y == of.y,
+                           "F cub fp8g128 M " + std::to_string(M) + ": exact f16 fallback parity");
+        }
+        for (int m : { 72, 80, 84, 96, 108, 128 }) {
+            Fp8Case c;
+            c.m = m; c.cb = KTQI_CB_CUB; c.N = 512; c.K = 512; c.stacked = true;
+            c.r = Run{256, RAD_BF16, RAD_BF16, 0, false}; c.planes = true; c.exact = true;
+            go(c, "F cub fp8g128 rate K" + rate_s(m) + " fused");
+            test_pin(KTQI_PIN_A8_FUSE_OFF, 1);
+            go(c, "F cub fp8g128 rate K" + rate_s(m) + " unfused");
+            test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
+
+            Fp8Case ci = c;
+            ci.act = "i8g128";
+            go(ci, "F cub i8g128 rate K" + rate_s(m) + " fused");
+            test_pin(KTQI_PIN_A8_FUSE_OFF, 1);
+            go(ci, "F cub i8g128 rate K" + rate_s(m) + " unfused");
+            test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
+        }
+        // Issue #700: cub i8g128 stays lossless exact f16 through T <= 128 even when int8_verify=1
+        // (avoids fixed-grid clip=3.50 truncation), and runs fused per-128-K scaled gemmd through M=2048/4096.
+        for (int m : { 72, 80, 96, 128 }) {
+            Weight wv = make_weight(m, KTQI_CB_CUB, 256, 512, true);
+            const std::string rs = rate_s(m);
+            Params pv(2048, 256, 512, rs.c_str(), "cub", "i8g128");
+            pv.p.push_back(RAD_INT("int8_verify", 1));
+            Params pf(2048, 256, 512, rs.c_str(), "cub", "f16");
+            Dev dv, dfv;
+            store_weight(RF, wv, pv, &dv);
+            store_weight(RF, wv, pf, &dfv);
+            for (int M : { 1, 17, 18, 48, 64, 128 }) {
+                const Run r{M, RAD_BF16, RAD_BF16, 0, false};
+                Xin x;
+                make_x(r, 512, &x);
+                test_pin(KTQI_PIN_T2_OFF, 1);
+                Out ov = launch(RF, pv, wv, dv, r, x, false);
+                Out of = launch(RF, pf, wv, dfv, r, x, false);
+                test_pin(KTQI_PIN_T2_OFF, 0);
+                ++n;
+                bad += !expect(ov.rc == RAD_OK && of.rc == RAD_OK && ov.y == of.y,
+                               "F cub i8g128 K" + rs + " M " + std::to_string(M) + ": exact f16 parity");
+            }
+        }
+        // Issue #700: large-M (2048, 4096) NW=3 (m=96, 108) cub i8g128 fused gemmd vs unfused parity.
+        for (int M : { 2048, 4096 }) {
+            if (QUICK && M > 2048) continue;
+            Fp8Case cl;
+            cl.m = 108; cl.cb = KTQI_CB_CUB; cl.N = 512; cl.K = 512; cl.Md = M; cl.stacked = true;
+            cl.act = "i8g128"; cl.group = 128;
+            cl.r = Run{M, RAD_BF16, RAD_BF16, 0, false}; cl.planes = true; cl.exact = false;
+            go(cl, "F cub i8g128 K6.75 M " + std::to_string(M) + " fused");
+            test_pin(KTQI_PIN_A8_FUSE_OFF, 1);
+            go(cl, "F cub i8g128 K6.75 M " + std::to_string(M) + " unfused");
+            test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
+        }
+        for (auto g : std::initializer_list<std::pair<const char*, int64_t>>{
+                 { "i8t", 1024 }, { "i8g256", 256 }, { "i8g512", 512 } }) {
+            Fp8Case ci;
+            ci.m = 128; ci.cb = KTQI_CB_CUB; ci.N = 256; ci.K = 1024;
+            ci.act = g.first; ci.group = g.second;
+            ci.r = Run{300, RAD_BF16, RAD_F32, 0, false}; ci.planes = true; ci.exact = true;
+            go(ci, std::string("F cub ") + g.first + " K 1024");
+        }
+        // Issue #554: producer-packed KTQI_OPD_AQ (ktqi_actq 3 planes -> cub i8g128 stacked mats=2 planes 1..2)
+        // matches standalone i8g128 byte for byte, plus KTQI_I8_MIN_ROWS=65 at M=64/65/96 with chain=1 parity.
+        {
+            const RadKernelInfo* RQ = nullptr;
+            auto cnt = (int (*)())dlsym(PH, "rad_kernel_count");
+            auto at = (const RadKernelInfo* (*)(int))dlsym(PH, "rad_kernel_at");
+            for (int i = 0; cnt && at && i < cnt(); ++i)
+                if (!std::strcmp(at(i)->name, "ktqi_actq")) RQ = at(i);
+            ++n;
+            if (!expect(RQ != nullptr, "F found ktqi_actq")) {
+                ++bad;
+            } else {
+                const int M = 300, N = 512, K = 512, m = 112;
+                Weight w0 = make_weight(96, KTQI_CB_CUB, 256, K, false);
+                Weight wgu = make_weight(m, KTQI_CB_CUB, N, K, true);
+                Params p0(512, 256, K, rate_s(96).c_str(), "cub", "i8g128");
+                Params pgu_ref(512, N, K, rate_s(m).c_str(), "cub", "i8g128");
+                Dev d0, dgu;
+                store_weight(RF, w0, p0, &d0);
+                store_weight(RF, wgu, pgu_ref, &dgu);
+                const Run run{M, RAD_BF16, RAD_BF16, 0, false};
+                Xin x;
+                make_x(run, K, &x);
+                Out o_ref = launch(RF, pgu_ref, wgu, dgu, run, x, false);
+
+                const int64_t rb = ktqi_aq_row_bytes(K, 3);
+                void* d_aq = nullptr;
+                HIPCHECK(hipMalloc(&d_aq, (size_t)M * rb));
+                RadTensor taq[KTQI_AQ_N_OPD]{};
+                taq[KTQI_AQ_X] = tensor(x.dev, RAD_BF16, M, K, x.pitch);
+                taq[KTQI_AQ_S0] = tensor(d0.suh, RAD_F16, 1, K);
+                taq[KTQI_AQ_S0 + 1] = tensor(dgu.suh, RAD_F16, 1, K);
+                taq[KTQI_AQ_S0 + 2] = tensor(dgu.suh1, RAD_F16, 1, K);
+                taq[KTQI_AQ_OUT] = tensor(d_aq, RAD_U8, M, rb, rb);
+                RadParam paq[3] = { RAD_INT("M", M), RAD_INT("K", K), RAD_INT("planes", 3) };
+                RadArgs aaq{};
+                aaq.t = taq; aaq.n_t = KTQI_AQ_N_OPD; aaq.p = paq; aaq.n_p = 3; aaq.world_size = 1;
+                const int rc_aq = RQ->launch(&aaq, nullptr);
+
+                Params pgu_aq = pgu_ref;
+                pgu_aq.p.push_back(RAD_INT("aq_plane", 1));
+                pgu_aq.p.push_back(RAD_INT("aq_planes", 3));
+                RadTensor t7[7]{};
+                t7[0] = tensor(x.dev, RAD_BF16, M, K, x.pitch);
+                t7[1] = tensor(dgu.rec, KTQI_DT_TILES, N / 16, ktqi_row_words(K, m));
+                t7[2] = tensor(dgu.suh, RAD_F16, 1, K);
+                t7[3] = tensor(dgu.svh, RAD_F16, N, 1);
+                t7[4] = tensor(dgu.suh1, RAD_F16, 1, K);
+                void* dy = nullptr;
+                HIPCHECK(hipMalloc(&dy, (size_t)M * N * 2));
+                t7[5] = tensor(dy, RAD_BF16, M, N);
+                t7[6] = tensor(d_aq, RAD_U8, M, rb, rb);
+                RadArgs ag{};
+                ag.t = t7; ag.n_t = 7; ag.p = pgu_aq.p.data(); ag.n_p = (int)pgu_aq.p.size(); ag.world_size = 1;
+                const int64_t sb = RF->scratch(&ag);
+                void* sc = nullptr;
+                HIPCHECK(hipMalloc(&sc, (size_t)sb));
+                ag.scratch = sc; ag.scratch_bytes = sb;
+                const int rc_g = RF->launch(&ag, nullptr);
+                HIPCHECK(hipDeviceSynchronize());
+                std::vector<char> y_aq((size_t)M * N * 2);
+                HIPCHECK(hipMemcpy(y_aq.data(), dy, y_aq.size(), hipMemcpyDeviceToHost));
+                bad += !expect(rc_aq == RAD_OK && rc_g == RAD_OK && o_ref.rc == RAD_OK && y_aq == o_ref.y,
+                               "F cub i8g128 producer-packed 3-plane KTQI_OPD_AQ byte-exact vs standalone");
+                if (FREED) FREED(dy, (int64_t)M * N * 2);
+                dfree(dy); dfree(sc); dfree(d_aq);
+            }
+            if (ENV_RELOAD) {
+                setenv("KTQI_I8_MIN_ROWS", "65", 1);
+                ENV_RELOAD();
+                for (int M : { 65, 96 }) {
+                    Weight w65 = make_weight(112, KTQI_CB_CUB, 512, 512, true);
+                    Params p0(256, 512, 512, "7", "cub", "i8g128");
+                    Params p1 = p0;
+                    p1.p.push_back(RAD_INT("chain", 1));
+                    Dev d65;
+                    store_weight(RF, w65, p0, &d65);
+                    const Run r65{M, RAD_BF16, RAD_BF16, 0, false};
+                    Xin x65;
+                    make_x(r65, 512, &x65);
+                    Out o0 = launch(RF, p0, w65, d65, r65, x65, false);
+                    Out o1 = launch(RF, p1, w65, d65, r65, x65, false);
+                    const std::vector<double> ref = exact_ref(w65, x65, M);
+                    const Cmp e = compare(o0.y, RAD_BF16, ref, 0.20);
+                    ++n;
+                    bad += !expect(o0.rc == RAD_OK && o1.rc == RAD_OK && o0.y == o1.y && e.finite && e.rel < 0.03,
+                                   "F cub i8g128 KTQI_I8_MIN_ROWS=65 M " + std::to_string(M) + " chain=0/1 byte-exact");
+                }
+                unsetenv("KTQI_I8_MIN_ROWS");
+                ENV_RELOAD();
+            }
+        }
+    }
+    // Multi-chunk with 1 MiB chunk pin
+    test_pin(KTQI_PIN_A8_CHUNK_MB, 1);
+    {
+        Fp8Case c;
+        c.m = 48; c.N = 2560; c.K = 1024; c.stacked = true;
+        c.r = Run{300, RAD_F16, RAD_BF16, 0, false}; c.planes = true; c.exact = false;
+        go(c, "F multi-chunk stacked");
+    }
+    test_pin(KTQI_PIN_A8_CHUNK_MB, 0);
+    // Refusals
+    {
+        KtqiGeom g{};
+        { Params p(1, 256, 256, "2.5", "mad", "fp8g0128"); ++n; bad += !expect(ktqi_geom_parse(p.p.data(), 6, &g) == RAD_E_DTYPE, "F refuse fp8g0128"); }
+        { Params p(1, 256, 256, "2.5", "mad", "FP8T"); ++n; bad += !expect(ktqi_geom_parse(p.p.data(), 6, &g) == RAD_E_DTYPE, "F refuse FP8T"); }
+        { Params p(1, 256, 256, "2.5", "mad", "fp8g100"); ++n; bad += !expect(ktqi_geom_parse(p.p.data(), 6, &g) == RAD_E_DTYPE, "F refuse fp8g100"); }
+        { Params p(2048, 256, 1536, "2.5", "mad", "fp8g1024"); RadArgs a{}; a.p = p.p.data(); a.n_p = 6;
+          ++n; bad += !expect(RF->scratch(&a) < 0, "F refuse fp8g1024 K=1536"); }
+    }
+    std::printf("F FP8 two-pass prefill: %d cases, %d failed (worst rel rms vs x.W^T %.4f, worst cos_sim %.6f)\n",
+                n, bad, worst_rel_x, worst_cos);
+    std::fflush(stdout);
 }
 
 int main(int argc, char** argv) {
@@ -941,6 +1538,7 @@ int main(int argc, char** argv) {
         test_t2_planes();
         test_matrix();
         test_refusals();
+        test_fp8();
     }
     test_mad();
     if (!CHECKED) { std::printf("TWOPASS GPU TEST FAIL (0 checks)\n"); return 1; }

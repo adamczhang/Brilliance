@@ -11,6 +11,7 @@ before the SPLIT fix, where the retire must not hide the split. Standard library
 no card.
 """
 import os
+from pathlib import Path
 import sys
 import unittest
 
@@ -86,6 +87,19 @@ def verdict(text, tp=None):
     recs, bad = slc.parse(text)
     v, reasons, summary = slc.check(recs, tp)
     return v, reasons, summary, bad
+
+
+class EngineTeardown(unittest.TestCase):
+    def test_both_batch_owners_release_before_rank_streams(self):
+        # The stop journal records the scheduler step, but cannot see a follower
+        # builder left to implicit member destruction. Its media fence uses the
+        # same stream as the scheduler's builder.
+        src = (Path(__file__).resolve().parents[2] / "core/engine.cpp").read_text(encoding="utf-8")
+        teardown = src.split("Engine::~Engine() {", 1)[1].split("\n}", 1)[0]
+        release = teardown.index('".sched_fini"')
+        shutdown = teardown.index("r->ctx.shutdown();")
+        for owner in ("sched_.fini();", "fbuild_.reset();"):
+            self.assertIn(owner, teardown[release:shutdown])
 
 
 class Verdicts(unittest.TestCase):

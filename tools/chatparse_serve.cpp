@@ -102,7 +102,9 @@ ojson reassemble(const std::string& sse, std::string* finish, int* chunks) {
                 reasoning += d.at("reasoning_content").get<std::string>();
             if (d.contains("tool_calls"))
                 for (const ojson& tc : d.at("tool_calls")) {
-                    const size_t i = tc.value("index", (size_t)0);
+                    const int64_t raw_i = tc.value("index", (int64_t)0);
+                    if (raw_i < 0 || raw_i > 4096) continue;
+                    const size_t i = (size_t)raw_i;
                     while (calls.size() <= i)
                         calls.push_back(
                             { { "type", "function" },
@@ -249,7 +251,8 @@ int serve_main(int argc, char** argv) {
     LoadedPlugins lp;
     if (plugin) {
         const RadFileHeader& h = f.header();
-        if (rad_tools_load_plugins(home.empty() ? rad_home() : home, rad_hierarchy_from_env(),
+        const auto hierarchy = rad_hierarchy_from_env();
+        if (rad_tools_load_plugins(home.empty() ? rad_home(hierarchy, &f) : home, hierarchy,
                                    f.str(h.arch_id), f.str(h.quant), &lp) < 0) {
             std::fprintf(stderr, "rad-chatparse: the architecture plugin did not load\n");
             return 1;
@@ -416,7 +419,8 @@ int serve_main(int argc, char** argv) {
                         rc.push(r.sp.reasoning, ids[i]);
                         if ((before || rc.inside()) && g->awaiting_trigger()) continue;
                     }
-                    if (g->fill_mask(mask.data(), (int64_t)mask.size()) < 0 ||
+                    if (ids[i] < 0 || (int64_t)ids[i] >= view.n_tokens() ||
+                        g->fill_mask(mask.data(), (int64_t)mask.size()) < 0 ||
                         !(mask[(size_t)ids[i] / 32] >> ((size_t)ids[i] % 32) & 1u) ||
                         g->accept_token(ids[i]) < 0)
                         refused = (int64_t)i;

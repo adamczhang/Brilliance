@@ -30,7 +30,7 @@ def run(ctx):
                    or HIP_KERNELS.intersection(n.lower() for n in names))
         available = {n for n in set(TEXT_RE.findall(index)) | BUILD_LICENCES
                      if THIRD + "/" + n in names and ctx.zip_read(THIRD + "/" + n)}
-        check_runtime_index(index, dlls, available, rep, hip=hip)
+        check_runtime_index(index, dlls, available, rep, hip=hip, server=getattr(ctx, "manifest", {}).get("edition") == "server")
         errors = rep.errors + rep.warnings
         reason = f"ZIP runtime index covers {len(dlls)} DLLs and their licence/notice files"
     else:

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# plugins/ktqi/CMakeLists.txt -- gfx12 kernel library and host tests for KTQ (ABI 52).
+# plugins/ktqi/CMakeLists.txt -- gfx12 kernel library and host tests for KTQ (ABI 53).
 
 find_library(KTQI_LIBM m)
 find_library(KTQI_DL dl)
@@ -57,6 +57,9 @@ if(KTQ_BUILD_TESTS)
     ${CMAKE_CURRENT_SOURCE_DIR}/tests
   )
   target_compile_definitions(ktqi_twopass_host_test PRIVATE KTQI_NO_LIBR4D)
+  if(KTQ_SKIP_EBLOCK_OP)
+    target_compile_definitions(ktqi_twopass_host_test PRIVATE KTQ_SKIP_EBLOCK_OP=1)
+  endif()
   target_compile_options(ktqi_twopass_host_test PRIVATE -ffp-contract=off)
   target_link_libraries(ktqi_twopass_host_test PRIVATE ktq_import_headers)
   if(KTQI_LIBM)
@@ -183,6 +186,7 @@ endif()
 if(KTQ_OOT_HIP)
   set(KTQI_TARGETS "${KTQ_OOT_GFX12_TARGETS}")
   set_source_files_properties(ktqi_a8_prep.hip PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  set_source_files_properties(ktqi_fp8_prep.hip PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   rad_add_plugin(ktqi kernels
     SOURCES
       rows.c nt.c rerank.c pin.c moe.c moe_ref.c
@@ -191,18 +195,26 @@ if(KTQ_OOT_HIP)
     HIP_SOURCES
       ktqi_nt_mad_int.hip
       ktqi_nt_mad_frac.hip
+      ktqi_nt_cub.hip
       ktqi_moe_mad_int.hip
       ktqi_moe_mad_frac.hip
+      ktqi_moe_cub.hip
       ktqi_a8_prep.hip
       ktqi_a8_gemm.hip
+      ktqi_fp8_prep.hip
+      ktqi_fp8_gemm.hip
       ktqi_rerank.hip
       embed_ktqi.hip
       embed_tq.hip
+      embed_eblock.hip
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
     LIBS ktq_import_headers Threads::Threads
     GPU_TARGETS ${KTQI_TARGETS}
   )
   set_target_properties(ktqi PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+  if(KTQ_SKIP_EBLOCK_OP)
+    target_compile_definitions(ktqi PRIVATE KTQ_SKIP_EBLOCK_OP=1)
+  endif()
   target_compile_options(ktqi PRIVATE $<$<COMPILE_LANGUAGE:C>:${KTQI_C_FLAGS}>)
   option(KTQI_ALIGN_PAGE "Start every ktqi device function on a 4 KB boundary" ON)
   if(KTQI_ALIGN_PAGE)
@@ -263,19 +275,23 @@ if(KTQ_OOT_HIP AND KTQ_BUILD_TESTS)
   set_source_files_properties(moe_ref.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   target_include_directories(test_moe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 
-  add_executable(bench_twopass tests/bench_twopass.hip ktqi_a8_prep.hip ktqi_a8_gemm.hip pin.c)
+  add_executable(bench_twopass tests/bench_twopass.hip ktqi_a8_prep.hip ktqi_a8_gemm.hip ktqi_fp8_prep.hip ktqi_fp8_gemm.hip pin.c)
   set_source_files_properties(tests/bench_twopass.hip PROPERTIES LANGUAGE HIP)
   target_include_directories(bench_twopass PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   rad_hipify(bench_twopass ${KTQI_TARGETS})
 
   add_executable(embed_ktqi_gpu_test
     tests/embed_ktqi_gpu_test.hip
-    embed_ktqi.hip embed_tq.hip
+    embed_ktqi.hip embed_tq.hip embed_eblock.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/../ktquant/ktq_eblock_quant.cpp
     $<TARGET_OBJECTS:ktq_embed_host>
     $<TARGET_OBJECTS:ktq_import_c>
   )
   set_source_files_properties(tests/embed_ktqi_gpu_test.hip PROPERTIES LANGUAGE HIP)
-  target_include_directories(embed_ktqi_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(embed_ktqi_gpu_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../ktquant
+  )
 
   foreach(t ktqi_gpu_test test_twopass test_ks test_r16 test_aq test_rerank test_moe bench_twopass embed_ktqi_gpu_test)
     target_link_libraries(${t} PRIVATE ktq_import_headers)

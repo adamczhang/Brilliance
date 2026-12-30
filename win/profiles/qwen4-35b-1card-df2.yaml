@@ -107,3 +107,6 @@ models:
     draft-hybrid: on
     checkpoint-draft-window: true
     ngram-placement: disk
+    # Read the 19.07 GiB table into reclaimable file cache at startup to avoid stalls on first use.
+    # Skip the read unless available host RAM covers the table and the 6 GiB floor.
+    ngram-warm: true

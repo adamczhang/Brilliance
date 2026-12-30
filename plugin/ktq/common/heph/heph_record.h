@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0
  * SPDX-FileCopyrightText: Copyright 2026 Hero422 */
-/* heph_record.h -- the HEPH weight record (draft HEPH_DRAFT; not a released format, any part may change): MXFP4 weights (E2M1 codes under one E8M0 scale a 32 columns)
+/* heph_record.h -- the HEPH weight record (heph.d1, a fixed format: released files use it, so nothing here changes; a better record gets a new name): MXFP4 weights (E2M1 codes under one E8M0 scale a 32 columns)
  * stored as trellis labels at K 2 to 3.75 bits a weight in quarter steps, or as they are at K 4. Decoding gives exact MXFP4. Header-only C. Codes: heph_code.h.
  *
- *   scheme     "heph.d1/mxfp4/e2s2048"      the draft number and the exponent form are part of the name: a build that does not know it refuses the file by name
+ *   scheme     "heph.d1/mxfp4/e2s2048"      the record's number and the exponent form are part of the name: a build that does not know it refuses the file by name
  *   transform  "tcq.<tag>/r<ring>/k<rate>"  "tcq.cc5f/r4/k3.25", or "raw.0000/r1/k4". tag: checksum of the code's line; the file's metadata carries the line itself as
  *                                           "heph.code.<tag>". ring: rows a ring, 1, 2 or 4
  *   plane 0    codes   u1  TILED [1 x cols]  zero: the core wants a "codes" plane first
@@ -26,7 +26,8 @@
  * bits first: the group's byte is B - field. Groups more than 3 below B can't be stored: raise them (heph_exps_fit) before the weights are encoded.
  *   B = 255 (NaN) makes every output of the row NaN, as in MXFP4, since the group that holds it does.
  *
- * Tensor parallelism. Every plane cuts by rows at multiples of the ring and by columns at multiples of 2048, both without repacking. Whole experts a rank need nothing.
+ * Tensor parallelism. Every plane cuts by rows at multiples of the ring, without repacking, and by columns at any multiple of 128 without loss: the labels as they lie, the exponents as they lie at
+ * multiples of 2048 and else with a small repack (heph_exps_slice: the segment's byte, then the piece's own fields). Whole experts a rank need nothing.
  *
  * Bytes: K / 8 a weight for the labels; exps 7 bytes a 768-column row, 17 a 2048-column one: 0.073 and 0.066 bits a weight. */
 #ifndef HEPH_RECORD_H
@@ -42,16 +43,59 @@
 extern "C" {
 #endif
 
-#define HEPH_DRAFT 1
 #define HEPH_SCHEME "heph.d"
 #define HEPH_SCHEME_FULL "heph.d1/mxfp4/e2s2048"
 #define HEPH_CODE_KEY "heph.code."
-enum { HEPH_SEG = 2048, HEPH_RATE_STR = 16 };
+enum { HEPH_SEG = 2048, HEPH_SEG_MIN = 128, HEPH_RATE_STR = 16 };
 
 HEPH_CX int     heph_rate_ok(int r4) { return r4 >= 8 && r4 <= HEPH_RAW; }
 HEPH_CX int     heph_ring_ok(int r4, int ring) { return r4 == HEPH_RAW ? ring == 1 : ring == 1 || ring == 2 || ring == 4; }
+HEPH_CX int     heph_seg_ok(int64_t seg) { return seg >= HEPH_SEG_MIN && seg <= HEPH_SEG && (seg & (seg - 1)) == 0; }
+/* Largest segment (128..2048, power of two) that divides cols exactly, so a width shard
+ * needs no tail segment: 1792 -> 256 (7 segments), 3584 -> 512, 7168 -> 1024, 768 -> 256.
+ * 0 when cols is not a multiple of 128. This is the TP4 geometry: 7168/4 = 1792 is not a
+ * multiple of 2048 (or of 512/1024), but is 7 * 256, so e2s256 shards cleanly. */
+HEPH_CX int64_t heph_best_seg(int64_t cols) {
+    int64_t seg = HEPH_SEG;
+    if (cols <= 0 || cols % 128) return 0;
+    while (seg > HEPH_SEG_MIN && cols % seg) seg >>= 1;
+    return seg;
+}
+/* Segment for a `tp`-way column shard of `full` columns (full/tp), 0 if not shardable. */
+HEPH_CX int64_t heph_shard_seg(int64_t full, int64_t tp) {
+    if (tp <= 0 || full % tp) return 0;
+    return heph_best_seg(full / tp);
+}
+/* "heph.d1/mxfp4/e2s<N>" for a segment size, or NULL when seg is not a legal segment. */
+HEPH_CX const char* heph_scheme_for_seg(int64_t seg, char* buf, size_t n) {
+    if (!heph_seg_ok(seg) || !buf || n < 24) return NULL;
+    snprintf(buf, n, "heph.d1/mxfp4/e2s%lld", (long long)seg);
+    return buf;
+}
+/* Segment named by a scheme string, or 0 when it is not a heph.d1/mxfp4/e2s<N> scheme. */
+HEPH_CX int64_t heph_seg_of_scheme(const char* scheme) {
+    const char* p = scheme ? scheme + 17 : scheme;
+    int64_t seg = 0;
+    if (!scheme || strncmp(scheme, "heph.d1/mxfp4/e2s", 17)) return 0;
+    for (; *p; ++p) {
+        if (*p < '0' || *p > '9') return 0;
+        seg = seg * 10 + (*p - '0');
+        if (seg > HEPH_SEG) return 0;
+    }
+    return heph_seg_ok(seg) ? seg : 0;
+}
 HEPH_CX int64_t heph_row_words(int64_t cols, int r4) { return cols / 128 * r4; }
-HEPH_CX int64_t heph_exp_bytes(int64_t cols) { return (cols + HEPH_SEG - 1) / HEPH_SEG + cols / 128; }
+/* Exponent bytes a row for segment size `seg`: one byte a segment (the last may be short)
+ * plus 2 bits a group of 32 columns, i.e. ceil(cols/seg) + cols/128. e2s2048 is the default:
+ * 1792 columns cost 15 bytes at 2048, 18 at 512, 21 at 256; 7168 costs 60 at 2048, 63 at 1024. */
+HEPH_CX int64_t heph_exp_bytes_seg(int64_t cols, int64_t seg) {
+    return !heph_seg_ok(seg) || cols < 0 ? 0 : (cols + seg - 1) / seg + cols / 128;
+}
+HEPH_CX int64_t heph_exp_bytes(int64_t cols) { return heph_exp_bytes_seg(cols, HEPH_SEG); }
+HEPH_CX int64_t heph_best_exp_bytes(int64_t cols) {
+    const int64_t seg = heph_best_seg(cols);
+    return seg ? heph_exp_bytes_seg(cols, seg) : 0;
+}
 /* first word of block b in a row, and its words */
 HEPH_CX int64_t heph_block_at(int64_t b, int r4) { return (b >> 1) * r4 + (b & 1) * (r4 / 2); }
 HEPH_CX int     heph_block_words(int r4) { return (r4 + 1) / 2; }
@@ -118,26 +162,28 @@ static inline int heph_pack_labels(const HephCode* c, int64_t rows, int64_t cols
 }
 
 /* E8M0 bytes a row plus 2 bits can hold: groups more than 3 below their segment's largest are raised, in place. Returns how many; those groups' weights must then be coded at the new scale. */
-static inline int64_t heph_exps_fit(int64_t rows, int64_t cols, uint8_t* e) {
+static inline int64_t heph_exps_fit_seg(int64_t rows, int64_t cols, int64_t seg, uint8_t* e) {
     const int64_t g = cols / 32;
     int64_t r, s, i, moved = 0;
+    if (!heph_seg_ok(seg) || cols % 128) return -1;
     for (r = 0; r < rows; ++r)
-        for (s = 0; s < g; s += HEPH_SEG / 32) {
-            const int64_t end = s + HEPH_SEG / 32 < g ? s + HEPH_SEG / 32 : g;
+        for (s = 0; s < g; s += seg / 32) {
+            const int64_t end = s + seg / 32 < g ? s + seg / 32 : g;
             int B = 0;
             for (i = s; i < end; ++i) if (e[r * g + i] > B) B = e[r * g + i];
             for (i = s; i < end; ++i) if (e[r * g + i] + 3 < B) { e[r * g + i] = (uint8_t)(B - 3); ++moved; }
         }
     return moved;
 }
-/* E8M0 bytes [rows][cols / 32] -> the exps plane, rows * heph_exp_bytes. -1 when a group does not fit. */
-static inline int heph_pack_exps(int64_t rows, int64_t cols, const uint8_t* e, uint8_t* out) {
+static inline int64_t heph_exps_fit(int64_t rows, int64_t cols, uint8_t* e) { return heph_exps_fit_seg(rows, cols, HEPH_SEG, e); }
+/* E8M0 bytes [rows][cols / 32] -> the exps plane, rows * heph_exp_bytes_seg(cols, seg). -1 when a group does not fit. */
+static inline int heph_pack_exps_seg(int64_t rows, int64_t cols, int64_t seg, const uint8_t* e, uint8_t* out) {
     const int64_t g = cols / 32;
     int64_t r, s, i;
-    if (cols % 128) return -1;
+    if (!heph_seg_ok(seg) || cols % 128) return -1;
     for (r = 0; r < rows; ++r)
-        for (s = 0; s < g; s += HEPH_SEG / 32) {
-            const int64_t end = s + HEPH_SEG / 32 < g ? s + HEPH_SEG / 32 : g;
+        for (s = 0; s < g; s += seg / 32) {
+            const int64_t end = s + seg / 32 < g ? s + seg / 32 : g;
             int B = 0;
             for (i = s; i < end; ++i) if (e[r * g + i] > B) B = e[r * g + i];
             *out++ = (uint8_t)B;
@@ -149,17 +195,113 @@ static inline int heph_pack_exps(int64_t rows, int64_t cols, const uint8_t* e, u
         }
     return 0;
 }
+static inline int heph_pack_exps(int64_t rows, int64_t cols, const uint8_t* e, uint8_t* out) { return heph_pack_exps_seg(rows, cols, HEPH_SEG, e, out); }
+
+/* The exps plane of columns [c0, c0 + n) out of a weight's; the labels of the same piece are words [c0 / 128 * r4, (c0 + n) / 128 * r4) of each row, as they lie. c0 and n: multiples of 128. out: rows *
+ * heph_exp_bytes(n). A piece keeps its segment's byte, which may then be larger than all of its own. -1 for a piece one of whose segments would lie across two of the weight's. */
+/* Output segments align to the piece (offsets 0, seg, ...), not to the source weight's, so a
+ * straddling piece is rebased per output segment through absolute E8M0 values: every group
+ * decodes identically, and B' == 255 iff some group in the output segment itself is 255. */
+static inline int heph_exps_slice_seg(int64_t rows, int64_t cols, int64_t seg, int64_t c0, int64_t n, const uint8_t* exps, uint8_t* out) {
+    const int64_t eb = heph_exp_bytes_seg(cols, seg);
+    int64_t r, s, k;
+    if (!heph_seg_ok(seg) || cols % 128 || c0 % 128 || n % 128 || c0 < 0 || n <= 0 || c0 + n > cols) return -1;
+    for (r = 0; r < rows; ++r)
+        for (s = 0; s < n; s += seg) {
+            const int64_t f = (n - s < seg ? n - s : seg) / 128;   /* field bytes in this output segment */
+            int max_abs = -1;
+            for (k = 0; k < f; ++k) {
+                const int64_t col = c0 + s + k * 128;
+                const uint8_t* src = exps + r * eb + col / seg * (1 + seg / 128);
+                const int fb = src[1 + col % seg / 128];
+                int j;
+                for (j = 0; j < 4; ++j) { const int a = src[0] - (fb >> 2 * j & 3); if (a > max_abs) max_abs = a; }
+            }
+            *out++ = (uint8_t)max_abs;
+            for (k = 0; k < f; ++k) {
+                const int64_t col = c0 + s + k * 128;
+                const uint8_t* src = exps + r * eb + col / seg * (1 + seg / 128);
+                const int fb = src[1 + col % seg / 128];
+                int j;
+                int v = 0;
+                for (j = 0; j < 4; ++j) {
+                    const int d = max_abs - (src[0] - (fb >> 2 * j & 3));
+                    if (d < 0 || d > 3) return -1;
+                    v |= d << 2 * j;
+                }
+                *out++ = (uint8_t)v;
+            }
+        }
+    return 0;
+}
+static inline int heph_exps_slice(int64_t rows, int64_t cols, int64_t c0, int64_t n, const uint8_t* exps, uint8_t* out) {
+    return heph_exps_slice_seg(rows, cols, HEPH_SEG, c0, n, exps, out);
+}
+
+/* Device sub-segment width for non-2048-aligned width slices (e.g. Flash-422B 7168 sliced to 3584, 1792, or 896):
+ * gcd(n, HEPH_SEG) >= subseg so every sub-segment lies inside one on-disk 2048-column segment without loss. */
+HEPH_CX int64_t heph_dev_seg(int64_t cols) {
+    return cols % 1024 == 0 ? HEPH_SEG : (cols % 256 == 0 ? 256 : 128);
+}
+HEPH_CX int64_t heph_dev_exp_bytes(int64_t cols) {
+    const int64_t seg = heph_dev_seg(cols);
+    return seg == HEPH_SEG ? heph_exp_bytes(cols) : (cols / seg) * (1 + seg / 128);
+}
+/* Inverse of heph_exp_bytes_seg(cols, seg) for cols % 128 == 0; returns 0 when eb is not a valid row byte count. */
+HEPH_CX int64_t heph_exp_src_cols_seg(int64_t eb, int64_t seg) {
+    const int64_t stride = 1 + seg / 128, q = eb / stride, rem = eb % stride;
+    return !heph_seg_ok(seg) || eb <= 0 || rem == 1 ? 0 : q * seg + (rem ? (rem - 1) * 128 : 0);
+}
+HEPH_CX int64_t heph_exp_src_cols(int64_t eb) { return heph_exp_src_cols_seg(eb, HEPH_SEG); }
+/* Lossless device-side exps slice for non-1024-multiple pieces (896, 1792, 3584 out of 7168) across 2048 boundaries.
+ * Rebases each sub-segment to its own maximum group E8M0 byte (src[0] - min_d) so every group's byte is unchanged and
+ * B_sub == 255 holds iff at least one group inside the sub-segment itself has E8M0 == 255 (NaN). */
+/* Device sub-segment slice from a source record of segment `src_seg` (HEPH_SEG for e2s2048):
+ * repacks [c0, c0+n) into dev sub-segments of heph_dev_seg(n), rebasing each through absolute
+ * E8M0 values so source-segment boundaries (any seg) never lose precision. */
+static inline int heph_exps_subseg_slice_seg(int64_t rows, int64_t cols, int64_t src_seg, int64_t c0, int64_t n, const uint8_t* exps, uint8_t* out) {
+    const int64_t eb = heph_exp_bytes_seg(cols, src_seg), seg = heph_dev_seg(n), f = seg / 128;
+    int64_t r, s, k;
+    if (!heph_seg_ok(src_seg) || cols % 128 || c0 % seg || n % seg || c0 < 0 || n <= 0 || c0 + n > cols) return -1;
+    for (r = 0; r < rows; ++r)
+        for (s = 0; s < n; s += seg) {
+            int max_abs = -1;
+            for (k = 0; k < f; ++k) {
+                const int64_t col = c0 + s + k * 128;
+                const uint8_t* src = exps + r * eb + col / src_seg * (1 + src_seg / 128);
+                const int fb = src[1 + col % src_seg / 128];
+                for (int jj = 0; jj < 4; ++jj) { const int a = src[0] - (fb >> 2 * jj & 3); if (a > max_abs) max_abs = a; }
+            }
+            *out++ = (uint8_t)max_abs;
+            for (k = 0; k < f; ++k) {
+                const int64_t col = c0 + s + k * 128;
+                const uint8_t* src = exps + r * eb + col / src_seg * (1 + src_seg / 128);
+                const int fb = src[1 + col % src_seg / 128];
+                int v = 0;
+                for (int jj = 0; jj < 4; ++jj) {
+                    const int d = max_abs - (src[0] - (fb >> 2 * jj & 3));
+                    if (d < 0 || d > 3) return -1;
+                    v |= d << 2 * jj;
+                }
+                *out++ = (uint8_t)v;
+            }
+        }
+    return 0;
+}
+static inline int heph_exps_subseg_slice(int64_t rows, int64_t cols, int64_t c0, int64_t n, const uint8_t* exps, uint8_t* out) {
+    return heph_exps_subseg_slice_seg(rows, cols, HEPH_SEG, c0, n, exps, out);
+}
 
 /* The reference decoder. MXFP4 as a container holds it: codes [rows][cols / 2] (low nibble first), scales [rows][cols / 32] E8M0 bytes. c: null for raw. */
-static inline int heph_decode(const HephCode* c, int ring, int64_t rows, int64_t cols, const uint32_t* labels, const uint8_t* exps, uint8_t* codes, uint8_t* scales) {
+static inline int heph_decode_seg(const HephCode* c, int ring, int64_t rows, int64_t cols, int64_t seg, const uint32_t* labels, const uint8_t* exps, uint8_t* codes, uint8_t* scales) {
     const int r4 = c ? c->r4 : HEPH_RAW;
-    const int64_t rw = heph_row_words(cols, r4), g = cols / 32, eb = heph_exp_bytes(cols);
+    const int64_t rw = heph_row_words(cols, r4), g = cols / 32, eb = heph_exp_bytes_seg(cols, seg);
     int64_t r, b, i;
-    if (cols % 128 || !heph_ring_ok(r4, ring) || rows % ring) return -1;
+    if (!heph_seg_ok(seg) || cols % 128 || !heph_ring_ok(r4, ring) || rows % ring) return -1;
     if (scales) for (r = 0; r < rows; ++r)
         for (i = 0; i < g; ++i) {
-            const uint8_t* s = exps + r * eb + i / (HEPH_SEG / 32) * (1 + HEPH_SEG / 128);
-            const int64_t j = i % (HEPH_SEG / 32);
+            const uint8_t* s = exps + r * eb + i / (seg / 32) * (1 + seg / 128);
+            const int64_t j = i % (seg / 32);
             scales[r * g + i] = (uint8_t)(s[0] - (s[1 + j / 4] >> 2 * (j % 4) & 3));
         }
     if (!codes) return 0;
@@ -189,6 +331,9 @@ static inline int heph_decode(const HephCode* c, int ring, int64_t rows, int64_t
             }
     }
     return 0;
+}
+static inline int heph_decode(const HephCode* c, int ring, int64_t rows, int64_t cols, const uint32_t* labels, const uint8_t* exps, uint8_t* codes, uint8_t* scales) {
+    return heph_decode_seg(c, ring, rows, cols, HEPH_SEG, labels, exps, codes, scales);
 }
 
 /* The writer's way in from an encode kept as MXFP4 only: labels of a weight whose rings lie on the code's trellis. codes: [rows][cols / 2]; -0 and 0 count as equal. lab as heph_pack_labels reads it.
@@ -302,26 +447,37 @@ static inline int64_t heph_find_labels(const HephCode* c, int ring, int64_t rows
 #if defined(RAD_ENCODING_H) || __has_include("rad_encoding.h")
 #include "rad_encoding.h"
 
-typedef struct HephWeight { int r4, ring; int64_t rows, cols; const HephCode* code; } HephWeight;   /* code: null for raw */
+typedef struct HephWeight { int r4, ring; int64_t rows, cols, seg; const HephCode* code; } HephWeight;   /* code: null for raw; seg: exponent segment (HEPH_SEG for e2s2048) */
 
 static inline int heph_encoding_is(const RadEncoding* e) { return e && !strncmp(e->scheme, HEPH_SCHEME, strlen(HEPH_SCHEME)); }
 static inline const char* heph_rate_str(int r4, char* buf) { snprintf(buf, HEPH_RATE_STR, "%g", r4 / 4.0); return buf; }
 
-/* RAD_OK, or RAD_E_INVAL for a rate, ring or shape the record has no spelling for. */
-static inline int heph_encoding_make(int r4, int ring, int64_t rows, int64_t cols, RadEncoding* out) {
-    char t[64], k[HEPH_RATE_STR];
+/* RAD_OK, or RAD_E_INVAL for a rate, ring or shape the record has no spelling for. seg 0 (or any
+ * non-positive value) picks heph_best_seg(cols): the largest segment dividing cols exactly, so
+ * a TP4 shard of 1792 columns is written e2s256 rather than e2s2048-with-tail. Explicit seg
+ * may be a tail (short last segment, as e2s2048 at 768 columns always was); seg <= 0 picks
+ * the largest segment dividing cols exactly, so auto mode never writes a tail. */
+static inline int heph_encoding_make_seg(int r4, int ring, int64_t rows, int64_t cols, int64_t seg, RadEncoding* out) {
+    char t[64], k[HEPH_RATE_STR], scheme[32];
     const HephCode* c = heph_code_of(r4);
     if (!out || !heph_rate_ok(r4) || !heph_ring_ok(r4, ring) || rows <= 0 || cols <= 0 || rows % ring || cols % 128) return RAD_E_INVAL;
+    if (seg <= 0) seg = heph_best_seg(cols);
+    if (!heph_seg_ok(seg)) return RAD_E_INVAL;
+    if (!heph_scheme_for_seg(seg, scheme, sizeof scheme)) return RAD_E_INVAL;
     rad_enc_clear(out);
-    rad_enc_copy_str(out->scheme, HEPH_SCHEME_FULL);
+    rad_enc_copy_str(out->scheme, scheme);
     snprintf(t, sizeof t, "%s.%04x/r%d/k%s", c ? "tcq" : "raw", c ? heph_code_tag(c) : 0, ring, heph_rate_str(r4, k));
     rad_enc_copy_str(out->transform, t);
     rad_enc_add_plane(out, "codes", RAD_U1, 1, cols);
     rad_enc_add_table(out, "labels", RAD_U32, rows, heph_row_words(cols, r4));
-    rad_enc_add_table(out, "exps", RAD_U8, rows, heph_exp_bytes(cols));
+    rad_enc_add_table(out, "exps", RAD_U8, rows, heph_exp_bytes_seg(cols, seg));
     return RAD_OK;
 }
-/* RAD_E_UNSUPPORTED: not heph. RAD_E_FORMAT, *why set: another draft, a code this build does not have, or not exactly what heph_encoding_make writes. */
+/* Legacy entry point: always e2s2048, byte-identical to r0.7.10 containers. */
+static inline int heph_encoding_make(int r4, int ring, int64_t rows, int64_t cols, RadEncoding* out) {
+    return heph_encoding_make_seg(r4, ring, rows, cols, HEPH_SEG, out);
+}
+/* RAD_E_UNSUPPORTED: not heph. RAD_E_FORMAT, *why set: another record, a code this build does not have, or not exactly what heph_encoding_make writes. */
 static inline int heph_encoding_read(const RadEncoding* e, HephWeight* w, const char** why) {
     char kind[8], rate[8];
     unsigned tag = 0;
@@ -332,17 +488,17 @@ static inline int heph_encoding_read(const RadEncoding* e, HephWeight* w, const 
     *why = "not a heph weight";
     if (!heph_encoding_is(e)) return RAD_E_UNSUPPORTED;
     memset(w, 0, sizeof *w);
-    *why = "a HEPH file of another draft than this build reads";
-    if (strcmp(e->scheme, HEPH_SCHEME_FULL)) return RAD_E_FORMAT;
+    w->seg = heph_seg_of_scheme(e->scheme);
+    if (!w->seg) { *why = "a HEPH record this build does not know (it reads heph.d1/mxfp4/e2s128..e2s2048)"; return RAD_E_FORMAT; }
     *why = "a heph encoding this build has no spelling for";
     if (sscanf(e->transform, "%7[^.].%x/r%d/k%7s", kind, &tag, &w->ring, rate) != 4 || e->n_planes != 3) return RAD_E_FORMAT;
     k = atof(rate) * 4;
-    if (!(k >= 8 && k <= HEPH_RAW)) return RAD_E_FORMAT;
+    if (!(k >= 8 && k <= (double)HEPH_RAW)) return RAD_E_FORMAT;
     w->r4 = (int)k;
     w->code = heph_code_of(w->r4);
     w->rows = e->plane[1].extent[0];
     w->cols = e->plane[0].block[1];
-    if (heph_encoding_make(w->r4, w->ring, w->rows, w->cols, &want) != RAD_OK) return RAD_E_FORMAT;
+    if (heph_encoding_make_seg(w->r4, w->ring, w->rows, w->cols, w->seg, &want) != RAD_OK) return RAD_E_FORMAT;
     if (w->code && heph_code_tag(w->code) != tag) { *why = "a code whose constants this build's kernels do not have (the file's metadata describes it: heph.code.<tag>)"; return RAD_E_FORMAT; }
     if (!rad_enc_equal(e, &want)) return RAD_E_FORMAT;
     *why = 0;

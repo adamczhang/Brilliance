@@ -163,7 +163,10 @@ void mtp_enorm_hnorm_had_quant_i8g_kernel(
 
     __shared__ float s_ss[kWaves];
 
-    const uint32_t half = blockIdx.x; /* 0 = emb/en, 1 = hid/hn */
+    const uint32_t lin  = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const uint32_t half = lin & 1u; /* 0 = emb/en, 1 = hid/hn */
+    const uint32_t by   = lin >> 1u;
+    const uint32_t ny   = gridDim.x >> 1u;
     const uint32_t tid  = threadIdx.x;
     const int      wave = (int)(tid >> 5);
     const int      lane = (int)(tid & 31u);
@@ -171,7 +174,7 @@ void mtp_enorm_hnorm_had_quant_i8g_kernel(
     const uint32_t col_off = half ? kN : 0u;
     const uint32_t grp_off = half ? (SUB == 2 ? kSubWaves : (2u * kSubWaves)) : 0u;
 
-    for (uint32_t row = blockIdx.y; row < M; row += gridDim.y) {
+    for (uint32_t row = by; row < M; row += ny) {
         const uint16_t* const src = half ? (hid + (int64_t)row * hid_ld) : (emb + (int64_t)row * emb_ld);
         float x[kSub][8];
         float ss = 0.0f;
@@ -205,7 +208,7 @@ void mtp_enorm_hnorm_had_quant_i8g_kernel(
             mtp_emit_port<SUB>(x[sub], rs, gain, q8, s8, nullptr, row, c0, sub_wave, lane,
                                col_off, grp_off, q_ld, sc_ld, 0);
         }
-        if (row + gridDim.y < M) lds_barrier();
+        if (row + ny < M) lds_barrier();
     }
 
     if constexpr (CH::on) r4d_chain_done();
@@ -558,7 +561,7 @@ extern "C" int r4d_rad_nemo_mtp_enorm_hnorm_had_quant_i8g(const RadArgs* a, RadS
     const hipStream_t st = (hipStream_t)s;
 #define MTP_EH_EMIT(N_, W_, SUB_, CH_) \
     R4D_EMIT(st, (mtp_enorm_hnorm_had_quant_i8g_kernel<N_, W_, SUB_, CH_>), \
-             dim3(2u, ch_cap ? std::min<uint32_t>((uint32_t)M, 192u / (uint32_t)(W_)) : (uint32_t)M), \
+             dim3(2u * (ch_cap ? std::min<uint32_t>((uint32_t)M, 192u / (uint32_t)(W_)) : (uint32_t)M)), \
              dim3((unsigned)((W_) * 32)), 0, \
              (const uint16_t*)temb->data, (const uint16_t*)thid->data, \
              (const float*)ten->data, (const float*)thn->data, \

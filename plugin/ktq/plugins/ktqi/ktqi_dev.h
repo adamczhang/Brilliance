@@ -3,7 +3,7 @@
  * SPDX-FileCopyrightText: Copyright 2026 Hero422
  * SPDX-FileCopyrightText: Copyright 2026 keptn42
  * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
-/* ktqi_dev.h -- what ktqi's host side (nt.c) hands its device side (ktqi_nt_cb*.hip): the dense GEMM's argument
+/* ktqi_dev.h -- what ktqi's host side (nt.c) hands its device side (ktqi_nt_mad_int.hip, ktqi_nt_mad_frac.hip): the dense GEMM's argument
  * block (ktqr4d_dev.h: the dense op's fields) and the rate. Passed by value (< 768 B). */
 #ifndef KTQI_DEV_H
 #define KTQI_DEV_H
@@ -23,6 +23,9 @@ extern "C" {
  * of KTQR4D_NT_MT tiles: the speculative verify's rows, up to the A8 path's threshold) */
 #define KTQI_KS_MAX_ROWS 128
 #define KTQI_KS_SLAB_ROWS 64   /* the staged-slab form's rows a workgroup (16 KTQR4D_NT_MT, ktqi_nt.hip.h) */
+/* Upper row bound for INT8 VERIFY (nt_pass_i8 BM=128): at M=129..224 streaming compressed weights twice
+ * (gy=2, skipping empty 16-row tiles) beats two-pass wdec8 HBM write+read by 6..17% on RDNA 4. */
+#define KTQI_I8V_MAX_ROWS 224
 
 typedef struct KtqiGemm {
     Ktqr4dDenseGemm g; /* cls[0] the weight: codes = the record in tile order (k-major, nt.c's relayout) */
@@ -52,30 +55,53 @@ typedef struct KtqiGemm {
      * the span's first row; 0: N / 16 (the launch is the whole weight) */
     int32_t     cnt;
     int32_t     xr_ext;   /* 1: g.xr already holds pre-rotated f16 plane(s) from ktqi_nt_prep (skip internal prep/GSCR) */
+    int32_t     raw_hit;  /* 1: g.raw already holds decoded T2 f16 weight plane from scratch plane cache (skip wdec) */
     const void* kctr_key; /* optional base output key for sequential row-sliced launches (0: use g.y) */
 } KtqiGemm;
 
 /* Single-read multi-suh f16 input rotation (ktqi_nt_prep): reads x [M, K] (bf16/f16) once per (row, 128-K block)
- * and writes up to 6 rotated f16 planes [M, planes * K] for shared-input ktqi_dense consumers. */
+ * with optional fused pre-stage (rmsnorm, silu_mul, gelu_mul, mul, sigmoid_mul, swiglu_clamped, residual add,
+ * sandwich post-norm + layer scalar) and writes up to 6 rotated f16 planes [M, planes * K] for shared-input
+ * ktqi_dense consumers. */
 typedef struct KtqiPrepArgs {
     const void* x;
     const void* s[6];
     void*       out;
+    const void* x2;
+    const void* g;
+    void*       h;
+    const void* res;
+    void*       xo;
+    const void* gp;
+    const void* scl;
     int64_t     x_pitch;   /* elements */
     int64_t     out_pitch; /* f16 elements */
+    int64_t     x2_pitch;
+    int64_t     h_pitch;
+    int64_t     res_pitch;
+    int64_t     xo_pitch;
+    float       eps;
+    float       wadd;
+    float       limit;
+    float       post_eps;
     int32_t     M;
     int32_t     K;
     int32_t     planes;
     int32_t     x_bf16;
     int32_t     chain;
-    int32_t     pad_;
+    int32_t     pre;
+    int32_t     g_f32;
+    int32_t     gp_f32;
+    int32_t     scl_f32;
+    int32_t     res_on;
 } KtqiPrepArgs;
 
 int ktqi_launch_nt_prep(const KtqiPrepArgs* a, void* stream);
 
-/* Dense launch (codebook mad; ktqi_nt_mad_int.hip and ktqi_nt_mad_frac.hip). Returns RAD_OK or a
- * negative RAD_E_*; never allocates or synchronizes. npw: column tiles per wave (1, 2, 4). */
+/* Dense launch (codebook mad: ktqi_nt_mad_int.hip / ktqi_nt_mad_frac.hip; codebook cub: ktqi_nt_cub.hip).
+ * Returns RAD_OK or a negative RAD_E_*; never allocates or synchronizes. npw: column tiles per wave (1, 2, 4). */
 int ktqi_launch_nt_mad(const KtqiGemm* a, int npw, void* stream);
+int ktqi_launch_nt_cub(const KtqiGemm* a, int npw, void* stream);
 
 /* The byte-sum GEMV (ktqi_mad.hip.h; mad, act a8g128, 1 .. 8 rows): the rows quantised into g.xr, per matrix (2 for a
  * stacked gate_up) and row ktqi_mad_row_bytes(K): xb int32 [K], sa f32 [K / 128], bias int32 [K / 128][2] (256-B
@@ -85,8 +111,10 @@ static inline int64_t ktqi_mad_row_bytes(int64_t K) { return KTQI_MAD_ROW_BYTES(
 int ktqi_launch_mad_gemv(const KtqiGemm* a, int npw, void* stream);
 void ktqi_nt_freed(const void* base, int64_t bytes);
 int64_t ktqi_t2_chunk_bytes(void);
-int ktqi_t2_group_for(int nmb, int K);
+int ktqi_t2_group_for(int nmb, int K, int bm);
+int ktqi_t2_bm_for(int64_t T, int N, int K);
 int ktqi_f16_bm128_on(void);
+int ktqi_alds_min_rows(void);
 
 #ifdef __cplusplus
 }  /* extern "C" */

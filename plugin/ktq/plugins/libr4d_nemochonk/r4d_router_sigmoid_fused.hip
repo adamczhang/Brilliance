@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
 // Modified for Brilliance on Windows (64-bit row offsets, RAD_E_DEVICE, bounds checks).
 // Derived from StillDeadcode/radiance kernels/libr4d/r4d_moe.hip, r4d_moe_sort.h, and r4d_ds41_elem.hip.
 // r4d_router_sigmoid_fused.hip: Level-2 chained fused sigmoid router for NemoChonk (gfx12xx).
@@ -33,7 +34,6 @@ constexpr uint32_t  kScatterCh    = 256;   /* M <= 8, top_k <= 32 -> 7.1 KiB LDS
 constexpr uint32_t  kScatterTiny  = 160;   /* M <= 5, top_k <= 32 -> 2.6 KiB LDS */
 constexpr long long kRgMaxM       = 64;
 constexpr int       kRgKU         = 8;
-constexpr int       kFlatTileTarget = 128;
 
 #define NEMO_ROUTER_CHK() do {                                                      \
     hipError_t e_ = hipGetLastError();                                              \
@@ -323,8 +323,11 @@ void router_sigmoid_gemm_topk_scatter_kernel(
 
     const int      SK  = (int)g.sk;
     const uint32_t nti = g.tpb;
-    const uint32_t nt0 = blockIdx.x * g.tpb;
-    const int      m0  = (int)(blockIdx.y * 16u);
+    const uint32_t lin = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const uint32_t by  = lin / g.nrb;
+    const uint32_t bx  = lin - by * g.nrb;
+    const uint32_t nt0 = bx * g.tpb;
+    const int      m0  = (int)(by * 16u);
 
     const uint32_t items = nti * (uint32_t)SK;
     for (uint32_t it = wave; it < items; it += NW) {
@@ -354,7 +357,7 @@ void router_sigmoid_gemm_topk_scatter_kernel(
     if (tid == 0)
         s_arrived = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
     lds_barrier();
-    if (s_arrived + 1u == gridDim.x * gridDim.y) {
+    if (s_arrived + 1u == gridDim.x) {
         if (tid == 0) __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 
@@ -765,17 +768,6 @@ void router_sigmoid_topk_scatter_kernel(
     if constexpr (CH::on) r4d_chain_done();
 }
 
-inline int pick_sk_flat(long long n_tiles, long long K) {
-    static const int ladder[] = { 1, 2, 4, 5, 8, 10, 16, 20 };
-    int best = 1;
-    for (int s : ladder) {
-        if ((K % ((long long)s * 16LL)) != 0) continue;
-        best = s;
-        if (n_tiles > 0 && n_tiles * s >= (long long)kFlatTileTarget) return s;
-    }
-    return best;
-}
-
 constexpr uint32_t kSrgCtrStride = 16;
 constexpr uint32_t kSrgCtrSlots  = 4096;
 
@@ -936,7 +928,9 @@ extern "C" int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, R
     g.sk          = (uint32_t)sk;
     g.tpb         = (uint32_t)tpb;
     g.nrb         = (uint32_t)nrb;
-    const dim3 grid((unsigned)nrb, (unsigned)((M + 15) / 16));
+    const long long gtot = nrb * ((M + 15) / 16);
+    if (gtot < 1 || gtot > 0x7FFFFFFFLL) return R4D_NO(RAD_E_SHAPE);
+    const dim3 grid((uint32_t)gtot);
 
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     int emit_rc = RAD_OK;
@@ -1045,7 +1039,7 @@ extern "C" int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, R
     }
 
     const bool ch_wmma = chain && (router_chain_unbounded() ||
-                                   ((unsigned)grid.x * (unsigned)grid.y * nw <= 384u));
+                                   ((unsigned)grid.x * nw <= 384u));
 #define NEMO_SRG_E(OWN, NWV, WF, CH_)                                                           \
     emit_rc = R4D_EMIT(stream, (router_sigmoid_gemm_topk_scatter_kernel<OWN, NWV, WF, CH_>),    \
                        grid, dim3((NWV) * kWave), lds,                                          \

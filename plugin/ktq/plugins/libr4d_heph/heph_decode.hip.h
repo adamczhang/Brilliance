@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // SPDX-FileCopyrightText: Copyright 2026 Hero422
+// Modified for Brilliance on Windows (LLP64: `long` is int64_t).
 /* heph_decode.hip.h -- device helpers of the HEPH expert kernels: loads of the record, the activation arithmetic (as libr4d_nemochonk's r4d_moe_mxfp4_decode.hip, so an expert's outputs do not depend on
  * how its weights are stored) and the division of a step's work over the waves. */
 #pragma once
@@ -24,6 +25,13 @@ typedef unsigned hu3 __attribute__((ext_vector_type(3)));
 typedef unsigned hu4 __attribute__((ext_vector_type(4)));
 typedef float    hf2 __attribute__((ext_vector_type(2)));
 
+/* A kernel's code starts at a multiple of n bytes. The same machine code of `up` for few rows took 2 to 5 % longer at one token when it lay across a 64 KB boundary (same bytes at another address, seen over some 400 builds):
+ * the launch then waits for a second page of code on its way. With n >= the kernel's size, 64 KB a multiple of n, it never does. Device only: the host's stubs need no place of their own. */
+#if defined(__HIP_DEVICE_COMPILE__)
+#define HEPH_CODE_AT(n) __attribute__((aligned(n)))
+#else
+#define HEPH_CODE_AT(n)
+#endif
 /* ---- values every lane of a wave shares */
 __device__ __forceinline__ int uni(int v) { return __builtin_amdgcn_readfirstlane(v); }
 __device__ __forceinline__ const uint8_t* uni(const uint8_t* p) { const uint64_t v = (uint64_t)p; return (const uint8_t*)((uint64_t)(uint32_t)uni((int)(v >> 32)) << 32 | (uint32_t)uni((int)v)); }
@@ -52,15 +60,22 @@ __device__ __forceinline__ void read_ahead(const int32_t* off, const HephMeta& m
 
 /* ---- the record */
 template <int R4> struct Block { uint32_t v[Rate<R4>::W]; };
-template <int R4> __device__ __forceinline__ void load_block(const uint8_t* p, Block<R4>& r, int odd) {
+/* ONCE: no later pass of this launch reads these bytes again. The load carries the non-temporal hint, so that its line is the first to leave L2 and not one of outputs that is half written or of activations that other waves
+ * still read. A hint only. Not for exponents: a line of theirs serves several turns. A macro, because a template argument would drop the pointer type's own alignment. */
+#if defined(__HIP_DEVICE_COMPILE__)
+#define HEPH_LOAD(once, p) ((once) ? __builtin_nontemporal_load(p) : *(p))
+#else
+#define HEPH_LOAD(once, p) (*(p))
+#endif
+template <int R4, bool ONCE = false> __device__ __forceinline__ void load_block(const uint8_t* p, Block<R4>& r, int odd) {
     constexpr int W = Rate<R4>::W;
     typedef hu4 a4 __attribute__((aligned(4))); typedef hu2 a2 __attribute__((aligned(4))); typedef hu3 a3 __attribute__((aligned(4)));
-    const a4 q = *(HEPH_G(a4))p;
+    const a4 q = HEPH_LOAD(ONCE, (HEPH_G(a4))p);
     r.v[0] = q[0]; r.v[1] = q[1]; r.v[2] = q[2]; r.v[3] = q[3];
-    if constexpr (W == 5) r.v[4] = *(HEPH_G(uint32_t))(p + 16);
-    if constexpr (W == 6) { const a2 t = *(HEPH_G(a2))(p + 16); r.v[4] = t[0]; r.v[5] = t[1]; }
-    if constexpr (W == 7) { const a3 t = *(HEPH_G(a3))(p + 16); r.v[4] = t[0]; r.v[5] = t[1]; r.v[6] = t[2]; }
-    if constexpr (W == 8) { const a4 t = *(HEPH_G(a4))(p + 16); r.v[4] = t[0]; r.v[5] = t[1]; r.v[6] = t[2]; r.v[7] = t[3]; }
+    if constexpr (W == 5) r.v[4] = HEPH_LOAD(ONCE, (HEPH_G(uint32_t))(p + 16));
+    if constexpr (W == 6) { const a2 t = HEPH_LOAD(ONCE, (HEPH_G(a2))(p + 16)); r.v[4] = t[0]; r.v[5] = t[1]; }
+    if constexpr (W == 7) { const a3 t = HEPH_LOAD(ONCE, (HEPH_G(a3))(p + 16)); r.v[4] = t[0]; r.v[5] = t[1]; r.v[6] = t[2]; }
+    if constexpr (W == 8) { const a4 t = HEPH_LOAD(ONCE, (HEPH_G(a4))(p + 16)); r.v[4] = t[0]; r.v[5] = t[1]; r.v[6] = t[2]; r.v[7] = t[3]; }
     ends<R4>(r.v, odd);
 }
 /* The tail of the row before on the ring, from the lane that holds it. The rings of RING rows lie X lanes a row: X = 4, rings of four over 16 lanes; X = 1, rings of four or two over 4 or 2 lanes. */
@@ -187,5 +202,24 @@ template <int... R> struct Rates {
     template <class F> __device__ __forceinline__ static void with(int r4, F&& f) { if constexpr (sizeof...(R) == 1) (f(Int<R>{}), ...); else ((r4 == R ? (f(Int<R>{}), 0) : 0), ...); }
 };
 __device__ __forceinline__ void lds_fence() { asm volatile("" ::: "memory"); }
+
+template <int R4> struct UpSet { Block<R4> r[3]; uint32_t e[2]; };
+template <int R4> struct Column { Block<R4> r; uint32_t e, f; };
+
+template <int X> __device__ __forceinline__ float merge(bool hi, float u, float v) {
+    const float a = hi ? v : u, b = hi ? u : v;
+    return a + __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, b), 0x160 | X, 0xF, 0xF, true));
+}
+
+template <class RATES> constexpr int share_above() { return RATES::has(8) || RATES::has(9) || RATES::has(10) || RATES::has(12) ? 32 : 20; }
+template <class RATES> constexpr bool once_from_9() { return !(RATES::has(13) || RATES::has(15)); }
+template <class RATES> inline bool serves(const HephMeta& m) { for (int b = 0; b < m.runs; ++b) if (!RATES::has(m.r4[b])) return false; return RATES::B > 1 || m.runs == 1; }
+
+inline int heph_env_int(const char* name, int dflt) { const char* e = getenv(name); return e && *e ? atoi(e) : dflt; }
+inline int heph_decode_groups(int most, bool* chain) {
+    static const int unbounded = heph_env_int("RADIANCE_CHAIN_UNBOUNDED", 1);
+    if (*chain && !unbounded) *chain = most <= 48;
+    return most;
+}
 
 }  // namespace

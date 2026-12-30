@@ -8,16 +8,19 @@
 #include "WebView2.h"
 #endif
 
+#include <algorithm>
+#include <iterator>
 #include <utility>
 
 namespace app {
 namespace {
 std::wstring recovery(const fs::path& root) {
-    return L"Windows 11's WebView2 is missing or disabled. Microsoft Edge WebView2 Runtime is required.\n\n"
-           L"Install Microsoft's Evergreen Standalone Installer (x64), then reopen Brilliance Desktop.exe:\n"
+    return L"Brilliance Desktop could not find a usable Microsoft Edge WebView2 Runtime.\n\n"
+           L"Run Microsoft's Evergreen Standalone Installer (x64), then reopen Brilliance Desktop.exe.\n"
            L"https://developer.microsoft.com/microsoft-edge/webview2/#download-section\n\n"
-           L"For a private runtime, extract Microsoft's Windows x64 Fixed Version WebView2 Runtime "
-           L"into the folder below. Put msedgewebview2.exe directly inside it, then reopen Brilliance Desktop.exe.\n\n" +
+           L"For a private runtime, extract the entire Windows x64 Fixed Version package from the same page. "
+           L"Keep its subfolders intact, with msedgewebview2.exe directly in the folder below. "
+           L"Then reopen Brilliance Desktop.exe.\n\n" +
            (root / L"WebView2Runtime").wstring();
 }
 }
@@ -55,12 +58,65 @@ std::wstring version(decltype(&GetAvailableCoreWebView2BrowserVersionString) pro
     const HRESULT result = probe(folder, &value);
     const std::wstring detected = SUCCEEDED(result) && value ? value : L"";
     CoTaskMemFree(value);
+    // The loader can report a browser preview channel (e.g. "... canary").
+    // Apply the same checks to Evergreen and both Fixed Version locations.
+    if (detected == L"0.0.0.0" || detected.find_first_not_of(L"0123456789.") != std::wstring::npos) return {};
     return detected;
 }
 
 void open_external(PWSTR uri) {
     if (uri && std::wstring_view(uri).starts_with(L"https://")) {
         ShellExecuteW(nullptr, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL);
+    }
+}
+
+// Keep editing, clipboard, selection and save commands; drop browser chrome.
+constexpr const wchar_t* AllowedContextItems[] = {
+    L"undo", L"redo", L"cut", L"copy", L"paste", L"selectAll",
+    L"spellCheck", L"saveAs", L"copyLink", L"copyImage", L"copyImageLink"
+};
+
+bool allowed_context_item(ICoreWebView2ContextMenuItem* item) {
+    LPWSTR name = nullptr;
+    if (FAILED(item->get_Name(&name)) || !name) return false;
+    const std::wstring_view value(name);
+    const bool allowed = std::any_of(std::begin(AllowedContextItems), std::end(AllowedContextItems),
+                                     [value](const wchar_t* candidate) { return value == candidate; });
+    CoTaskMemFree(name);
+    return allowed;
+}
+
+void filter_context_items(ICoreWebView2ContextMenuItemCollection* items) {
+    UINT count = 0;
+    if (FAILED(items->get_Count(&count))) return;
+    for (UINT index = count; index > 0; --index) {
+        ComPtr<ICoreWebView2ContextMenuItem> item;
+        if (FAILED(items->GetValueAtIndex(index - 1, &item))) continue;
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND kind{};
+        if (FAILED(item->get_Kind(&kind))) continue;
+        if (kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR) continue;
+        bool keep = allowed_context_item(item.Get());
+        if (keep && kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU) {
+            ComPtr<ICoreWebView2ContextMenuItemCollection> children;
+            if (SUCCEEDED(item->get_Children(&children)) && children) {
+                filter_context_items(children.Get());
+                UINT child_count = 0;
+                if (SUCCEEDED(children->get_Count(&child_count)) && child_count == 0) keep = false;
+            }
+        }
+        if (!keep) items->RemoveValueAtIndex(index - 1);
+    }
+    // Remove leading, trailing and consecutive separators left behind by pruning.
+    if (FAILED(items->get_Count(&count))) return;
+    bool previous_separator = true;
+    for (UINT index = count; index > 0; --index) {
+        ComPtr<ICoreWebView2ContextMenuItem> item;
+        if (FAILED(items->GetValueAtIndex(index - 1, &item))) continue;
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND kind{};
+        if (FAILED(item->get_Kind(&kind))) continue;
+        const bool separator = kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR;
+        if (separator && previous_separator) items->RemoveValueAtIndex(index - 1);
+        previous_separator = separator;
     }
 }
 }
@@ -102,6 +158,7 @@ struct WebView::Impl : std::enable_shared_from_this<WebView::Impl> {
         if (FAILED(code)) return code;
         settings->put_AreHostObjectsAllowed(FALSE);
         settings->put_IsWebMessageEnabled(FALSE);
+        settings->put_IsStatusBarEnabled(FALSE);
 
         const auto prefix = origin + L"/";
         const auto restrict_navigation = Callback<ICoreWebView2NavigationStartingEventHandler>(
@@ -117,6 +174,22 @@ struct WebView::Impl : std::enable_shared_from_this<WebView::Impl> {
         if (FAILED(code)) return code;
         code = page->add_FrameNavigationStarting(restrict_navigation.Get(), &token);
         if (FAILED(code)) return code;
+
+        ComPtr<ICoreWebView2_11> page11;
+        if (SUCCEEDED(page->QueryInterface(IID_PPV_ARGS(&page11)))) {
+            const auto context_menu = Callback<ICoreWebView2ContextMenuRequestedEventHandler>(
+                [](ICoreWebView2*, ICoreWebView2ContextMenuRequestedEventArgs* event) -> HRESULT {
+                    ComPtr<ICoreWebView2ContextMenuItemCollection> items;
+                    if (SUCCEEDED(event->get_MenuItems(&items)) && items) {
+                        filter_context_items(items.Get());
+                        UINT count = 0;
+                        if (SUCCEEDED(items->get_Count(&count))) event->put_Handled(count == 0);
+                    }
+                    return S_OK;
+                });
+            code = page11->add_ContextMenuRequested(context_menu.Get(), &token);
+            if (FAILED(code)) return code;
+        }
 
         const auto new_window = Callback<ICoreWebView2NewWindowRequestedEventHandler>(
             [](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* event) -> HRESULT {
@@ -201,8 +274,7 @@ WebView::WebView(const Package& package, bool simulate_missing) : impl_(std::mak
     if (!probe || !impl_->create) throw Error{L"The packaged WebView2Loader.dll is incompatible."};
 
     auto installed = simulate_missing ? L"" : version(probe, nullptr);
-    // A browser preview channel can be returned with a suffix such as "canary".
-    if (!installed.empty() && installed.find(L' ') == std::wstring::npos) {
+    if (!installed.empty()) {
         impl_->detected = L"evergreen " + installed;
         return;
     }

@@ -127,6 +127,7 @@ struct WideRead {
     NormQuant  norm{};
     ActQ       out_act{};
     rad_buf    S = 0, rd = 0;
+    int64_t    n_embd = 0;
     bool       write_x = true;
 
     /* Declare only the port weights (allows a preceding WideWrite to fuse this read). */
@@ -155,6 +156,7 @@ struct WideRead {
         S = streams;
         rd = scratch;
         out_act = out;
+        n_embd = g.n_embd;
         write_x = want_x;
         op_read = 0;
         op_fused_i8 = 0;
@@ -209,15 +211,23 @@ struct WideRead {
         if (!op_read) return RAD_E_INVAL;
         return norm.declare(b, g, gain, rd, out, g.n_embd);
     }
-    void step(RadCtx* c, int64_t T, bool lane1_ov = false) const {
+    void step_slice(RadCtx* c, int64_t T, int64_t r0, int64_t rn) const {
         if (op_fused_i8) {
-            RAD_ISSUE_N(c, op_fused_i8, T, brows(S, T), RAD_W(logit), RAD_W(gain),
-                        brows(out_act.q8, T), brows(out_act.s8, T),
-                        (write_x && out_act.x) ? brows(out_act.x, T) : RAD_NONE);
+            RAD_ISSUE_N(c, op_fused_i8, rn,
+                        brow_slice(S, r0, rn, cfg.streams * n_embd),
+                        RAD_W(logit), RAD_W(gain),
+                        brow_slice(out_act.q8, r0, rn, n_embd),
+                        brow_slice(out_act.s8, r0, rn, n_embd / out_act.g8),
+                        (write_x && out_act.x) ? brow_slice(out_act.x, r0, rn, n_embd) : RAD_NONE);
             return;
         }
-        RAD_ISSUE_N(c, op_read, T, brows(S, T), RAD_W(logit), brows(rd, T));
-        norm.step(c, T);
+        RAD_ISSUE_N(c, op_read, rn, brow_slice(S, r0, rn, cfg.streams * n_embd),
+                    RAD_W(logit), brow_slice(rd, r0, rn, n_embd));
+        norm.step(c, T, r0, rn);
+    }
+    void step(RadCtx* c, int64_t T, bool lane1_ov = false) const {
+        (void)lane1_ov;
+        step_slice(c, T, 0, T);
     }
 };
 
@@ -227,13 +237,16 @@ struct WideRead2 {
     rad_buf    S = 0;
     rad_weight r1 = 0, w1 = 0, r2 = 0, w2 = 0;
     ActQ       out1{}, out2{};
+    int64_t    n_embd = 0, streams = 0;
     bool       write_x1 = true, write_x2 = true;
 
-    int declare(RadBuilder* b, const Geom& g, const WideResid::Config& c, rad_buf streams,
+    int declare(RadBuilder* b, const Geom& g, const WideResid::Config& c, rad_buf streams_buf,
                 const WideRead& a, const WideRead& r, const ActQ& oa, const ActQ& or_,
                 bool want_x1 = true, bool want_x2 = true) {
         op = 0;
-        S = streams;
+        S = streams_buf;
+        n_embd = g.n_embd;
+        streams = c.streams;
         r1 = a.logit; w1 = a.gain;
         r2 = r.logit; w2 = r.gain;
         out1 = oa; out2 = or_;
@@ -288,19 +301,26 @@ struct WideRead2 {
         }
         return RAD_OK;
     }
+    void step_slice(RadCtx* c, int64_t /*T*/, int64_t r0, int64_t rn) const {
+        RAD_ISSUE_N(c, op, rn, brow_slice(S, r0, rn, streams * n_embd),
+                    RAD_W(r1), RAD_W(w1), RAD_W(r2), RAD_W(w2),
+                    brow_slice(out1.q8, r0, rn, n_embd),
+                    brow_slice(out1.s8, r0, rn, n_embd / out1.g8),
+                    write_x1 ? brow_slice(out1.x, r0, rn, n_embd) : RAD_NONE,
+                    brow_slice(out2.q8, r0, rn, n_embd),
+                    brow_slice(out2.s8, r0, rn, n_embd / out2.g8),
+                    write_x2 ? brow_slice(out2.x, r0, rn, n_embd) : RAD_NONE);
+    }
     void step(RadCtx* c, int64_t T, bool lane1_ov = false) const {
-        RAD_ISSUE_N(c, op, T, brows(S, T), RAD_W(r1), RAD_W(w1), RAD_W(r2), RAD_W(w2),
-                    brows(out1.q8, T), brows(out1.s8, T),
-                    write_x1 ? brows(out1.x, T) : RAD_NONE,
-                    brows(out2.q8, T), brows(out2.s8, T),
-                    write_x2 ? brows(out2.x, T) : RAD_NONE);
+        (void)lane1_ov;
+        step_slice(c, T, 0, T);
     }
 };
 
 /* Write port with retention: S_k = gamma_k S_k + beta_k U, U = u (+ u2).
  * When `fuse_ar` is true at TP2, `branch` is this rank's partial sum and `branch2` (optional) is
  * either replicated (`reduce_u2 = false`) or partial (`reduce_u2 = true`). Standalone `ar_wres_write`
- * adds partial `u2` locally before the all-reduce (stock v2.11.0 semantics), while fused
+ * adds partial `u2` locally before the all-reduce (stock semantics), while fused
  * `ar_wres_write_read*` and `ar_wres_write_readout_rmsnorm` handle both modes via `reduce_u2`. */
 struct WideWrite {
     struct Src {
@@ -490,7 +510,7 @@ struct WideWrite {
                 }
             }
         }
-        /* Stock v2.11.0 exact-wire TP2 prefill AR + wide-residual write + 1/2-port read + FWHT128
+        /* Stock exact-wire TP2 prefill AR + wide-residual write + 1/2-port read + FWHT128
          * + i8g (lossless ARC2 coded P2P + non-temporal S streaming). Sums u + u2 locally before
          * all-reduce, so u2 is eligible only when both branches need reduction (!u2 || red_u2). */
         if (fuse_ar && g.world == 2 && g.wire_exact != 0 && WideResid::n_ok(g.n_embd) &&
@@ -738,111 +758,113 @@ struct WideWrite {
         else                   op = rw(b, op, { u, S }, { S });
         return op ? RAD_OK : RAD_E_INVAL;
     }
-    void step(RadCtx* c, int64_t T, bool lane1_ov = false) const {
-        if (op_ar_write_read && T <= ar_write_max_rows) {
+    void step_slice(RadCtx* c, int64_t /*T*/, int64_t r0, int64_t rn, bool lane1_ov = false) const {
+        const int64_t s_pitch = cfg.streams * n_embd;
+        const RadOperand opd_u = brow_slice(u, r0, rn, n_embd);
+        const RadOperand opd_u2 = u2 ? brow_slice(u2, r0, rn, n_embd) : RAD_NONE;
+        const RadOperand opd_S = brow_slice(S, r0, rn, s_pitch);
+        auto opd_o1_q8 = [&]() { return brow_slice(nr.out1.q8, r0, rn, n_embd); };
+        auto opd_o1_s8 = [&]() { return brow_slice(nr.out1.s8, r0, rn, n_embd / nr.out1.g8); };
+        auto opd_o1_x  = [&]() {
+            return (nr.want_x1 && nr.out1.x) ? brow_slice(nr.out1.x, r0, rn, n_embd) : RAD_NONE;
+        };
+        auto opd_o2_q8 = [&]() { return brow_slice(nr.out2.q8, r0, rn, n_embd); };
+        auto opd_o2_s8 = [&]() { return brow_slice(nr.out2.s8, r0, rn, n_embd / nr.out2.g8); };
+        auto opd_o2_x  = [&]() {
+            return (nr.want_x2 && nr.out2.x) ? brow_slice(nr.out2.x, r0, rn, n_embd) : RAD_NONE;
+        };
+        if (op_ar_write_read && rn <= ar_write_max_rows) {
             if (nr.ports == 3) {
-                RAD_ISSUE_N(c, op_ar_write_read, T, brows(u, T), u2 ? brows(u2, T) : RAD_NONE,
-                            RAD_W(wl), RAD_W(rl), brows(S, T),
-                            RAD_W(nr.r1), RAD_W(nr.w1), brows(nr.readout_y, T));
+                RAD_ISSUE_N(c, op_ar_write_read, rn, opd_u, opd_u2,
+                            RAD_W(wl), RAD_W(rl), opd_S,
+                            RAD_W(nr.r1), RAD_W(nr.w1), brow_slice(nr.readout_y, r0, rn, n_embd));
             } else if (nr.ports == 2) {
-                RAD_ISSUE_N(c, op_ar_write_read, T, brows(u, T), u2 ? brows(u2, T) : RAD_NONE,
-                            RAD_W(wl), RAD_W(rl), brows(S, T),
+                RAD_ISSUE_N(c, op_ar_write_read, rn, opd_u, opd_u2,
+                            RAD_W(wl), RAD_W(rl), opd_S,
                             RAD_W(nr.r1), RAD_W(nr.w1), RAD_W(nr.r2), RAD_W(nr.w2),
-                            brows(nr.out1.q8, T), brows(nr.out1.s8, T),
-                            (nr.want_x1 && nr.out1.x) ? brows(nr.out1.x, T) : RAD_NONE,
-                            brows(nr.out2.q8, T), brows(nr.out2.s8, T),
-                            (nr.want_x2 && nr.out2.x) ? brows(nr.out2.x, T) : RAD_NONE);
+                            opd_o1_q8(), opd_o1_s8(), opd_o1_x(),
+                            opd_o2_q8(), opd_o2_s8(), opd_o2_x());
             } else {
-                RAD_ISSUE_N(c, op_ar_write_read, T, brows(u, T), u2 ? brows(u2, T) : RAD_NONE,
-                            RAD_W(wl), RAD_W(rl), brows(S, T),
+                RAD_ISSUE_N(c, op_ar_write_read, rn, opd_u, opd_u2,
+                            RAD_W(wl), RAD_W(rl), opd_S,
                             RAD_W(nr.r1), RAD_W(nr.w1),
-                            brows(nr.out1.q8, T), brows(nr.out1.s8, T),
-                            (nr.want_x1 && nr.out1.x) ? brows(nr.out1.x, T) : RAD_NONE);
+                            opd_o1_q8(), opd_o1_s8(), opd_o1_x());
             }
             return;
         }
-        if (op_ar_write_read_wht6_pf && T >= wht6_pf_min_rows) {
+        if (op_ar_write_read_wht6_pf && rn >= wht6_pf_min_rows) {
             const rad_op wht_h = (lane1_ov && op_ar_write_read_wht6_ov)
                                      ? op_ar_write_read_wht6_ov
                                      : op_ar_write_read_wht6_pf;
             if (nr.ports == 3) {
-                RAD_ISSUE_N(c, wht_h, T, brows(u, T),
-                            u2 ? brows(u2, T) : RAD_NONE,
-                            RAD_W(wl), RAD_W(rl), brows(S, T),
-                            RAD_W(nr.r1), RAD_W(nr.w1), brows(nr.readout_y, T));
+                RAD_ISSUE_N(c, wht_h, rn, opd_u, opd_u2,
+                            RAD_W(wl), RAD_W(rl), opd_S,
+                            RAD_W(nr.r1), RAD_W(nr.w1), brow_slice(nr.readout_y, r0, rn, n_embd));
             } else if (nr.ports == 2) {
-                RAD_ISSUE_N(c, wht_h, T, brows(u, T),
-                            u2 ? brows(u2, T) : RAD_NONE,
-                            RAD_W(wl), RAD_W(rl), brows(S, T),
+                RAD_ISSUE_N(c, wht_h, rn, opd_u, opd_u2,
+                            RAD_W(wl), RAD_W(rl), opd_S,
                             RAD_W(nr.r1), RAD_W(nr.w1), RAD_W(nr.r2), RAD_W(nr.w2),
-                            brows(nr.out1.q8, T), brows(nr.out1.s8, T),
-                            (nr.want_x1 && nr.out1.x) ? brows(nr.out1.x, T) : RAD_NONE,
-                            brows(nr.out2.q8, T), brows(nr.out2.s8, T),
-                            (nr.want_x2 && nr.out2.x) ? brows(nr.out2.x, T) : RAD_NONE);
+                            opd_o1_q8(), opd_o1_s8(), opd_o1_x(),
+                            opd_o2_q8(), opd_o2_s8(), opd_o2_x());
             } else {
-                RAD_ISSUE_N(c, wht_h, T, brows(u, T),
-                            u2 ? brows(u2, T) : RAD_NONE,
-                            RAD_W(wl), RAD_W(rl), brows(S, T),
+                RAD_ISSUE_N(c, wht_h, rn, opd_u, opd_u2,
+                            RAD_W(wl), RAD_W(rl), opd_S,
                             RAD_W(nr.r1), RAD_W(nr.w1),
-                            brows(nr.out1.q8, T), brows(nr.out1.s8, T),
-                            (nr.want_x1 && nr.out1.x) ? brows(nr.out1.x, T) : RAD_NONE);
+                            opd_o1_q8(), opd_o1_s8(), opd_o1_x());
             }
             return;
         }
-        if (op_ar_write_read_pf && T > ar_write_max_rows) {
-            RAD_ISSUE_N(c, op_ar_write_read_pf, T,
-                        brows(u, T), u2 ? brows(u2, T) : RAD_NONE,
-                        RAD_W(wl), RAD_W(rl), brows(S, T),
+        if (op_ar_write_read_pf && rn > ar_write_max_rows) {
+            RAD_ISSUE_N(c, op_ar_write_read_pf, rn,
+                        opd_u, opd_u2,
+                        RAD_W(wl), RAD_W(rl), opd_S,
                         RAD_W(nr.r1), RAD_W(nr.w1),
-                        brows(nr.out1.q8, T), brows(nr.out1.s8, T),
-                        (nr.want_x1 && nr.out1.x) ? brows(nr.out1.x, T) : RAD_NONE,
+                        opd_o1_q8(), opd_o1_s8(), opd_o1_x(),
                         nr.ports == 2 ? RAD_W(nr.r2) : RAD_NONE,
                         nr.ports == 2 ? RAD_W(nr.w2) : RAD_NONE,
-                        nr.ports == 2 ? brows(nr.out2.q8, T) : RAD_NONE,
-                        nr.ports == 2 ? brows(nr.out2.s8, T) : RAD_NONE,
-                        (nr.ports == 2 && nr.want_x2 && nr.out2.x) ? brows(nr.out2.x, T) : RAD_NONE);
+                        nr.ports == 2 ? opd_o2_q8() : RAD_NONE,
+                        nr.ports == 2 ? opd_o2_s8() : RAD_NONE,
+                        nr.ports == 2 ? opd_o2_x() : RAD_NONE);
             return;
         }
-        if (op_ar_write && T <= ar_write_max_rows) {
-            RAD_ISSUE_N(c, op_ar_write, T, brows(u, T), u2 ? brows(u2, T) : RAD_NONE,
-                        RAD_W(wl), RAD_W(rl), brows(S, T));
+        if (op_ar_write && rn <= ar_write_max_rows) {
+            RAD_ISSUE_N(c, op_ar_write, rn, opd_u, opd_u2, RAD_W(wl), RAD_W(rl), opd_S);
             return;
         }
-        if (op_ar_write_pf && T > ar_write_max_rows) {
-            RAD_ISSUE_N(c, op_ar_write_pf, T, brows(u, T), u2 ? brows(u2, T) : RAD_NONE,
-                        RAD_W(wl), RAD_W(rl), brows(S, T));
+        if (op_ar_write_pf && rn > ar_write_max_rows) {
+            RAD_ISSUE_N(c, op_ar_write_pf, rn, opd_u, opd_u2, RAD_W(wl), RAD_W(rl), opd_S);
             return;
         }
         if (op_pre_add_u2)
-            RAD_ISSUE_N(c, op_pre_add_u2, T, brows(u, T), brows(u2, T), brows(u, T));
+            RAD_ISSUE_N(c, op_pre_add_u2, rn, opd_u, opd_u2, opd_u);
         if (op_ar_fallback) {
             const rad_op ar_op = (lane1_ov && op_ar_fallback_ov) ? op_ar_fallback_ov : op_ar_fallback;
-            RAD_ISSUE_N(c, ar_op, T * n_embd, brows(u, T), RAD_NONE);
+            RAD_ISSUE_N(c, ar_op, rn * n_embd, opd_u, RAD_NONE);
         }
-        const RadOperand u2_opd = (u2 && !op_pre_add_u2) ? brows(u2, T) : RAD_NONE;
+        const RadOperand u2_opd = (u2 && !op_pre_add_u2) ? opd_u2 : RAD_NONE;
         if (op_write_read) {
             if (nr.ports == 3) {
-                RAD_ISSUE_N(c, op_write_read, T, brows(u, T), u2_opd,
-                            RAD_W(wl), RAD_W(rl), brows(S, T),
-                            RAD_W(nr.r1), RAD_W(nr.w1), brows(nr.readout_y, T));
+                RAD_ISSUE_N(c, op_write_read, rn, opd_u, u2_opd,
+                            RAD_W(wl), RAD_W(rl), opd_S,
+                            RAD_W(nr.r1), RAD_W(nr.w1), brow_slice(nr.readout_y, r0, rn, n_embd));
             } else if (nr.ports == 2) {
-                RAD_ISSUE_N(c, op_write_read, T, brows(u, T), u2_opd,
-                            RAD_W(wl), RAD_W(rl), brows(S, T),
+                RAD_ISSUE_N(c, op_write_read, rn, opd_u, u2_opd,
+                            RAD_W(wl), RAD_W(rl), opd_S,
                             RAD_W(nr.r1), RAD_W(nr.w1), RAD_W(nr.r2), RAD_W(nr.w2),
-                            brows(nr.out1.q8, T), brows(nr.out1.s8, T),
-                            (nr.want_x1 && nr.out1.x) ? brows(nr.out1.x, T) : RAD_NONE,
-                            brows(nr.out2.q8, T), brows(nr.out2.s8, T),
-                            (nr.want_x2 && nr.out2.x) ? brows(nr.out2.x, T) : RAD_NONE);
+                            opd_o1_q8(), opd_o1_s8(), opd_o1_x(),
+                            opd_o2_q8(), opd_o2_s8(), opd_o2_x());
             } else {
-                RAD_ISSUE_N(c, op_write_read, T, brows(u, T), u2_opd,
-                            RAD_W(wl), RAD_W(rl), brows(S, T),
+                RAD_ISSUE_N(c, op_write_read, rn, opd_u, u2_opd,
+                            RAD_W(wl), RAD_W(rl), opd_S,
                             RAD_W(nr.r1), RAD_W(nr.w1),
-                            brows(nr.out1.q8, T), brows(nr.out1.s8, T),
-                            (nr.want_x1 && nr.out1.x) ? brows(nr.out1.x, T) : RAD_NONE);
+                            opd_o1_q8(), opd_o1_s8(), opd_o1_x());
             }
             return;
         }
-        RAD_ISSUE_N(c, op, T, brows(u, T), u2_opd, RAD_W(wl), RAD_W(rl), brows(S, T));
+        RAD_ISSUE_N(c, op, rn, opd_u, u2_opd, RAD_W(wl), RAD_W(rl), opd_S);
+    }
+    void step(RadCtx* c, int64_t T, bool lane1_ov = false) const {
+        step_slice(c, T, 0, T, lane1_ov);
     }
 };
 

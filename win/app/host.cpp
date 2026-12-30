@@ -2,13 +2,17 @@
 #include "companion.h"
 #include "webview.h"
 
+#include <dwmapi.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <shellscalingapi.h>
 
 #include <algorithm>
 #include <charconv>
 #include <fstream>
 #include <memory>
+#include <optional>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -22,7 +26,6 @@ constexpr UINT Background = 0x1100;
 constexpr UINT OpenWindow = 0x1110;
 constexpr UINT Quit = 0x1120;
 constexpr UINT_PTR Poll = 1;
-constexpr UINT_PTR NoticeExpiry = 2;
 constexpr WORD SystemApplicationIcon = 32512;
 constexpr WORD SystemArrowCursor = 32512;
 constexpr WORD BrillianceIcon = 101;
@@ -80,6 +83,87 @@ bool test_window_option(const std::wstring& mode, const wchar_t* name) {
 std::wstring test_mode() { return {}; }
 #endif
 
+// Read the top-level "theme" preference without adding a JSON dependency to the host.
+std::wstring saved_theme_value(const fs::path& preferences) {
+    std::error_code error;
+    const auto bytes = fs::file_size(preferences, error);
+    if (error || bytes == 0 || bytes > (1u << 20)) return {};
+    std::ifstream file(preferences, std::ios::binary);
+    if (!file) return {};
+    std::string text(static_cast<size_t>(bytes), '\0');
+    if (!file.read(text.data(), static_cast<std::streamsize>(text.size()))) return {};
+    const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    int depth = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '"') {
+            const size_t begin = ++i;
+            while (i < text.size() && text[i] != '"') {
+                if (text[i] == '\\' && i + 1 < text.size()) ++i;
+                ++i;
+            }
+            if (i >= text.size()) return {};
+            const std::string_view token(text.data() + begin, i - begin);
+            if (depth == 1 && token == "theme") {
+                size_t pos = i + 1;
+                while (pos < text.size() && space(text[pos])) ++pos;
+                if (pos >= text.size() || text[pos] != ':') return {};
+                while (++pos < text.size() && space(text[pos])) {}
+                if (pos >= text.size() || text[pos] != '"') return {};
+                const size_t value_begin = ++pos;
+                while (pos < text.size() && text[pos] != '"') {
+                    if (text[pos] == '\\' && pos + 1 < text.size()) ++pos;
+                    ++pos;
+                }
+                return std::wstring(text.begin() + value_begin, text.begin() + pos);
+            }
+            continue;
+        }
+        if (text[i] == '{' || text[i] == '[') ++depth;
+        else if (text[i] == '}' || text[i] == ']') --depth;
+    }
+    return {};
+}
+
+std::wstring normalize_theme(std::wstring_view value) {
+    if (value == L"light") return L"light";
+    if (value == L"system") return L"system";
+    return L"dark";
+}
+
+bool system_dark_mode() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      0, KEY_READ, &key) != ERROR_SUCCESS) return false;
+    DWORD light = 1, size = sizeof(light), type = 0;
+    const auto result = RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, &type,
+                                         reinterpret_cast<BYTE*>(&light), &size);
+    RegCloseKey(key);
+    return result == ERROR_SUCCESS && type == REG_DWORD && light == 0;
+}
+
+HBRUSH theme_brush(bool dark) {
+    static HBRUSH dark_brush = CreateSolidBrush(RGB(26, 22, 25));
+    static HBRUSH light_brush = CreateSolidBrush(RGB(255, 255, 255));
+    const HBRUSH brush = dark ? dark_brush : light_brush;
+    return brush ? brush : GetSysColorBrush(COLOR_WINDOW);
+}
+
+COLORREF theme_text(bool dark) {
+    return dark ? RGB(247, 238, 242) : RGB(37, 31, 34);
+}
+
+UINT monitor_dpi(HMONITOR monitor) {
+    using Fn = HRESULT(WINAPI*)(HMONITOR, MONITOR_DPI_TYPE, UINT*, UINT*);
+    static Fn probe = []() -> Fn {
+        const auto library = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return library ? reinterpret_cast<Fn>(GetProcAddress(library, "GetDpiForMonitor")) : nullptr;
+    }();
+    UINT x = 0, y = 0;
+    if (probe && SUCCEEDED(probe(monitor, MDT_EFFECTIVE_DPI, &x, &y)) && x) return x;
+    return GetDpiForSystem();
+}
+
 void trace(const Package& package, const std::wstring& mode, const std::wstring& message) {
 #ifdef D4_TEST_HOOKS
     if (!mode.empty()) {
@@ -110,9 +194,11 @@ public:
 
 class Window {
 public:
-    Window(Package package, std::wstring mode, UINT focus_message, std::wstring requested_port)
+    Window(Package package, std::wstring mode, UINT focus_message)
         : package_(std::move(package)), mode_(std::move(mode)), focus_message_(focus_message),
-          taskbar_created_(RegisterWindowMessageW(L"TaskbarCreated")), requested_port_(std::move(requested_port)) {}
+          taskbar_created_(RegisterWindowMessageW(L"TaskbarCreated")),
+          theme_(normalize_theme(saved_theme_value(package_.state() / L"preferences.json"))),
+          effective_theme_(theme_ == L"system" ? system_dark_mode() : theme_ == L"dark") {}
 
     int run(HINSTANCE instance, const std::wstring& instance_class) {
         WNDCLASSW type{};
@@ -121,25 +207,27 @@ public:
         icon_ = LoadIconW(instance, MAKEINTRESOURCEW(BrillianceIcon));
         type.hIcon = icon_ ? icon_ : LoadIconW(nullptr, MAKEINTRESOURCEW(SystemApplicationIcon));
         type.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(SystemArrowCursor));
-        type.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+        type.hbrBackground = theme_brush(effective_theme_);
         type.lpszClassName = instance_class.c_str();
         if (!RegisterClassW(&type)) win_error(L"Could not register the desktop window");
 
         if (mode_ != L"instance") {
             view_ = std::make_unique<WebView>(package_, mode_ == L"missing");
             trace(package_, mode_, L"RUNTIME " + view_->runtime());
-            if (mode_ == L"runtime") return 0;
+            // A private runtime can still be found when the system probe is disabled.
+            if (mode_ == L"runtime" || mode_ == L"missing") return 0;
         }
         HWND window = CreateWindowExW(0, type.lpszClassName, L"Brilliance Desktop",
                           WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, InitialWidthDip, InitialHeightDip,
                           nullptr, nullptr, instance, this);
         if (!window) win_error(L"Could not create the desktop window");
+        apply_theme(theme_);
         place_initial_window();
 
         try {
             if (!SetTimer(window, Poll, 100, nullptr)) win_error(L"Could not monitor the dashboard companion");
             trace(package_, mode_, L"WINDOW " + std::to_wstring(GetCurrentProcessId()));
-            if (mode_ != L"instance") companion_.start(package_, requested_port_);
+            if (mode_ != L"instance") companion_.start(package_, L"0");
         } catch (...) {
             DestroyWindow(window);
             throw;
@@ -154,8 +242,6 @@ public:
         if (result < 0) win_error(L"Could not read desktop window messages");
         return failed_ ? 1 : 0;
     }
-
-    unsigned reopen_port() const { return reopen_ && !failed_ ? port_ : 0; }
 
 private:
     static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -184,7 +270,6 @@ private:
         }
         if (taskbar_created_ && message == taskbar_created_) {
             tray_ = false;
-            finish_notice();
             if (background_) {
                 if (!add_tray()) {
                     // Turn the setting off through the setter, so the saved tray-enabled marker
@@ -219,6 +304,8 @@ private:
             return 0;
         }
         case WM_SIZE:
+            if (wparam == SIZE_RESTORED && IsWindowVisible(window_)) remember_restored_bounds();
+            if (wparam == SIZE_MAXIMIZED) save_bounds();
             if (view_) view_->resize();
             return 0;
         case WM_EXITSIZEMOVE:
@@ -228,12 +315,20 @@ private:
             if (loaded_ && !closing_) view_->focus();
             return 0;
         case WM_DPICHANGED: {
-            if (placing_initial_window_) return 0;
+            // Windows resizes a maximized window itself; applying the suggested restored
+            // rect here would unexpectedly unmaximize it.
+            if (placing_initial_window_ || IsZoomed(window_)) return 0;
             const auto bounds = reinterpret_cast<const RECT*>(lparam);
             SetWindowPos(window_, nullptr, bounds->left, bounds->top, bounds->right - bounds->left,
                          bounds->bottom - bounds->top, SWP_NOZORDER | SWP_NOACTIVATE);
             return 0;
         }
+        case WM_SETTINGCHANGE:
+            if (lparam && _wcsicmp(reinterpret_cast<const wchar_t*>(lparam), L"ImmersiveColorSet") == 0 &&
+                theme_ == L"system") {
+                apply_theme(theme_);
+            }
+            break;
         case WM_PAINT:
             paint();
             return 0;
@@ -241,7 +336,6 @@ private:
             // MessageBoxW runs a nested message loop. Leave companion events
             // queued until the dialog has finished using its owner window.
             if (wparam == Poll && !prompt_open_) poll();
-            if (wparam == NoticeExpiry) finish_notice();
             return 0;
         case WM_CLOSE:
             save_bounds();
@@ -266,19 +360,8 @@ private:
             recover_view(static_cast<WebView::Failure>(wparam));
             return 0;
         case TrayMessage:
-            if (lparam == NIN_BALLOONUSERCLICK && !notice_version_.empty() && !closing_) {
-                const auto url = L"https://github.com/adamczhang/Brilliance/releases/tag/v" + notice_version_;
-                finish_notice();
-#ifdef D4_TEST_HOOKS
-                if (!mode_.empty()) {
-                    trace(package_, mode_, L"RELEASE_NOTES " + url);
-                    return 0;
-                }
-#endif
-                ShellExecuteW(window_, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            }
-            if (lparam == NIN_BALLOONHIDE || lparam == NIN_BALLOONTIMEOUT) finish_notice();
-            if (lparam == WM_LBUTTONDBLCLK) activate();
+            // Single-click restores directly; keep double-click for Shell and fixture compatibility.
+            if (lparam == WM_LBUTTONUP || lparam == WM_LBUTTONDBLCLK) activate();
             if (lparam == WM_RBUTTONUP) tray_menu();
             return 0;
         case WM_DESTROY:
@@ -296,11 +379,31 @@ private:
         const auto dc = BeginPaint(window_, &paint);
         RECT area{};
         GetClientRect(window_, &area);
+        FillRect(dc, &area, theme_brush(effective_theme_));
         SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+        SetTextColor(dc, theme_text(effective_theme_));
         DrawTextW(dc, status_.c_str(), -1, &area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         EndPaint(window_, &paint);
+    }
+
+    void apply_theme(std::wstring_view value) {
+        theme_ = normalize_theme(value);
+        effective_theme_ = theme_ == L"system" ? system_dark_mode() : theme_ == L"dark";
+        // 20 is DWMWA_USE_IMMERSIVE_DARK_MODE (1903+); 19 is its Windows 10 1809 precursor.
+        using Fn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+        const auto library = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (const auto set = library ? reinterpret_cast<Fn>(
+                GetProcAddress(library, "DwmSetWindowAttribute")) : nullptr) {
+            const BOOL dark = effective_theme_ ? TRUE : FALSE;
+            if (FAILED(set(window_, 20, &dark, sizeof(dark)))) set(window_, 19, &dark, sizeof(dark));
+        }
+        if (library) FreeLibrary(library);
+        SetClassLongPtrW(window_, GCLP_HBRBACKGROUND,
+                         reinterpret_cast<LONG_PTR>(theme_brush(effective_theme_)));
+        InvalidateRect(window_, nullptr, TRUE);
+        trace(package_, mode_, L"THEME " + theme_ + (effective_theme_ ? L" dark" : L" light"));
+        update_tray_tooltip();
     }
 
     void activate() {
@@ -319,9 +422,24 @@ private:
         icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         icon.uCallbackMessage = TrayMessage;
         icon.hIcon = icon_ ? icon_ : LoadIconW(nullptr, MAKEINTRESOURCEW(SystemApplicationIcon));
-        wcscpy_s(icon.szTip, L"Brilliance Desktop");
+        wcscpy_s(icon.szTip, tray_tip().c_str());
         tray_ = Shell_NotifyIconW(NIM_ADD, &icon) != FALSE;
         return tray_;
+    }
+
+    std::wstring tray_tip() const {
+        if (failed_ || view_failed_ || quit_failed_) return L"Brilliance Desktop - needs attention";
+        if (closing_) return L"Brilliance Desktop - closing";
+        if (loaded_) return L"Brilliance Desktop - ready (click to open)";
+        return L"Brilliance Desktop - starting";
+    }
+
+    void update_tray_tooltip() {
+        if (!tray_) return;
+        auto icon = tray_data();
+        icon.uFlags = NIF_TIP;
+        wcscpy_s(icon.szTip, tray_tip().c_str());
+        Shell_NotifyIconW(NIM_MODIFY, &icon);
     }
 
     NOTIFYICONDATAW tray_data() {
@@ -339,35 +457,6 @@ private:
         tray_ = false;
     }
 
-    void finish_notice() {
-        KillTimer(window_, NoticeExpiry);
-        notice_version_.clear();
-        if (!background_) remove_tray();
-    }
-
-    bool show_update(std::string_view version) {
-        // Only a version crosses the pipe. Build the release URL here, never
-        // launch an arbitrary URL or command supplied by the update feed.
-        if (closing_ || failed_ || !notice_version_.empty() || version.empty() || version.size() > 64 ||
-            version.front() < '0' || version.front() > '9' ||
-            version.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-")
-                != std::string_view::npos) return false;
-        if (!add_tray()) return false;
-        notice_version_.assign(version.begin(), version.end());
-        auto icon = tray_data();
-        icon.uFlags = NIF_INFO;
-        icon.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME | NIIF_NOSOUND;
-        wcscpy_s(icon.szInfoTitle, L"Brilliance update available");
-        const auto text = L"Brilliance " + notice_version_ + L" is available. Click to read the release notes.";
-        wcscpy_s(icon.szInfo, text.c_str());
-        // Windows may suppress a notification or omit its dismissal callback.
-        if (!SetTimer(window_, NoticeExpiry, 120000, nullptr) || !Shell_NotifyIconW(NIM_MODIFY, &icon)) {
-            finish_notice();
-            return false;
-        }
-        return true;
-    }
-
     void toggle_background() {
         if (closing_) return;
         set_background(!background_);
@@ -377,7 +466,6 @@ private:
         if (enabled == background_) return;
         const auto preference = package_.state() / L"tray-enabled";
         if (!enabled) {
-            finish_notice();
             remove_tray();
             background_ = false;
         } else {
@@ -396,12 +484,32 @@ private:
                       MF_BYCOMMAND | (background_ ? MF_CHECKED : MF_UNCHECKED));
     }
 
-    bool read_saved_bounds(RECT& saved) const {
+    struct SavedBounds {
+        RECT rect{};
+        UINT dpi = 0;  // 0 means legacy bounds in destination-monitor physical pixels.
+        bool maximized = false;
+    };
+
+    std::optional<SavedBounds> read_saved_bounds() const {
         std::ifstream data(package_.state() / L"window-bounds.txt");
-        if (!(data >> saved.left >> saved.top >> saved.right >> saved.bottom)) return false;
-        const auto width = static_cast<long long>(saved.right) - saved.left;
-        const auto height = static_cast<long long>(saved.bottom) - saved.top;
-        return width >= 390 && height >= 520 && width <= 32000 && height <= 32000;
+        SavedBounds saved;
+        if (!(data >> saved.rect.left >> saved.rect.top >> saved.rect.right >> saved.rect.bottom)) {
+            return std::nullopt;
+        }
+        unsigned dpi = 0, maximized = 0;
+        if (data >> dpi) {
+            if (dpi >= USER_DEFAULT_SCREEN_DPI / 2 && dpi <= 5 * USER_DEFAULT_SCREEN_DPI) saved.dpi = dpi;
+            data >> maximized;
+            saved.maximized = maximized != 0;
+        }
+        const long long width = static_cast<long long>(saved.rect.right) - saved.rect.left;
+        const long long height = static_cast<long long>(saved.rect.bottom) - saved.rect.top;
+        const long long dip_width = saved.dpi ? MulDiv(static_cast<int>(width), USER_DEFAULT_SCREEN_DPI, saved.dpi) : width;
+        const long long dip_height = saved.dpi ? MulDiv(static_cast<int>(height), USER_DEFAULT_SCREEN_DPI, saved.dpi) : height;
+        if (dip_width < MinWidthDip || dip_height < MinHeightDip || width > 32000 || height > 32000) {
+            return std::nullopt;
+        }
+        return saved;
     }
 
     bool work_area(HMONITOR monitor, RECT& work) const {
@@ -418,38 +526,62 @@ private:
         return work.right > work.left && work.bottom > work.top;
     }
 
-    void place_initial_window() {
+    void remember_restored_bounds() {
         RECT bounds{};
-        const bool restored = read_saved_bounds(bounds);
-        if (!restored && !GetWindowRect(window_, &bounds)) return;
-        const auto monitor = restored ? MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST) :
-                                        MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
+        if (!GetWindowRect(window_, &bounds)) return;
+        last_restored_ = bounds;
+        const auto dpi = GetDpiForWindow(window_);
+        last_restored_dpi_ = dpi ? dpi : USER_DEFAULT_SCREEN_DPI;
+    }
+
+    void place_initial_window() {
+        const auto saved = read_saved_bounds();
+        RECT bounds{};
+        if (saved) bounds = saved->rect;
+        else if (!GetWindowRect(window_, &bounds)) return;
+        const auto monitor = saved ? MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST) :
+                                     MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
         RECT work{};
         if (!work_area(monitor, work)) return;
         const auto window_dpi = GetDpiForWindow(window_);
         const auto dpi = window_dpi ? window_dpi : USER_DEFAULT_SCREEN_DPI;
-        const LONG width = restored
-            ? std::max<LONG>(bounds.right - bounds.left, MulDiv(MinWidthDip, dpi, USER_DEFAULT_SCREEN_DPI))
-            : MulDiv(InitialWidthDip, dpi, USER_DEFAULT_SCREEN_DPI);
-        const LONG height = restored
-            ? std::max<LONG>(bounds.bottom - bounds.top, MulDiv(MinHeightDip, dpi, USER_DEFAULT_SCREEN_DPI))
-            : MulDiv(InitialHeightDip, dpi, USER_DEFAULT_SCREEN_DPI);
+        const auto destination_dpi = monitor_dpi(monitor);
+        LONG width = MulDiv(InitialWidthDip, dpi, USER_DEFAULT_SCREEN_DPI);
+        LONG height = MulDiv(InitialHeightDip, dpi, USER_DEFAULT_SCREEN_DPI);
+        if (saved) {
+            // Convert the saved monitor's physical size to DIP, then to the destination
+            // monitor's physical pixels, so a high-DPI window does not inflate on a 100% screen.
+            const auto source_dpi = saved->dpi ? saved->dpi : destination_dpi;
+            width = std::max<LONG>(MulDiv(std::max<LONG>(bounds.right - bounds.left, 1),
+                                          destination_dpi, source_dpi),
+                                   MulDiv(MinWidthDip, destination_dpi, USER_DEFAULT_SCREEN_DPI));
+            height = std::max<LONG>(MulDiv(std::max<LONG>(bounds.bottom - bounds.top, 1),
+                                           destination_dpi, source_dpi),
+                                    MulDiv(MinHeightDip, destination_dpi, USER_DEFAULT_SCREEN_DPI));
+        }
         const auto w = std::min(width, work.right - work.left);
         const auto h = std::min(height, work.bottom - work.top);
         // Saved bounds are physical pixels for the destination monitor. Moving
         // there can synchronously send WM_DPICHANGED with a different size.
         placing_initial_window_ = true;
-        SetWindowPos(window_, nullptr, std::clamp(bounds.left, work.left, work.right - w),
-                     std::clamp(bounds.top, work.top, work.bottom - h), w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        const auto left = std::clamp(bounds.left, work.left, work.right - w);
+        const auto top = std::clamp(bounds.top, work.top, work.bottom - h);
+        SetWindowPos(window_, nullptr, left, top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         placing_initial_window_ = false;
+        restore_maximized_ = saved && saved->maximized;
+        last_restored_ = {left, top, left + w, top + h};
+        const auto restored_dpi = GetDpiForWindow(window_);
+        last_restored_dpi_ = restored_dpi ? restored_dpi : destination_dpi;
     }
 
     void save_bounds() {
-        if (!loaded_ || !IsWindowVisible(window_) || IsIconic(window_) || IsZoomed(window_)) return;
-        RECT bounds{};
-        if (!GetWindowRect(window_, &bounds)) return;
+        if (!loaded_ || !IsWindowVisible(window_)) return;
+        const bool maximized = IsZoomed(window_) != FALSE;
+        if (!maximized && !IsIconic(window_)) remember_restored_bounds();
         std::ofstream file(package_.state() / L"window-bounds.txt", std::ios::trunc);
-        file << bounds.left << ' ' << bounds.top << ' ' << bounds.right << ' ' << bounds.bottom << '\n';
+        file << last_restored_.left << ' ' << last_restored_.top << ' '
+             << last_restored_.right << ' ' << last_restored_.bottom << ' '
+             << last_restored_dpi_ << ' ' << (maximized ? 1 : 0) << '\n';
     }
 
     void tray_menu() {
@@ -470,6 +602,7 @@ private:
     void status(std::wstring text) {
         status_ = std::move(text);
         InvalidateRect(window_, nullptr, TRUE);
+        update_tray_tooltip();
     }
 
     void notify(const std::wstring& error) {
@@ -523,6 +656,7 @@ private:
     void fault(const std::wstring& error) {
         if (failed_) return;
         failed_ = true;
+        update_tray_tooltip();
         activate();
         request_quit();
         notify(error);
@@ -539,7 +673,9 @@ private:
         port_ = port;
         trace(package_, mode_, L"READY " + std::to_wstring(port));
         if (closing_) return;
-        if (mode_.empty() || mode_ == L"uat") ShowWindow(window_, SW_SHOWNORMAL);
+        if (mode_.empty() || mode_ == L"uat") {
+            ShowWindow(window_, restore_maximized_ ? SW_MAXIMIZE : SW_SHOWNORMAL);
+        }
         open_view();
     }
 
@@ -557,6 +693,7 @@ private:
                     return;
                 }
                 loaded_ = true;
+                update_tray_tooltip();
                 trace(package_, mode_, L"NAVIGATED");
                 if (mode_ == L"smoke") request_quit();
                 else if (IsWindowVisible(window_)) {
@@ -678,22 +815,13 @@ private:
             else if (message == "DRAIN_FAILED" && closing_) drain_failed();
             else if (message == "BENCHMARK_RUNNING" && closing_) drain_failed(true);
             else if (message == "CONFIRM_DOWNLOAD_CANCEL" && closing_) confirm_download_quit();
+            else if (message.starts_with("THEME ")) {
+                const auto mode = std::string_view(message).substr(6);
+                apply_theme(std::wstring(mode.begin(), mode.end()));
+            }
             else if (message.starts_with("TRAY 1 ") || message.starts_with("TRAY 0 ")) {
                 if (!closing_) set_background(message[5] == '1', false);
                 companion_.send("TRAY_RESULT " + message.substr(7) + (background_ ? " 1\n" : " 0\n"));
-            }
-            else if (message.starts_with("UPDATE ")) {
-                const auto split = message.find(' ', 7);
-                if (split == std::string::npos || message.size() - split != 17 ||
-                    message.find_first_not_of("0123456789abcdef", split + 1) != std::string::npos) continue;
-                const bool accepted = show_update(std::string_view(message).substr(7, split - 7));
-                companion_.send("TRAY_RESULT " + message.substr(split + 1) + (accepted ? " 1\n" : " 0\n"));
-            }
-            else if (message == "REOPEN" && ready_ && !failed_) {
-                reopen_ = true;
-                closing_ = true;  // The companion has drained and is now exiting on its own.
-                view_->visible(false);
-                status(L"Reopening Brilliance...");
             }
         }
         if (companion_.exited()) {
@@ -718,15 +846,18 @@ private:
     std::wstring mode_;
     UINT focus_message_;
     UINT taskbar_created_;
-    std::wstring requested_port_;
     unsigned port_ = 0;
     HWND window_ = nullptr;
     std::unique_ptr<WebView> view_;
     Companion companion_;
     ULONGLONG started_ = GetTickCount64();
     std::wstring status_ = L"Starting Brilliance...";
+    std::wstring theme_;
+    bool effective_theme_ = true;
+    bool restore_maximized_ = false;
+    RECT last_restored_{};
+    UINT last_restored_dpi_ = USER_DEFAULT_SCREEN_DPI;
     bool tray_ = false;
-    std::wstring notice_version_;
     HICON icon_ = nullptr;
     bool background_ = false;
     bool ready_ = false;
@@ -735,7 +866,6 @@ private:
     bool prompt_open_ = false;
     bool failed_ = false;
     bool quit_failed_ = false;
-    bool reopen_ = false;
     bool view_failed_ = false;
     bool placing_initial_window_ = false;
     std::vector<ULONGLONG> recoveries_;
@@ -755,12 +885,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
 #endif
         const auto args = arguments();
-        if ((args.size() != 2 && (args.size() != 4 || args[2] != L"--reopen-port"))
-                || args[0] != L"--install-root") {
+        if (args.size() != 2 || args[0] != L"--install-root") {
             throw Error{L"Open Brilliance Desktop.exe at the top of the extracted folder."};
         }
         // The bootstrap resolved the version before it started us. Keep that version pinned for
-        // this session even if an updater changes the junction.
+        // this session even if a later update changes the junction.
         package = {real_directory(args[1]), real_directory(executable_path().parent_path()).parent_path()};
         package.check_path_length();
         std::error_code error;
@@ -776,21 +905,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
         const Apartment apartment;
         int result;
-        unsigned reopen_port;
         {
-            Window window(package, mode, focus_message, args.size() == 4 ? args[3] : L"0");
+            Window window(package, mode, focus_message);
             result = window.run(instance, name);
-            reopen_port = window.reopen_port();
         }
         ReleaseMutex(lock.get());
-        if (reopen_port) {
-            try {
-                launch(package.root / L"Brilliance Desktop.exe", package.root, {L"--reopen-port", std::to_wstring(reopen_port)});
-            } catch (const Error& error) {
-                throw Error{error.message + L"\n\nTo open the updated version, run:\n"
-                            + (package.root / L"Brilliance Desktop.exe").wstring()};
-            }
-        }
         return result;
     } catch (const Error& error) {
         if (!mode.empty()) {

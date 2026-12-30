@@ -1,6 +1,18 @@
 #include "rad_test.h"
 #include "build/rad_build.h"
 #include "r3d_iqr.h"
+#include "r3d_test_target.h"
+
+TEST(r3d_device_tests_require_a_matching_code_object) {
+    CHECK(r3d_test_target("gfx1101:xnack-", "gfx1101"));
+    CHECK(r3d_test_target("gfx1100", "gfx1100,gfx1101"));
+    CHECK(r3d_test_target("gfx1101", "gfx1100,gfx1101"));
+    CHECK(!r3d_test_target("gfx1100", "gfx1101"));
+    CHECK(!r3d_test_target("gfx1101", "gfx1100"));
+    CHECK(!r3d_test_target("gfx11010", "gfx1101"));
+    CHECK(!r3d_test_target("gfx1102", "gfx1102"));
+    CHECK(!r3d_test_target("gfx1201", "gfx1201"));
+}
 
 namespace {
 constexpr int columns = 256, reduction = 384, groups = reduction / 128;

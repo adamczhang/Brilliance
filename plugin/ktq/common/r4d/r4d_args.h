@@ -21,6 +21,7 @@
 #include "rad_abi.h"
 #include "rad_plugin.h"
 
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -157,11 +158,21 @@ static inline long long r4d_rows_pitch(const RadTensor* t, long long n, long lon
     if (!t || t->rank < 1 || n <= 0) return -1;
     const long long nel = rad_tensor_numel(t);
     if (nel % n) return -1;
-    *rows = nel / n;
+    if (rows) *rows = nel / n;
     if (t->rank == 1) return n;
     if (t->shape[t->rank - 1] == n) {
         if (t->stride[t->rank - 1] != 1) return -1;
-        return t->rank >= 2 ? t->stride[t->rank - 2] : n;
+        const long long pitch = t->stride[t->rank - 2];
+        if (pitch < n) return -1;
+        if (nel > 0) {
+            long long expected = pitch;
+            for (int i = (int)t->rank - 2; i >= 1; --i) {
+                if (t->shape[i] <= 0 || expected > LLONG_MAX / t->shape[i]) return -1;
+                expected *= t->shape[i];
+                if (t->shape[i - 1] != 1 && t->stride[i - 1] != expected) return -1;
+            }
+        }
+        return pitch;
     }
     if (rad_tensor_is_contiguous(t)) return n;
     long long trail = 1;
@@ -225,6 +236,39 @@ static inline int r4d_refused(int code, const char* file, int line) {
 }
 #define R4D_NO(code) r4d_refused((code), __FILE__, __LINE__)
 
+/* ================================================================== overflow & chain helpers */
+static inline bool r4d_i32_ok(long long v) {
+    return v >= (long long)INT32_MIN && v <= (long long)INT32_MAX;
+}
+static inline bool r4d_u32_ok(long long v) {
+    return v >= 0 && v <= (long long)UINT32_MAX;
+}
+static inline bool r4d_mul_ok(long long a, long long b, long long* out) {
+    return a >= 0 && b >= 0 && !__builtin_mul_overflow(a, b, out);
+}
+static inline bool r4d_add_ok(long long a, long long b, long long* out) {
+    return a >= 0 && b >= 0 && !__builtin_add_overflow(a, b, out);
+}
+static inline bool r4d_mul3_ok(long long a, long long b, long long c, long long* out) {
+    long long ab = 0;
+    return r4d_mul_ok(a, b, &ab) && r4d_mul_ok(ab, c, out);
+}
+
+/* Honor RADIANCE_CHAIN_UNBOUNDED (default ON on Radiance v2.13.0; opt-out with =0/off/false). */
+static inline bool r4d_chain_unbounded(void) {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+        return !(e && *e && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 ||
+                             std::strcmp(e, "false") == 0));
+    }();
+    return on;
+}
+
+static inline bool r4d_chain_ok(const RadArgs* a, long long n, long long cap = 64) {
+    if (r4d_geti_or(a, "chain", 0) == 0) return false;
+    return r4d_chain_unbounded() || n <= cap;
+}
+
 /* ================================================================== dtype helpers */
 /* Widest world any libr4d all-reduce serves, fixed by the 8-rank entry points' argument lists
  * (seven explicit peers). */
@@ -264,7 +308,8 @@ enum {
      * against an int8 activation with one f32 scale per (token, 256). Twice the int8 block, so a
      * fold covers two 128-wide rotation blocks. */
     R4D_I8_GROUP_WIDE = 256,
-    R4D_WAVE     = 32,
+    R4D_FP8_BLOCK     = 128,
+    R4D_WAVE          = 32,
     R4D_NTILE    = 16     /* output rows per WMMA n-tile                          */
 };
 

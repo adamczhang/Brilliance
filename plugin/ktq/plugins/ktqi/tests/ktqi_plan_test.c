@@ -28,6 +28,16 @@ int main(void) {
             uint16_t val[256], st[256];
             for (int i = 0; i < W; ++i) { seed = seed * 1664525u + 1013904223u; w[i] = seed ^ (seed >> 13); }
             ktqi_decode_tile(w, m, KTQI_CB_MAD, val, st);   /* the states do not depend on the codebook */
+            if (m >= KTQI_CUB_M_MIN) {
+                uint16_t vc[256], sc[256];
+                if (ktqi_decode_tile(w, m, KTQI_CB_CUB, vc, sc) != 0) ++bad;
+                for (int i = 0; i < 256; ++i) {
+                    if (sc[i] != st[i] || vc[i] != ktqi_codebook_value(st[i], KTQI_CB_CUB)) ++bad;
+                }
+            } else {
+                uint16_t vc[256];
+                if (ktqi_decode_tile(w, m, KTQI_CB_CUB, vc, NULL) != -1) ++bad;
+            }
             for (int lane = 0; lane < 32; ++lane) {
                 KtqiPlan P;
                 ktqi_plan(&P, lane, ka, mask);

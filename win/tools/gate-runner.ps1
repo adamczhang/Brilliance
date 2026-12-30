@@ -6,10 +6,14 @@
 
 .DESCRIPTION
     powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File win\tools\gate-runner.ps1 `
-      -Plan <plan.json> -Zip <Brilliance-...-win64.zip> -Out <evidence folder> `
+      -Plan <plan.json> -Zip <Brilliance-...-win64-full.zip> -Out <evidence folder> `
       [-Inputs <inputs.json>] [-Pkg <unpacked>] [-Source <build clone>] [-Criteria <criteria.json>] `
       [-AllowCards 3,9] [-SoloWindow '<note>'] [-BuildLease <folder>] [-LeaseWait 600] `
       [-Only S2.docs_check,S3.package_check] [-KeepGoing] [-Resume] [-List] [-Waivers <run folder>\waivers.json]
+
+  For the release plan, keep Server (-win64-server.zip), the legacy bootstrap (-win64.zip)
+  and all three .sha256 files beside Full. Supply vars.server_zip_sha256 and
+  vars.bootstrap_zip_sha256 in the inputs file.
 
   Writes <Out>\evidence.json, <Out>\EVIDENCE.md and <Out>\logs\. Exit 0 ready, 1 fail, 2 incomplete,
   3 a usage error: read the verdict from EVIDENCE.md all the same.

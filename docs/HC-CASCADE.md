@@ -1,84 +1,76 @@
-# HC-Cascade v4 for Qwen4-35B-A3B
+# Try HC-Cascade v4 with Qwen4-35B-A3B
 
-HC-Cascade v4 is 0xBakeer's phase-gated MoE adapter. It refines the router in layers 12-39 and runs
-a second routed-only expert hop in layers 12-27. Layers are numbered from zero. The second hop writes
-to hyper-connection streams 2 and 3. Each token runs the original attention and Gated DeltaNet
-layers once, so their KV and recurrent-state allocations are the same as for the base model.
-[Upstream model card and reference implementation](https://huggingface.co/0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B/tree/445767e4)
+Choose `qwen4-35b-1card-df2-hc-cascade` to try 0xBakeer's adapter on one
+RDNA4 card. It gives the model a second pass through selected experts while
+it reasons. That extra work can slow generation. If your application skips
+reasoning, use `qwen4-35b-1card-df2`.
 
-Brilliance runs it through the Looper's plugin home ([LOOP.md](LOOP.md)), on one card (TP1).
-
-| Component | Input |
-|---|---|
-| Base model | [davetha Qwen4-35B-A3B IQ4R-V4 with DFlash2](https://huggingface.co/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/tree/7cec5d629cdc6d933266bef30302212e95e1ba53), `qwen4-35b-a3b-iq4r-v4-df2.rad` |
-| Adapter | [0xBakeer HC-Cascade v4.0](https://huggingface.co/0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B/tree/445767e4), `hc_cascade_v40_qwen4_35b_fp32.safetensors` or `hc_cascade_v40_qwen4_35b_bf16.safetensors`, with the same-stem `.json` beside it |
-
-Either adapter file works. The adapter's arithmetic is FP32 in both cases.
+This **Preview** profile uses the Radiance provider with the [Looper
+plugin](LOOP.md#how-it-is-shipped). It supports four concurrent requests,
+a 200,000-token context, int8 KV and adaptive DFlash2 drafting with
+`draft-hybrid: "off"`. HC-Cascade requires TP1 and a fixed schedule.
+`looper-passes` has no effect.
 
 ## Starting it
 
-The profile `qwen4-35b-1card-df2-hc-cascade` is `qwen4-35b-1card-df2` with these lines added to the
-model entry (and `draft-hybrid: "off"`, as in the Looper's own checked profile). Point `model:` and
-`looper-adapter:` at your files.
+In Full, open **Models**, search for `hc-cascade` and review the model and
+adapter downloads. In either edition, open PowerShell in the package folder
+and replace `3` with your GPU's PCI bus number.
+
+```powershell
+& ".\Brilliance Server.cmd" qwen4-35b-1card-df2-hc-cascade -Bus 3 -Fetch
+```
+
+With local files you can replace `-Fetch` with `-Advise` to estimate memory
+before starting. Use the single-process plan. The startup log should say
+`HC-Cascade v4 active for Qwen4 reasoning rows (TP1)`.
+
+### Use local files or change precision
+
+| Component | What to select |
+|---|---|
+| [davetha's Qwen4 IQ4R-V4 with RadixArk DFlash2](https://huggingface.co/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/tree/7cec5d629cdc6d933266bef30302212e95e1ba53) | `qwen4-35b-a3b-iq4r-v4-df2.rad` |
+| [0xBakeer's HC-Cascade v4.0 and reference implementation](https://huggingface.co/0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B/tree/445767e42f985083fe0c93cc6f18ea0165af96de) | `hc_cascade_v40_qwen4_35b_fp32.safetensors` (default) or `hc_cascade_v40_qwen4_35b_bf16.safetensors`, each with its matching `.json` |
+
+Both files use FP32 arithmetic. To use the BF16 weights, copy the preset,
+set `model` to your local container and replace the adapter block in the
+model entry. Change the fetch filename too if you keep automatic downloads.
 
 ```yaml
     plugin-options:
       qwen4exp_fp8:
         looper-mode: hc-cascade
-        looper-adapter: D:/models/hf/0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B/hc_cascade_v40_qwen4_35b_fp32.safetensors
+        looper-adapter: C:/models/0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B/hc_cascade_v40_qwen4_35b_bf16.safetensors
+        # brilliance-fetch-adapter: 0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B 445767e42f985083fe0c93cc6f18ea0165af96de hc_cascade_v40_qwen4_35b_bf16.safetensors
 ```
 
-```powershell
-.\serve.ps1 qwen4-35b-1card-df2-hc-cascade -Bus 3 -Advise   # the plan only; loads nothing
-.\serve.ps1 qwen4-35b-1card-df2-hc-cascade -Bus 3
-```
-
-`serve.ps1` puts the Looper's plugin home first for this profile ([LOOP.md](LOOP.md), "Starting a
-profile"). Set `looper-mode: off` in the same model entry for a matched stock run of the same build.
+For a controlled comparison, change only `looper-mode` to `off` and restart
+with the same prompts, sampling settings and concurrency. To use your own
+kernel list with the engine directly, include `loopk` and follow the
+[plugin search order](LOOP.md#how-it-is-shipped).
 
 ## When the adapter runs
 
-The adapter runs during a chat completion's recognized reasoning span. Prompt prefill, vision
-encoding, and tokens after the closing marker follow the base graph. A speculative verification
-uses the phase of each proposed token's own path. While the phase can still change, the host
-commits the preceding step before issuing the next target forward pass. Raw completions without a
-recognized reasoning span follow the base graph.
+Send a chat completion with thinking enabled. The engine marks the rows in
+a recognized reasoning span. HC-Cascade refines routing in layers 12–39 and
+adds a second routed-only expert hop in layers 12–27, writing to
+hyper-connection streams 2 and 3. Layer numbers start at zero. Attention
+and Gated DeltaNet still run once per token, so their KV and recurrent
+state allocations stay the same.
 
-The engine passes the reasoning-row mask to the plugin through `abi/rad_reasoning_rows.h`, a
-Brilliance extension to Radiance ABI 53 ([LOOP.md](LOOP.md), "How the port fits the engine"). If you list kernel
-libraries yourself (`kernels:`), include `loopk`.
-
-HC-Cascade uses a fixed execution schedule; `looper-passes` applies to Flash-Next only.
-
-## What the Looper's authors measured
-
-These numbers are from Radiance Looper's `docs/HC-CASCADE.md` (commit `51df99a0`), measured on
-Linux. Brilliance has not repeated them.
-
-With the davetha model, a 16-request profile and the FP32 adapter on one Radeon AI PRO R9700, all
-16 arithmetic requests generated together and returned the correct products, and every request
-reported accepted DFlash2 tokens. DFlash2 accepted 939 of 1,163 drafts (80.7%) in that batch.
-
-### BigCodeBench on four R9700s
-
-The Radiance 2.8 benchmark tested the Davetha IQ4R-V4 DFlash2 model and 0xBakeer FP32 adapter across four TP1
-replicas, 32 slots each, with GPU-RAID0 and one shared 19.07 GiB pinned n-gram table per run.
-The local subset used 500 matched BigCodeBench Instruct tasks and a 4,096-token output cap.
-
-| Looping | Pass@1 | Output tokens | Reasoning tokens/task | Tokens/sec | Wall time | Hit cap (blank) |
-|:---|---:|---:|---:|---:|---:|---:|
-| Off | 42.6% (213/500) | 921,344 | 1,106 | 4,390 | 209.9 s | 54 (35) |
-| On | 46.8% (234/500) | 774,377 | 876 | 3,005 | 257.7 s | 21 (14) |
-
-The elapsed request run starts after loading and is timed separately from grading. Output tokens
-include reasoning. Looping solved 21 more tasks, used 16% fewer output tokens, and reduced
-aggregate throughput by 31.5%. [GPU-RAID0 benchmark setup and task selection](https://github.com/adamczhang/GPU-RAID0/blob/main/docs/bigcodebench.md)
+Prompt processing, vision encoding and the answer after the closing marker
+use the base graph. So do raw completions with no recognized reasoning span.
+During speculative verification, each proposed token follows the phase of
+its own path. While that phase can change, the host commits each step before
+issuing the next target pass. See [how the engine shares the reasoning
+mask](LOOP.md#how-the-port-fits-the-engine).
 
 ## Checking a running server
 
-With the server running, save this as `hc_check.py` and run `python hc_check.py`. It sends 16
-arithmetic prompts with thinking on, checks each final answer, and reads DFlash2 acceptance from the
-response timing fields. The profile serves four requests at once, so the rest wait their turn.
+With the preset running on its default local port, save this as `hc_check.py`.
+Run `.\runtime\python\python.exe .\hc_check.py` from the active package
+folder (`current` after an update), or use your own Python 3. The check sends
+16 requests together. Four can run at a time with this preset.
 
 ```python
 from concurrent.futures import ThreadPoolExecutor
@@ -108,11 +100,13 @@ def check(problem):
     message = choice["message"]
     numbers = re.findall(r"(?<!\w)[+-]?\d+(?!\w)", message.get("content") or "")
     if not numbers or int(numbers[-1]) != a * b or choice["finish_reason"] != "stop":
-        raise RuntimeError(f"Unexpected answer for {a} times {b}: {message}")
-    timing = result["timings"]
+        raise RuntimeError(f"Unexpected answer for {a} times {b} ({choice['finish_reason']})")
+    if not message.get("reasoning_content"):
+        raise RuntimeError(f"No reasoning returned for {a} times {b}")
+    timing = result.get("timings", {})
     accepted, drafted = timing.get("draft_n_accepted", 0), timing.get("draft_n", 0)
-    if not message.get("reasoning_content") or not 0 < accepted <= drafted:
-        raise RuntimeError(f"Missing reasoning or accepted drafts for {a} times {b}")
+    if not 0 < accepted <= drafted:
+        raise RuntimeError(f"Check draft counts for {a} times {b} ({accepted}/{drafted})")
     return accepted, drafted
 
 with ThreadPoolExecutor(max_workers=len(problems)) as pool:
@@ -121,7 +115,42 @@ accepted, drafted = map(sum, zip(*results))
 print(f"{len(results)} correct responses. DFlash2 accepted {accepted} of {drafted} drafts.")
 ```
 
+If a reply ends with `length`, raise the output allowance. For missing
+reasoning check the chat template and thinking setting. Draft counts
+describe DFlash2 acceptance. Confirm HC-Cascade activation separately in
+the startup log. A wrong product or a request with zero accepted drafts
+can fail this check even with the adapter loaded.
+
+## What the Looper's authors measured
+
+The Brilliance 3 profile review checked the plan. Separate Windows chat
+checks covered both adapter precisions. The following results come from
+[Radiance Looper on Linux](https://github.com/adamczhang/Radiance-Looper/blob/51df99a0/docs/HC-CASCADE.md).
+
+On one Radeon AI PRO R9700, the davetha container and FP32 adapter served
+16 arithmetic requests concurrently with a **16-slot** profile. All answers
+were correct. Every request accepted DFlash2 drafts, for 939 of 1,163
+accepted overall (80.7%).
+
+### BigCodeBench on four R9700s
+
+Radiance 2.8 used four independent one-card replicas, 32 slots each,
+GPU-RAID0 and one shared 19.07 GiB pinned n-gram table per run. The same
+davetha IQ4R-V4 DFlash2 file and FP32 adapter were compared on 500 matched
+BigCodeBench Instruct tasks with a 4,096-token output cap.
+
+| Adapter | Pass@1 | Output tokens | Reasoning tokens/task | Total tok/s | Time | Hit cap (blank) |
+|---|---:|---:|---:|---:|---:|---:|
+| Off | 42.6% (213/500) | 921,344 | 1,106 | 4,390 | 209.9 s | 54 (35) |
+| On | 46.8% (234/500) | 774,377 | 876 | 3,005 | 257.7 s | 21 (14) |
+
+HC-Cascade solved 21 more tasks and used 16% fewer output tokens, including
+reasoning. Aggregate throughput fell 31.5%. Timing excludes loading and
+grading. See the [GPU-RAID0 setup and task selection](https://github.com/adamczhang/GPU-RAID0/blob/main/docs/bigcodebench.md).
+
 ## Credits
 
-0xBakeer made HC-Cascade v4.0 and its reference implementation. The port comes from Radiance Looper
-(adamczhang/Radiance-Looper). See [LOOP.md](LOOP.md) for the full credits.
+0xBakeer published HC-Cascade v4.0 and its reference implementation.
+The adapter and [Radiance Looper port](LOOP.md#credits) use Apache-2.0.
+
+Back to Models · Open `docs\SUPPORT.md` offline or [read Models online](https://github.com/adamczhang/Brilliance/blob/main/win/SUPPORT.md).

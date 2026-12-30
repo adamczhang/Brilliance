@@ -227,13 +227,13 @@ struct ArnRendezvous {
     int      dev[8]       = { 0 };
 };
 
-using ArnRvKey = std::tuple<long long, int, int, int64_t>;
+using ArnRvKey = std::tuple<long long, int, int>;
 std::mutex                                          g_rv_mu;
 std::map<ArnRvKey, std::unique_ptr<ArnRendezvous>>  g_rvs;
 
-ArnRendezvous& arn_rv_for(long long group, int world, int host, int64_t slot_bytes) {
+ArnRendezvous& arn_rv_for(long long group, int world, int host) {
     std::lock_guard<std::mutex> lk(g_rv_mu);
-    auto& r = g_rvs[ArnRvKey(group, world, host, slot_bytes)];
+    auto& r = g_rvs[ArnRvKey(group, world, host)];
     if (!r) {
         r.reset(new ArnRendezvous());
         r->world = world;
@@ -363,7 +363,7 @@ int arn_build_inst(NemoArNrankInst* in, long long group, int world, int rank,
     }
 #endif
 
-    ArnRendezvous& rv = arn_rv_for(group, world, host, in->slot_bytes);
+    ArnRendezvous& rv = arn_rv_for(group, world, host);
     ArnRvGuard guard(rv, rank);
 
     int dev = 0;
@@ -429,11 +429,9 @@ struct ArnKey {
     long long group;
     int       world;
     int       rank;
-    int64_t      slot_bytes;
     int       host;
     bool operator==(const ArnKey& o) const {
-        return group == o.group && world == o.world && rank == o.rank &&
-               slot_bytes == o.slot_bytes && host == o.host;
+        return group == o.group && world == o.world && rank == o.rank && host == o.host;
     }
 };
 struct ArnSlot {
@@ -444,7 +442,7 @@ struct ArnSlot {
 std::mutex           g_cache_mu;
 std::vector<ArnSlot> g_cache;
 
-int arn_acquire_inst(const ArnKey& k, long long max_numel, NemoArNrankInst** out) {
+int arn_acquire_inst(const ArnKey& k, long long max_numel, int64_t slot_bytes, NemoArNrankInst** out) {
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
         for (ArnSlot& s : g_cache) {
@@ -458,7 +456,7 @@ int arn_acquire_inst(const ArnKey& k, long long max_numel, NemoArNrankInst** out
     }
     NemoArNrankInst* in = new (std::nothrow) NemoArNrankInst();
     if (!in) return RAD_E_NOMEM;
-    const int rc = arn_build_inst(in, k.group, k.world, k.rank, max_numel, k.slot_bytes, k.host);
+    const int rc = arn_build_inst(in, k.group, k.world, k.rank, max_numel, slot_bytes, k.host);
     if (rc != RAD_OK) { arn_free_inst(in); delete in; return rc; }
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
@@ -563,16 +561,23 @@ __device__ __forceinline__ bool arn_spin_late(unsigned long long z, unsigned lon
     return (now - t0) > kArnFlagDeadline;
 }
 
-__device__ __forceinline__ void arn_seq_take(unsigned int* __restrict__ ctrs,
-                                             unsigned int nbw,
-                                             unsigned int& s_seq, unsigned int& s_slot) {
-    const unsigned int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+__device__ __forceinline__ void arn_seq_take_bn(unsigned int* __restrict__ ctrs,
+                                                unsigned int nbw,
+                                                unsigned int b, unsigned int nb,
+                                                unsigned int& s_seq, unsigned int& s_slot) {
+    const unsigned int tid = threadIdx.x, nt = blockDim.x;
     unsigned int* const par = ctrs + nbw;
     const unsigned int pt = (nt > 32u) ? 32u : 0u;
     if (tid == 0u) s_seq = atomicAdd(&ctrs[b], 1u) + 1u;
     if (tid == pt) s_slot = (atomicAdd(&par[b], 1u) + 1u) & 1u;
     for (unsigned int j = b + (tid + 1u) * nb; j < nbw; j += nt * nb) atomicAdd(&par[j], 1u);
     lds_barrier();
+}
+
+__device__ __forceinline__ void arn_seq_take(unsigned int* __restrict__ ctrs,
+                                             unsigned int nbw,
+                                             unsigned int& s_seq, unsigned int& s_slot) {
+    arn_seq_take_bn(ctrs, nbw, blockIdx.x, gridDim.x, s_seq, s_slot);
 }
 
 template <int WS>
@@ -585,37 +590,93 @@ __device__ __forceinline__ void arn_ptab_preload(const NemoArNrankPeerTab* __res
     }
 }
 
+/* Pre-wait link wake reading the immutable device peer table directly (runs before chain wait,
+ * behind ARN_CHAIN_PREWAIT_FLUSH(), overlapping idle-link wakeup with queue wait). */
 template <int WS>
-__device__ __forceinline__ void arn_link_wake(const NemoArNrankPeerTab& ptab) {
+__device__ __forceinline__ void arn_link_wake_ptr(const NemoArNrankPeerTab* __restrict__ ptab) {
     if (threadIdx.x != 0u) return;
+    if constexpr (WS == 4) {
+#pragma unroll
+        for (int p = 0; p < 3; ++p)
+            __hip_atomic_store(&ptab->flags[p][(size_t)WS * (size_t)kArMaxBlocks], blockIdx.x,
+                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    } else {
 #pragma unroll 1
-    for (int p = 0; p < WS - 1; ++p)
-        __hip_atomic_store(&ptab.flags[p][(size_t)WS * (size_t)kArMaxBlocks], blockIdx.x,
-                           __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        for (int p = 0; p < WS - 1; ++p)
+            __hip_atomic_store(&ptab->flags[p][(size_t)WS * (size_t)kArMaxBlocks], blockIdx.x,
+                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
 }
 
 /* Constant wake payload variant: avoids a divergent blockIdx.x PHI across tid == 0 in LLVM. */
 template <int WS>
-__device__ __forceinline__ void arn_link_wake_const(const NemoArNrankPeerTab& ptab) {
+__device__ __forceinline__ void arn_link_wake_const_ptr(const NemoArNrankPeerTab* __restrict__ ptab) {
     if (threadIdx.x != 0u) return;
+    if constexpr (WS == 4) {
+#pragma unroll
+        for (int p = 0; p < 3; ++p)
+            __hip_atomic_store(&ptab->flags[p][(size_t)WS * (size_t)kArMaxBlocks], 1u,
+                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    } else {
 #pragma unroll 1
-    for (int p = 0; p < WS - 1; ++p)
-        __hip_atomic_store(&ptab.flags[p][(size_t)WS * (size_t)kArMaxBlocks], 1u,
-                           __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        for (int p = 0; p < WS - 1; ++p)
+            __hip_atomic_store(&ptab->flags[p][(size_t)WS * (size_t)kArMaxBlocks], 1u,
+                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
 }
 
-/* System-scope pub=1/drain=1 release/acquire N-rank barrier (safe across PCIe, XGMI, host). */
+template <int WS>
+__device__ __forceinline__ void arn_push_peers1(const NemoArNrankPeerTab& ptab, size_t peer_off,
+                                                size_t ki, const int4 v) {
+    if constexpr (WS == 4) {
+#pragma unroll
+        for (int p = 0; p < 3; ++p) (ptab.scratch[p] + peer_off)[ki] = v;
+    } else {
+#pragma unroll 1
+        for (int p = 0; p < WS - 1; ++p) (ptab.scratch[p] + peer_off)[ki] = v;
+    }
+}
+
+template <int WS, int KSUB>
+__device__ __forceinline__ void arn_push_peers2(const NemoArNrankPeerTab& ptab, size_t peer_off,
+                                                uint32_t ki0, uint32_t ki1,
+                                                const int4 v0, const int4 v1) {
+    if constexpr (WS == 4) {
+#pragma unroll
+        for (int p = 0; p < 3; ++p) {
+            int4* const dst = ptab.scratch[p] + peer_off;
+            dst[ki0] = v0;
+            if constexpr (KSUB == 2) dst[ki1] = v1;
+        }
+    } else {
+#pragma unroll 1
+        for (int p = 0; p < WS - 1; ++p) {
+            int4* const dst = ptab.scratch[p] + peer_off;
+            dst[ki0] = v0;
+            if constexpr (KSUB == 2) dst[ki1] = v1;
+        }
+    }
+}
+
+/* Lightweight GFX12 system-scope release/acquire N-rank barrier: each wave drains its own stores
+ * (s_wait_storecnt 0), meets on an LDS-only barrier, then lane 0 publishes one system-scope release
+ * flag followed by relaxed system-scope peer flags (safe across PCIe, XGMI, and coherent host). */
 template <int WS>
 __device__ __forceinline__ void arn_handshake(const NemoArNrankPeerTab& ptab,
                                               unsigned int* __restrict__ my_flags,
                                               unsigned int b, int rank, unsigned int val) {
+#if defined(__GFX12__)
+    asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#else
     __threadfence_system();
-    __syncthreads();
+#endif
+    lds_barrier();
     const unsigned int tid = threadIdx.x;
     if (tid == 0u) {
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+        __hip_atomic_store(&ptab.flags[0][(size_t)b * (size_t)WS + (size_t)rank],
+                           val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 #pragma unroll
-        for (int p = 0; p < WS - 1; ++p) {
+        for (int p = 1; p < WS - 1; ++p) {
             __hip_atomic_store(&ptab.flags[p][(size_t)b * (size_t)WS + (size_t)rank],
                                val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         }
@@ -630,8 +691,17 @@ __device__ __forceinline__ void arn_handshake(const NemoArNrankPeerTab& ptab,
             if (++z > kArnSpinMax || arn_spin_late(z, t0)) ktq_ar::deadline();
         }
     }
-    __syncthreads();
+    lds_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+}
+
+__device__ __forceinline__ void arn_vsum_acc_add(const int4 v, float (&acc)[8]) {
+    const uint32_t w0 = (uint32_t)v.x, w1 = (uint32_t)v.y;
+    const uint32_t w2 = (uint32_t)v.z, w3 = (uint32_t)v.w;
+    acc[0] += arn_bf_f32((uint16_t)w0);       acc[1] += arn_bf_f32((uint16_t)(w0 >> 16));
+    acc[2] += arn_bf_f32((uint16_t)w1);       acc[3] += arn_bf_f32((uint16_t)(w1 >> 16));
+    acc[4] += arn_bf_f32((uint16_t)w2);       acc[5] += arn_bf_f32((uint16_t)(w2 >> 16));
+    acc[6] += arn_bf_f32((uint16_t)w3);       acc[7] += arn_bf_f32((uint16_t)(w3 >> 16));
 }
 
 template <int WS>
@@ -639,16 +709,24 @@ __device__ __forceinline__ int4 arn_vsum_bf16_8(const int4* __restrict__ my_slot
                                                 size_t slot_stride16,
                                                 const int4 self_v, int rank, size_t k) {
     float acc[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    if constexpr (WS == 4) {
+        /* Explicit if/else avoids Clang 24 int4 ternary lowering to a 32-byte private alloca. */
+        int4 wv0, wv1, wv2, wv3;
+        if (rank == 0) wv0 = self_v; else wv0 = my_slot[k];
+        if (rank == 1) wv1 = self_v; else wv1 = my_slot[slot_stride16 + k];
+        if (rank == 2) wv2 = self_v; else wv2 = my_slot[(size_t)2 * slot_stride16 + k];
+        if (rank == 3) wv3 = self_v; else wv3 = my_slot[(size_t)3 * slot_stride16 + k];
+        arn_vsum_acc_add(wv0, acc);
+        arn_vsum_acc_add(wv1, acc);
+        arn_vsum_acc_add(wv2, acc);
+        arn_vsum_acc_add(wv3, acc);
+    } else {
 #pragma unroll 1
-    for (int r = 0; r < WS; ++r) {
-        int4 v;
-        if (r == rank) v = self_v;
-        else           v = my_slot[(size_t)r * slot_stride16 + k];
-        const uint32_t w[4] = { (uint32_t)v.x, (uint32_t)v.y, (uint32_t)v.z, (uint32_t)v.w };
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            acc[2 * q]     += arn_bf_f32((uint16_t)w[q]);
-            acc[2 * q + 1] += arn_bf_f32((uint16_t)(w[q] >> 16));
+        for (int r = 0; r < WS; ++r) {
+            int4 v;
+            if (r == rank) v = self_v;
+            else           v = my_slot[(size_t)r * slot_stride16 + k];
+            arn_vsum_acc_add(v, acc);
         }
     }
     return make_int4(
@@ -781,6 +859,7 @@ void ar_nrank_wres_write_kernel(
     const uint32_t wpr = n >> 3;
     const uint32_t total_words = M * wpr;
 
+    arn_link_wake_ptr<WS>(ptab);
     arn_ptab_preload<WS>(ptab, s_ptab, tid);
     if (tid < (uint32_t)ns) {
         s_beta[tid]  = arn_rnd_bf16(2.0f * arn_sigm_f32(arn_coef_f32(wl, w_bf16, w_st, (int)tid)));
@@ -789,7 +868,6 @@ void ar_nrank_wres_write_kernel(
     }
     if constexpr (CH::on) r4d_chain_wait_vec();
     lds_barrier();
-    arn_link_wake<WS>(s_ptab);
 
     arn_seq_take(seq_ctrs, nbw, s_seq, s_slot);
     const unsigned int sq = s_seq;
@@ -809,8 +887,7 @@ void ar_nrank_wres_write_kernel(
             const uint4 u2p = *(const uint4*)(u2 + (int64_t)row * u2_ld + 8u * qq);
             v = arn_fold2_bf16(v, make_int4((int)u2p.x, (int)u2p.y, (int)u2p.z, (int)u2p.w));
         }
-#pragma unroll 1
-        for (int p = 0; p < WS - 1; ++p) (s_ptab.scratch[p] + peer_off)[k] = v;
+        arn_push_peers1<WS>(s_ptab, peer_off, (size_t)k, v);
     }
 
     arn_handshake<WS>(s_ptab, my_flags, bk, rank, sq);
@@ -919,6 +996,7 @@ void ar_nrank_wres_write_read_i8g_kernel(ArnWrRdKargs a0) {
     const int      wave = (int)(tid >> 5);
     const int      lane = (int)(tid & 31u);
 
+    arn_link_wake_ptr<WS>(a0.ptab);
     arn_ptab_preload<WS>(a0.ptab, s_ptab, tid);
     if (tid < (uint32_t)a0.ns) {
         s_beta[tid]  = arn_rnd_bf16(2.0f * arn_sigm_f32(arn_coef_f32(a0.wl, a0.w_bf16, (int64_t)a0.w_st, (int)tid)));
@@ -930,7 +1008,6 @@ void ar_nrank_wres_write_read_i8g_kernel(ArnWrRdKargs a0) {
     }
     if constexpr (CH::on) r4d_chain_wait_vec();
     lds_barrier();
-    arn_link_wake<WS>(s_ptab);
     const long long gword = arn_link_word(a0.link_gate, tid);
 
     const uint32_t n_iters = (a0.M + nb - 1u) / nb;
@@ -948,9 +1025,13 @@ void ar_nrank_wres_write_read_i8g_kernel(ArnWrRdKargs a0) {
         int4 v0 = make_int4(0, 0, 0, 0), v1 = make_int4(0, 0, 0, 0);
         uint4 u2_0 = make_uint4(0u, 0u, 0u, 0u), u2_1 = make_uint4(0u, 0u, 0u, 0u);
         uint4 s_pre0[FIXED_NS > 0 ? FIXED_NS : 1];
+        uint4 s_pre1[(FIXED_NS > 0 && kSub == 2) ? FIXED_NS : 1];
         if constexpr (FIXED_NS > 0) {
 #pragma unroll
-            for (int s = 0; s < FIXED_NS; ++s) s_pre0[s] = make_uint4(0u, 0u, 0u, 0u);
+            for (int s = 0; s < FIXED_NS; ++s) {
+                s_pre0[s] = make_uint4(0u, 0u, 0u, 0u);
+                if constexpr (kSub == 2) s_pre1[s] = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
 
         if (live) {
@@ -972,8 +1053,11 @@ void ar_nrank_wres_write_read_i8g_kernel(ArnWrRdKargs a0) {
             }
             if constexpr (FIXED_NS > 0) {
 #pragma unroll
-                for (int s = 0; s < FIXED_NS; ++s)
+                for (int s = 0; s < FIXED_NS; ++s) {
                     s_pre0[s] = *(const uint4*)(srow0 + (int64_t)s * N_DIM + c_sub0);
+                    if constexpr (kSub == 2)
+                        s_pre1[s] = *(const uint4*)(srow0 + (int64_t)s * N_DIM + c_sub1);
+                }
             }
         }
 
@@ -983,14 +1067,7 @@ void ar_nrank_wres_write_read_i8g_kernel(ArnWrRdKargs a0) {
         const size_t stride16 = (size_t)kp0->slot_stride16;
         const size_t peer_off = (parity * (size_t)WS + (size_t)kp0->rank) * stride16;
 
-        if (live) {
-#pragma unroll 1
-            for (int p = 0; p < WS - 1; ++p) {
-                int4* const dst = s_ptab.scratch[p] + peer_off;
-                dst[ki0] = v0;
-                if constexpr (kSub == 2) dst[ki1] = v1;
-            }
-        }
+        if (live) arn_push_peers2<WS, kSub>(s_ptab, peer_off, ki0, ki1, v0, v1);
 
         arn_handshake<WS>(s_ptab, kp0->my_flags, bk, kp0->rank, sq);
         if (it + 1u == n_iters) arn_link_landed(kp0->link_gate, gword, kp0->gate_ctr, nb, tid);
@@ -1020,7 +1097,9 @@ void ar_nrank_wres_write_read_i8g_kernel(ArnWrRdKargs a0) {
 #pragma unroll
                     for (int s = 0; s < FIXED_NS; ++s) {
                         uint16_t* const sp = srow + (int64_t)s * N_DIM + c0;
-                        const uint4 in = (sub == 0) ? s_pre0[s] : *(const uint4*)sp;
+                        uint4 in;
+                        if constexpr (kSub == 2) in = (sub == 0) ? s_pre0[s] : s_pre1[s];
+                        else                     in = s_pre0[s];
                         const uint32_t sw[4] = { in.x, in.y, in.z, in.w };
                         const float gm = s_gamma[s], bt = s_beta[s], f1 = s_f1[s];
                         const float f2 = (PORTS == 2) ? s_f2[s] : 0.0f;
@@ -1165,6 +1244,7 @@ void ar_nrank_wres_write_readout_rmsnorm_kernel(
     const int      wave = (int)(tid >> 5);
     const int      lane = (int)(tid & 31u);
 
+    arn_link_wake_ptr<WS>(ptab);
     arn_ptab_preload<WS>(ptab, s_ptab, tid);
     if (tid < (uint32_t)ns) {
         s_beta[tid]  = arn_rnd_bf16(2.0f * arn_sigm_f32(arn_coef_f32(wl, w_bf16, w_st, (int)tid)));
@@ -1174,7 +1254,6 @@ void ar_nrank_wres_write_readout_rmsnorm_kernel(
     }
     if constexpr (CH::on) r4d_chain_wait_vec();
     lds_barrier();
-    arn_link_wake<WS>(s_ptab);
     const long long gword = arn_link_word(link_gate, tid);
 
     const uint32_t n_iters = (M + nb - 1u) / nb;
@@ -1191,9 +1270,14 @@ void ar_nrank_wres_write_readout_rmsnorm_kernel(
         int4 v0 = make_int4(0, 0, 0, 0), v1 = make_int4(0, 0, 0, 0);
         uint4 u2_0 = make_uint4(0u, 0u, 0u, 0u), u2_1 = make_uint4(0u, 0u, 0u, 0u);
         uint4 s_pre0[FIXED_NS > 0 ? FIXED_NS : 3];
+        uint4 s_pre1[(FIXED_NS > 0 && kSub == 2) ? FIXED_NS : 1];
 #pragma unroll
         for (int s = 0; s < (FIXED_NS > 0 ? FIXED_NS : 3); ++s)
             s_pre0[s] = make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (FIXED_NS > 0 && kSub == 2) {
+#pragma unroll
+            for (int s = 0; s < FIXED_NS; ++s) s_pre1[s] = make_uint4(0u, 0u, 0u, 0u);
+        }
 
         if (live) {
             const uint4 uv0 = *(const uint4*)(u + (int64_t)row * u_ld + c_sub0);
@@ -1217,6 +1301,11 @@ void ar_nrank_wres_write_readout_rmsnorm_kernel(
                 if (FIXED_NS > 0 || s < ns)
                     s_pre0[s] = *(const uint4*)(srow + (int64_t)s * N_DIM + c_sub0);
             }
+            if constexpr (FIXED_NS > 0 && kSub == 2) {
+#pragma unroll
+                for (int s = 0; s < FIXED_NS; ++s)
+                    s_pre1[s] = *(const uint4*)(srow + (int64_t)s * N_DIM + c_sub1);
+            }
         }
 
         arn_seq_take(seq_ctrs, nbw, s_seq, s_slot);
@@ -1225,14 +1314,7 @@ void ar_nrank_wres_write_readout_rmsnorm_kernel(
         const size_t peer_off = (parity * (size_t)WS + (size_t)rank) * slot_stride16;
         const int4* const my_slot = my_base + parity * (size_t)WS * slot_stride16;
 
-        if (live) {
-#pragma unroll 1
-            for (int p = 0; p < WS - 1; ++p) {
-                int4* const dst = s_ptab.scratch[p] + peer_off;
-                dst[ki0] = v0;
-                if constexpr (kSub == 2) dst[ki1] = v1;
-            }
-        }
+        if (live) arn_push_peers2<WS, kSub>(s_ptab, peer_off, ki0, ki1, v0, v1);
 
         arn_handshake<WS>(s_ptab, my_flags, bk, rank, sq);
         if (it + 1u == n_iters) arn_link_landed(link_gate, gword, gate_ctr, nb, tid);
@@ -1256,7 +1338,9 @@ void ar_nrank_wres_write_readout_rmsnorm_kernel(
 #pragma unroll
                     for (int s = 0; s < FIXED_NS; ++s) {
                         uint16_t* const sp = srow + (int64_t)s * N_DIM + c0;
-                        const uint4 in = (sub == 0) ? s_pre0[s] : *(const uint4*)sp;
+                        uint4 in;
+                        if constexpr (kSub == 2) in = (sub == 0) ? s_pre0[s] : s_pre1[s];
+                        else                     in = s_pre0[s];
                         const uint32_t sw[4] = { in.x, in.y, in.z, in.w };
                         const float gm = s_gamma[s], bt = s_beta[s], fo = s_fo[s];
                         uint32_t o[4];
@@ -1370,10 +1454,10 @@ void ar_nrank_moe_gather_rmsnorm_had_quant_i8g_kernel(
     const uint32_t bk   = blockIdx.x;
     const uint32_t nb   = gridDim.x;
     const uint32_t tid  = threadIdx.x;
+    arn_link_wake_const_ptr<WS>(ptab);
     arn_ptab_preload<WS>(ptab, s_ptab, tid);
     if constexpr (CH::on) r4d_chain_wait_vec();
     lds_barrier();
-    arn_link_wake_const<WS>(s_ptab);
     if (tid == 0u) s_gword = arn_link_word(link_gate, 0u);
     const uint32_t row0 = bk * RPB;
     const uint32_t nrow = (row0 < M) ? ((M - row0 < RPB) ? (M - row0) : RPB) : 0u;
@@ -1442,10 +1526,7 @@ void ar_nrank_moe_gather_rmsnorm_had_quant_i8g_kernel(
     const int4* const my_slot = my_base + parity * (size_t)WS * slot_stride16;
     const size_t ki       = (size_t)row * (size_t)kLWpr + (size_t)qq;
 
-    if (live) {
-#pragma unroll 1
-        for (int p = 0; p < WS - 1; ++p) (s_ptab.scratch[p] + peer_off)[ki] = v;
-    }
+    if (live) arn_push_peers1<WS>(s_ptab, peer_off, ki, v);
 
     arn_handshake<WS>(s_ptab, my_flags, bk, rank, sq);
     arn_link_landed(link_gate, (tid == 0u) ? s_gword : 0LL, gate_ctr, nb, tid);
@@ -1545,6 +1626,7 @@ void ar_nrank_wres_write_read_moe_gather_i8g_kernel(ArnPackKargs a0) {
     const uint32_t ki0     = bk * kWprTot + (uint32_t)wave * (uint32_t)(32 * kSub) + (uint32_t)lane;
     const uint32_t ki1     = ki0 + 32u;
 
+    arn_link_wake_ptr<WS>(a0.ptab);
     arn_ptab_preload<WS>(a0.ptab, s_ptab, tid);
     if (tid < (uint32_t)a0.ns) {
         s_beta[tid]  = arn_rnd_bf16(2.0f * arn_sigm_f32(arn_coef_f32(a0.wl, a0.w_bf16, (int64_t)a0.w_st, (int)tid)));
@@ -1554,7 +1636,6 @@ void ar_nrank_wres_write_read_moe_gather_i8g_kernel(ArnPackKargs a0) {
     }
     if constexpr (CH::on) r4d_chain_wait_vec();
     lds_barrier();
-    arn_link_wake<WS>(s_ptab);
     const long long gword  = arn_link_word(a0.link_gate, tid);
 
     const uint32_t n_iters = (a0.M + nb - 1u) / nb;
@@ -1572,9 +1653,13 @@ void ar_nrank_wres_write_read_moe_gather_i8g_kernel(ArnPackKargs a0) {
             s_wt[tid]   = 0.0f;
         }
         uint4 s_pre0[FIXED_NS > 0 ? FIXED_NS : 1];
+        uint4 s_pre1[(FIXED_NS > 0 && kSub == 2) ? FIXED_NS : 1];
         if constexpr (FIXED_NS > 0) {
 #pragma unroll
-            for (int s = 0; s < FIXED_NS; ++s) s_pre0[s] = make_uint4(0u, 0u, 0u, 0u);
+            for (int s = 0; s < FIXED_NS; ++s) {
+                s_pre0[s] = make_uint4(0u, 0u, 0u, 0u);
+                if constexpr (kSub == 2) s_pre1[s] = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
         int4 v0 = make_int4(0, 0, 0, 0), v1 = make_int4(0, 0, 0, 0);
 
@@ -1587,11 +1672,20 @@ void ar_nrank_wres_write_read_moe_gather_i8g_kernel(ArnPackKargs a0) {
             }
             if constexpr (FIXED_NS > 0) {
 #pragma unroll
-                for (int s = 0; s < FIXED_NS; ++s)
+                for (int s = 0; s < FIXED_NS; ++s) {
                     s_pre0[s] = *(const uint4*)(srow0 + (int64_t)s * N_DIM + c_sub0);
+                    if constexpr (kSub == 2)
+                        s_pre1[s] = *(const uint4*)(srow0 + (int64_t)s * N_DIM + c_sub1);
+                }
             }
         }
-        lds_barrier();
+        /* Reserve seq/slot early (also synchronizes s_slot/s_wt init) so trunk waves push u[5632]
+         * in parallel while latent waves gather edn[1536] before arn_handshake. */
+        arn_seq_take(kp0->seq_ctrs, kp0->nbw, s_seq, s_slot_p2p);
+        const unsigned int sq = s_seq;
+        const size_t parity   = (size_t)s_slot_p2p;
+        const size_t stride16 = (size_t)kp0->slot_stride16;
+        const size_t peer_off = (parity * (size_t)WS + (size_t)kp0->rank) * stride16;
 
         if (live) {
             const uint32_t tk_lo = row * top_k;
@@ -1607,52 +1701,42 @@ void ar_nrank_wres_write_read_moe_gather_i8g_kernel(ArnPackKargs a0) {
         }
         lds_barrier();
 
-        if (live && !is_tr) {
+        if (live) {
+            if (is_tr) {
+                arn_push_peers2<WS, kSub>(s_ptab, peer_off, ki0, ki1, v0, v1);
+            } else {
 #pragma unroll
-            for (int sub = 0; sub < kSub; ++sub) {
-                const uint32_t c0 = (sub == 0) ? c_sub0 : c_sub1;
-                float acc[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
-                for (uint32_t k = 0u; k < top_k; ++k) {
-                    const int32_t sl = s_slot[k];
-                    if (sl >= 0) {
-                        const float wt = s_wt[k];
-                        const uint4 ev = *(const uint4*)(kp0->edn + (int64_t)sl * (int64_t)kp0->edn_ld + c0);
-                        acc[0] = fmaf(arn_bf_f32((uint16_t)ev.x),         wt, acc[0]);
-                        acc[1] = fmaf(arn_bf_f32((uint16_t)(ev.x >> 16)), wt, acc[1]);
-                        acc[2] = fmaf(arn_bf_f32((uint16_t)ev.y),         wt, acc[2]);
-                        acc[3] = fmaf(arn_bf_f32((uint16_t)(ev.y >> 16)), wt, acc[3]);
-                        acc[4] = fmaf(arn_bf_f32((uint16_t)ev.z),         wt, acc[4]);
-                        acc[5] = fmaf(arn_bf_f32((uint16_t)(ev.z >> 16)), wt, acc[5]);
-                        acc[6] = fmaf(arn_bf_f32((uint16_t)ev.w),         wt, acc[6]);
-                        acc[7] = fmaf(arn_bf_f32((uint16_t)(ev.w >> 16)), wt, acc[7]);
+                for (int sub = 0; sub < kSub; ++sub) {
+                    const uint32_t c0 = (sub == 0) ? c_sub0 : c_sub1;
+                    float acc[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+                    for (uint32_t k = 0u; k < top_k; ++k) {
+                        const int32_t sl = s_slot[k];
+                        if (sl >= 0) {
+                            const float wt = s_wt[k];
+                            const uint4 ev = *(const uint4*)(kp0->edn + (int64_t)sl * (int64_t)kp0->edn_ld + c0);
+                            acc[0] = fmaf(arn_bf_f32((uint16_t)ev.x),         wt, acc[0]);
+                            acc[1] = fmaf(arn_bf_f32((uint16_t)(ev.x >> 16)), wt, acc[1]);
+                            acc[2] = fmaf(arn_bf_f32((uint16_t)ev.y),         wt, acc[2]);
+                            acc[3] = fmaf(arn_bf_f32((uint16_t)(ev.y >> 16)), wt, acc[3]);
+                            acc[4] = fmaf(arn_bf_f32((uint16_t)ev.z),         wt, acc[4]);
+                            acc[5] = fmaf(arn_bf_f32((uint16_t)(ev.z >> 16)), wt, acc[5]);
+                            acc[6] = fmaf(arn_bf_f32((uint16_t)ev.w),         wt, acc[6]);
+                            acc[7] = fmaf(arn_bf_f32((uint16_t)(ev.w >> 16)), wt, acc[7]);
+                        }
                     }
+                    const int4 pk = make_int4(
+                        (int)((uint32_t)arn_rne_bf16(acc[0]) | ((uint32_t)arn_rne_bf16(acc[1]) << 16)),
+                        (int)((uint32_t)arn_rne_bf16(acc[2]) | ((uint32_t)arn_rne_bf16(acc[3]) << 16)),
+                        (int)((uint32_t)arn_rne_bf16(acc[4]) | ((uint32_t)arn_rne_bf16(acc[5]) << 16)),
+                        (int)((uint32_t)arn_rne_bf16(acc[6]) | ((uint32_t)arn_rne_bf16(acc[7]) << 16)));
+                    if (sub == 0) v0 = pk;
+                    else          v1 = pk;
                 }
-                const int4 pk = make_int4(
-                    (int)((uint32_t)arn_rne_bf16(acc[0]) | ((uint32_t)arn_rne_bf16(acc[1]) << 16)),
-                    (int)((uint32_t)arn_rne_bf16(acc[2]) | ((uint32_t)arn_rne_bf16(acc[3]) << 16)),
-                    (int)((uint32_t)arn_rne_bf16(acc[4]) | ((uint32_t)arn_rne_bf16(acc[5]) << 16)),
-                    (int)((uint32_t)arn_rne_bf16(acc[6]) | ((uint32_t)arn_rne_bf16(acc[7]) << 16)));
-                if (sub == 0) v0 = pk;
-                else          v1 = pk;
+                arn_push_peers2<WS, kSub>(s_ptab, peer_off, ki0, ki1, v0, v1);
             }
         }
 
         const ArnPackKargs* const kp1 = arn_karg_reload<ArnPackKargs>();
-        arn_seq_take(kp1->seq_ctrs, kp1->nbw, s_seq, s_slot_p2p);
-        const unsigned int sq = s_seq;
-        const size_t parity   = (size_t)s_slot_p2p;
-        const size_t stride16 = (size_t)kp1->slot_stride16;
-        const size_t peer_off = (parity * (size_t)WS + (size_t)kp1->rank) * stride16;
-
-        if (live) {
-#pragma unroll 1
-            for (int p = 0; p < WS - 1; ++p) {
-                int4* const dst = s_ptab.scratch[p] + peer_off;
-                dst[ki0] = v0;
-                if constexpr (kSub == 2) dst[ki1] = v1;
-            }
-        }
-
         arn_handshake<WS>(s_ptab, kp1->my_flags, bk, kp1->rank, sq);
         if (it + 1u == n_iters) arn_link_landed(kp1->link_gate, gword, kp1->gate_ctr, nb, tid);
 
@@ -1678,7 +1762,9 @@ void ar_nrank_wres_write_read_moe_gather_i8g_kernel(ArnPackKargs a0) {
 #pragma unroll
                         for (int s = 0; s < FIXED_NS; ++s) {
                             uint16_t* const sp = srow + (int64_t)s * N_DIM + c0;
-                            const uint4 in = (sub == 0) ? s_pre0[s] : *(const uint4*)sp;
+                            uint4 in;
+                            if constexpr (kSub == 2) in = (sub == 0) ? s_pre0[s] : s_pre1[s];
+                            else                     in = s_pre0[s];
                             const uint32_t sw[4] = { in.x, in.y, in.z, in.w };
                             const float gm = s_gamma[s], bt = s_beta[s], f1 = s_f1[s];
                             uint32_t o[4];
@@ -1801,10 +1887,10 @@ void sdsa_tp_nrank_q_exchange_kernel(
     const uint32_t tid = threadIdx.x;
     const uint32_t wpr = local_q >> 3;
 
+    arn_link_wake_ptr<WS>(ptab);
     arn_ptab_preload<WS>(ptab, s_ptab, tid);
     if constexpr (CH::on) r4d_chain_wait_vec();
     lds_barrier();
-    arn_link_wake<WS>(s_ptab);
 
     uint32_t my_r0 = 0u, my_rn = 0u;
     arn_row_slice_dev(M, WS, rank, my_r0, my_rn);
@@ -1891,10 +1977,10 @@ void sdsa_tp_nrank_o_exchange_i8g_kernel(
     const uint32_t swpr   = ng >> 2;
     const uint32_t rwords = qwpr + swpr;
 
+    arn_link_wake_ptr<WS>(ptab);
     arn_ptab_preload<WS>(ptab, s_ptab, tid);
     if constexpr (CH::on) r4d_chain_wait_vec();
     lds_barrier();
-    arn_link_wake<WS>(s_ptab);
 
     uint32_t my_r0 = 0u, my_rn = 0u;
     arn_row_slice_dev(M, WS, rank, my_r0, my_rn);
@@ -1999,10 +2085,11 @@ void mtp_ar_nrank_enorm_hnorm_had_quant_i8g_kernel(
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_ss[kWaves];
 
-    const uint32_t bk      = blockIdx.x;
-    const uint32_t nb      = gridDim.x;
+    const uint32_t lin     = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const uint32_t bk      = (fixed_half >= 0) ? lin : (lin >> 1u);
+    const uint32_t nb      = (fixed_half >= 0) ? gridDim.x : (gridDim.x >> 1u);
     const uint32_t half    = (fixed_half >= 0) ? (uint32_t)(fixed_half >= WS / 2 ? 1 : 0)
-                                               : blockIdx.y;
+                                               : (lin & 1u);
     const uint32_t tid     = threadIdx.x;
     const int      wave    = (int)(tid >> 5);
     const int      lane    = (int)(tid & 31u);
@@ -2017,12 +2104,12 @@ void mtp_ar_nrank_enorm_hnorm_had_quant_i8g_kernel(
                                                : (uint32_t)(N_DIM / 128)) : 0u;
     const bool do_ar = (half == 0u || fixed_half >= 0);
 
-    if (do_ar) arn_ptab_preload<WS>(ptab, s_ptab, tid);
-    if constexpr (CH::on) r4d_chain_wait_vec();
     if (do_ar) {
-        lds_barrier();
-        arn_link_wake<WS>(s_ptab);
+        arn_link_wake_ptr<WS>(ptab);
+        arn_ptab_preload<WS>(ptab, s_ptab, tid);
     }
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    if (do_ar) lds_barrier();
 
     for (uint32_t it = 0u; it < n_iters; ++it) {
         const uint32_t row  = bk + it * nb;
@@ -2045,19 +2132,12 @@ void mtp_ar_nrank_enorm_hnorm_had_quant_i8g_kernel(
                         hv1 = *(const uint4*)(hid + (int64_t)row * hid_ld + c_sub1);
                 }
             }
-            arn_seq_take(seq_ctrs, nbw, s_seq, s_slot);
+            arn_seq_take_bn(seq_ctrs, nbw, bk, nb, s_seq, s_slot);
             const unsigned int sq = s_seq;
             const size_t parity   = (size_t)s_slot;
             const size_t peer_off = (parity * (size_t)WS + (size_t)rank) * slot_stride16;
             const int4* const my_slot = my_base + parity * (size_t)WS * slot_stride16;
-            if (live) {
-#pragma unroll 1
-                for (int p = 0; p < WS - 1; ++p) {
-                    int4* const dst = s_ptab.scratch[p] + peer_off;
-                    dst[ki0] = v0;
-                    if constexpr (kSub == 2) dst[ki1] = v1;
-                }
-            }
+            if (live) arn_push_peers2<WS, kSub>(s_ptab, peer_off, ki0, ki1, v0, v1);
             arn_handshake<WS>(s_ptab, my_flags, bk, rank, sq);
             if (live) {
                 if (half == 0u) {
@@ -2171,10 +2251,10 @@ void mtp_ar_nrank_join_norm_had_quant_i8g_kernel(
     const uint32_t ki1     = ki0 + 32u;
     const uint32_t n_iters = (M + nb - 1u) / nb;
 
+    arn_link_wake_ptr<WS>(ptab);
     arn_ptab_preload<WS>(ptab, s_ptab, tid);
     if constexpr (CH::on) r4d_chain_wait_vec();
     lds_barrier();
-    arn_link_wake<WS>(s_ptab);
 
     for (uint32_t it = 0u; it < n_iters; ++it) {
         const uint32_t row  = bk + it * nb;
@@ -2202,14 +2282,7 @@ void mtp_ar_nrank_join_norm_had_quant_i8g_kernel(
         const size_t parity   = (size_t)s_slot;
         const size_t peer_off = (parity * (size_t)WS + (size_t)rank) * slot_stride16;
         const int4* const my_slot = my_base + parity * (size_t)WS * slot_stride16;
-        if (live) {
-#pragma unroll 1
-            for (int p = 0; p < WS - 1; ++p) {
-                int4* const dst = s_ptab.scratch[p] + peer_off;
-                dst[ki0] = v0;
-                if constexpr (kSub == 2) dst[ki1] = v1;
-            }
-        }
+        if (live) arn_push_peers2<WS, kSub>(s_ptab, peer_off, ki0, ki1, v0, v1);
         arn_handshake<WS>(s_ptab, my_flags, bk, rank, sq);
 
         float rf[kSub][8];
@@ -2328,10 +2401,10 @@ void mtp_ar_nrank_add2_rmsnorm_quant_i8_kernel(
     const uint32_t ki1     = ki0 + 32u;
     const uint32_t n_iters = (M + nb - 1u) / nb;
 
+    arn_link_wake_ptr<WS>(ptab);
     arn_ptab_preload<WS>(ptab, s_ptab, tid);
     if constexpr (CH::on) r4d_chain_wait_vec();
     lds_barrier();
-    arn_link_wake<WS>(s_ptab);
 
     for (uint32_t it = 0u; it < n_iters; ++it) {
         const uint32_t row  = bk + it * nb;
@@ -2363,14 +2436,7 @@ void mtp_ar_nrank_add2_rmsnorm_quant_i8_kernel(
         const size_t parity   = (size_t)s_slot;
         const size_t peer_off = (parity * (size_t)WS + (size_t)rank) * slot_stride16;
         const int4* const my_slot = my_base + parity * (size_t)WS * slot_stride16;
-        if (live) {
-#pragma unroll 1
-            for (int p = 0; p < WS - 1; ++p) {
-                int4* const dst = s_ptab.scratch[p] + peer_off;
-                dst[ki0] = v0;
-                if constexpr (kSub == 2) dst[ki1] = v1;
-            }
-        }
+        if (live) arn_push_peers2<WS, kSub>(s_ptab, peer_off, ki0, ki1, v0, v1);
         arn_handshake<WS>(s_ptab, my_flags, bk, rank, sq);
 
         float x[kSub][8];
@@ -2513,18 +2579,12 @@ int init_ar_nrank(const RadParam* p, int n_p, int rank, int world_size,
     }
     if (max_numel <= 0) return RAD_E_UNSUPPORTED;
 
-    int64_t slot_bytes = align16((int64_t)std::min<long long>(max_numel * 2LL, arn_slot_cap_bytes()));
-    if (pgeti_hi(p, n_p, "wire", 0) == 6) {
-        const int64_t min_w6 = (n >= 5632) ? kMinWht6Slot :
-                            (n >= 3072) ? kMinWht6NanoSlot :
-                            (n >= 1536) ? kMinWht6LatSlot : kMinWht6NanoLatSlot;
-        if (slot_bytes < min_w6) slot_bytes = min_w6;
-    }
-    if (slot_bytes < 16L) slot_bytes = 16L;
+    /* Pool one shared buffer set per (group, world, rank, host) sized at arn_slot_cap_bytes(). */
+    const int64_t slot_bytes = std::max<int64_t>(align16((int64_t)arn_slot_cap_bytes()), kMinWht6Slot);
 
     NemoArNrankInst* in = nullptr;
-    const int rc = arn_acquire_inst(ArnKey{ group, (int)world, rank, slot_bytes, host },
-                                    max_numel, &in);
+    const int rc = arn_acquire_inst(ArnKey{ group, (int)world, rank, host },
+                                    max_numel, slot_bytes, &in);
     if (rc != RAD_OK) return rc;
     *out_inst = in;
     return RAD_OK;
@@ -3375,7 +3435,7 @@ extern "C" int r4d_rad_nemo_mtp_ar_nrank_enorm_hnorm_had_quant_i8g(const RadArgs
 
 #define ARN_EH_EMIT(ND_, WS_, SUB_, CH_) \
     R4D_EMIT(st, (mtp_ar_nrank_enorm_hnorm_had_quant_i8g_kernel<ND_, WS_, SUB_, CH_>), \
-             dim3(nblk, gy), dim3(arn_trunk_thr(ND_)), 0, \
+             dim3(nblk * gy), dim3(arn_trunk_thr(ND_)), 0, \
              (const uint16_t*)temb->data, (const uint16_t*)thid->data, \
              (const float*)ten->data, (const float*)thn->data, \
              (int8_t*)tq->data, (float*)ts->data, (uint32_t)M, \
@@ -3746,10 +3806,10 @@ void ar_nrank_rmsnorm_had_quant_i8g_kernel(ArnRmsHqKargs a0) {
     const int      lane = (int)(tid & 31u);
     const uint32_t c0   = tid * 8u;
 
+    arn_link_wake_ptr<WS>(a0.ptab);
     arn_ptab_preload<WS>(a0.ptab, s_ptab, tid);
     if constexpr (CH::on) r4d_chain_wait_vec();
     lds_barrier();
-    arn_link_wake<WS>(s_ptab);
     if (tid == 0u) s_gword = arn_link_word(a0.link_gate, 0u);
 
     const uint32_t M_tot      = a0.M;
@@ -3774,8 +3834,7 @@ void ar_nrank_rmsnorm_had_quant_i8g_kernel(ArnRmsHqKargs a0) {
             const int4 v = *(const int4*)(kp0->x + (size_t)row * (size_t)kp0->x_ld + c0);
             if (single) self_one = v;
             const size_t ki = (size_t)lr * (size_t)kLWpr + (size_t)tid;
-#pragma unroll 1
-            for (int p = 0; p < WS - 1; ++p) (s_ptab.scratch[p] + peer_off)[ki] = v;
+            arn_push_peers1<WS>(s_ptab, peer_off, ki, v);
         }
 
         arn_handshake<WS>(s_ptab, kp0->my_flags, bk, kp0->rank, sq);

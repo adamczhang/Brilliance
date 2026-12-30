@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Brilliance: set the release version to the ship date, or check that the tree agrees on it.
 
-Releases after 0.4.6 are named by the day they ship, YYYY.MM.DD, tagged v<version> (README, "Updating",
-"Version names"; win/tools/brl_version.py has the rules and the ordering). The version is stored in one
+Releases after 0.4.6 are named by the day they ship, YYYY.MM.DD, tagged v<version>.
+win/tools/brl_version.py has the rules and the ordering. The version is stored in one
 place, BRILLIANCE_VERSION in win/cmake/RadWindows.cmake. The build identity, the package and ZIP names,
 MANIFEST.json, /version, the support report, the release commit's message and the Desktop app all read
 it from there. Between releases the tree carries the next expected date; the release sets the real ship
@@ -11,15 +11,15 @@ date with this script when its documents are finalized (release step 2).
     python -I win/tools/set-version.py 2026.12.13          set BRILLIANCE_VERSION (a real date, from 2026)
     python -I win/tools/set-version.py --today             the same, with today's local date
     python -I win/tools/set-version.py --show              print the version and where the docs name it
-    python -I win/tools/set-version.py --check [--today]   exit 1 unless README and PREVIEW name the
-                                                           version (with --today: and it is today's date)
+    python -I win/tools/set-version.py --check [--today]   check HISTORY, README and PREVIEW against the
+                                                           version and optionally today's date
 
 Options: --root DIR (the repository root; default: the checkout this file sits in, two levels up).
 Setting refuses a version older than the one in the tree (a release is never renumbered backwards) and
-anything that is not a ship-date version. Setting the version it already has changes nothing. The docs
-are not rewritten: README's "What's new in <ver>" and Status line and PREVIEW's title are release text,
-written at step 2, and --check confirms they agree. Standard library only; writes UTF-8 without a BOM
-and keeps the file's line endings.
+anything that is not a ship-date version. Setting the version it already has changes nothing.
+At release step 2, update HISTORY's first "What's new in <ver>" heading, README's Status line and
+PREVIEW's title by hand. Use --check to confirm they agree. This script uses the standard library
+and writes UTF-8 without a BOM, keeping the file's line endings.
 """
 import argparse
 import datetime
@@ -33,7 +33,7 @@ CMAKE = "win/cmake/RadWindows.cmake"
 CMAKE_RE = re.compile(r'^(set\(BRILLIANCE_VERSION ")([^"]*)(" CACHE INTERNAL)', re.M)
 # Where the release documents name the version (release step 2, item 2).
 DOC_CHECKS = (
-    ("README.md", re.compile(r"^## What's new in (\S+)\s*$", re.M), "README's first \"What's new in\" heading"),
+    ("HISTORY.md", re.compile(r"^## What's new in (\S+)\s*$", re.M), "HISTORY's first \"What's new in\" heading"),
     ("README.md", re.compile(r"^This guide covers Brilliance (\S+?)\.(?=\s|$)", re.M), "README's Status line"),
     ("win/PREVIEW.md", re.compile(r"^# Brilliance (\S+) for Windows\s*$", re.M), "PREVIEW's title"),
 )
@@ -92,8 +92,8 @@ def set_version(root, new, bv):
     with open(path, "wb") as fh:
         fh.write(text.encode("utf-8"))
     print("BRILLIANCE_VERSION: %s -> %s (%s)" % (old, new, CMAKE))
-    print("next: the release documents name %s (README's What's new and Status line, PREVIEW's title);"
-          " check with --check" % new)
+    print("Set HISTORY's first \"What's new in\" heading, README's Status line and PREVIEW's title to %s."
+          " Verify with --check." % new)
     return 0
 
 
@@ -102,7 +102,7 @@ def main(argv=None):
     ap.add_argument("version", nargs="?", help="the ship date as YYYY.MM.DD (e.g. 2026.12.13)")
     ap.add_argument("--today", action="store_true", help="use today's local date, the day the release ships")
     ap.add_argument("--show", action="store_true", help="print the version and where the docs name it")
-    ap.add_argument("--check", action="store_true", help="exit 1 unless README and PREVIEW name the version")
+    ap.add_argument("--check", action="store_true", help="exit 1 unless HISTORY, README and PREVIEW name the version")
     ap.add_argument("--root", default=os.path.normpath(os.path.join(HERE, "..", "..")))
     ap.add_argument("--date", help=argparse.SUPPRESS)  # tests: stands in for today's date (YYYY-MM-DD)
     a = ap.parse_args(argv)

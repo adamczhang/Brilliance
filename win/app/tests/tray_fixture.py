@@ -95,7 +95,7 @@ def private_notification_area():
     if isinstance(hwnd, OSError):
         raise hwnd
 
-    def reopen(desktop):
+    def click(desktop, message):
         def registration():
             while not packets.empty():
                 operation, target, ident, callback = packets.get_nowait()
@@ -108,11 +108,18 @@ def private_notification_area():
         except RuntimeError:
             # Some Shell_NotifyIcon implementations acknowledge registration
             # without sending the expected packet shape to this fixture.
-            desktop.post(0x8001, 1, 0x0203)
+            desktop.post(0x8001, 1, message)
             return False
-        desktop.post(callback, ident, 0x0203)  # WM_LBUTTONDBLCLK
+        desktop.post(callback, ident, message)
         return True
 
+    def reopen(desktop):
+        return click(desktop, 0x0203)  # WM_LBUTTONDBLCLK
+
+    def single_click(desktop):
+        return click(desktop, 0x0202)  # WM_LBUTTONUP
+
+    reopen.single_click = single_click
     reopen.refuse = refuse
     try:
         yield reopen

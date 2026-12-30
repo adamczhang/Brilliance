@@ -207,6 +207,11 @@ int main(void) {
     run(512, 256, "2.5", "mad", 1, 2, 32, 0);
     run(1024, 256, "0.5", "mad", 1, 2, 8, 0);
     run(2048, 256, "6.5", "mad", 1, 2, 64, 0);
+    test_tp2_seam_clip();
+    run(1024, 256, "4.5", "cub", 1, 2, 16, 0);
+    run(1024, 256, "5.25", "cub", 0, 2, 16, 1);
+    run(1024, 512, "6.5", "cub", 1, 3, 32, 0);
+    run(1024, 256, "7", "cub", 1, 2, 32, 1);
     printf("%s (%d failures)\n", FAILS ? "KTQI_RERANK_HOST FAIL" : "KTQI_RERANK_HOST PASS", FAILS);
     return FAILS ? 1 : 0;
 }

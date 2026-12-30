@@ -1,13 +1,13 @@
 # The gate runner
 
-`win/tools/gate_runner.py` runs a release's gates against one candidate package and writes one
-evidence record. The record ties every gate result to the candidate's identity: the ZIP's SHA-256
-and the source snapshot commit in its `MANIFEST.json`. Each gate gets exactly one verdict. A skip
+`win/tools/gate_runner.py` runs a release's gates against one candidate and writes one
+evidence record. The release plan ties each result to the SHA-256 hashes of Full, Server and
+the legacy bootstrap and to their shared source snapshot commit. Each gate gets exactly one verdict. A skip
 or a carryover is written down with its reason and is never counted as a pass.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File win\tools\gate-runner.ps1 `
-  -Plan <gate-plan.json> -Zip <Brilliance-<ver>-<commit>-win64.zip> -Out <evidence folder> `
+  -Plan <gate-plan.json> -Zip <Brilliance-<ver>-<commit>-win64-full.zip> -Out <evidence folder> `
   -Inputs <inputs.json> -Pkg <fresh unpack> -Source <build clone> -BuildLease <lease folder>
 ```
 
@@ -15,6 +15,28 @@ The same command without PowerShell is
 `python -I win/tools/gate_runner.py --plan ... --zip ... --out ... [--inputs ...] [--pkg ...] [--source ...]`.
 `-List` (`--list`) prints the plan's gates and exits. `--waivers <waivers.json>` (or the inputs' `waivers`
 path) applies the candidate's recorded waivers (see "Waivers" below).
+
+For the release plan, pass Full as `-Zip` and keep the following files together. Use the same
+version and first seven commit digits in each name. Each ZIP needs a matching `.sha256` file
+containing its lowercase hash, two spaces, the filename and a single LF.
+
+| Archive suffix | Purpose | Input hash | Package evidence |
+|---|---|---|---|
+| `-win64-full.zip` | Full edition | `expect.zip_sha256` | `S3.package_check` from `package-check.log` |
+| `-win64-server.zip` | Server edition | `vars.server_zip_sha256` | `S3.server` from `server/package-check.log` |
+| `-win64.zip` | Legacy updater handoff to Full | `vars.bootstrap_zip_sha256` | `S3.bootstrap` from `bootstrap/package-check.log` |
+
+The release plan sets `release_archives` on the identity gate. The runner verifies the two
+companion hashes against the files, checks all three manifests against the same clean commit
+and rejects a bootstrap that names an edition. The kit's `--parallel-package` checks on a
+single unpack verify only that edition. Changing any archive invalidates earlier release passes
+under `--resume`. Individual component updates remain disabled.
+
+The notes must include all three names and hashes. Update and sign-off logs must contain
+`ZIP SHA-256 <full-hash>`, `SERVER ZIP SHA-256 <server-hash>` and
+`BOOTSTRAP ZIP SHA-256 <bootstrap-hash>` on separate lines. For the ten release assets,
+`S5.assets` requires five checksum verification lines ending in `: OK`, one for each ZIP above
+and one each for the FFmpeg build and source archives.
 
 It writes these files in `-Out`:
 
@@ -105,7 +127,7 @@ Every gate has these fields:
 
 | Kind | What it does |
 |---|---|
-| `identity` | Hashes the ZIP and reads `MANIFEST.json` from inside it. It checks that `source_commit` is a full commit id, that `source_dirty` is false and that there is no BOM. The ZIP's name must be `Brilliance-<version>-<commit>-win64.zip` and match the manifest. A `.sha256` file beside the ZIP must hold the ZIP's hash. The inputs' `expect` values (`commit`, `version`, `upstream`, `zip_sha256`) must match. With `--source`, the clone must be at that commit with no tracked changes. If this gate fails, every other gate is `blocked`. |
+| `identity` | Hashes the ZIP and reads `MANIFEST.json` from inside it. It checks that `source_commit` is a full commit id, that `source_dirty` is false and that there is no BOM. The primary ZIP's name must end in `-win64-full.zip` or `-win64-server.zip` and match the manifest's package and edition. The runner checks its adjacent checksum file and the supplied `expect` values (`commit`, `version`, `upstream`, `zip_sha256`). With `--source`, the clone must be at that commit with no tracked changes. If this gate fails, every other gate is `blocked`. |
 | `manifest` | Checks every file in the ZIP against `MANIFEST.json`'s hashes: none missing, none unlisted, none changed. With `--pkg`, it checks the unpacked folder the same way. |
 | `command` | Runs `argv`, with optional `cwd` and `env`, without a window. It writes the output to `logs/<id>.log` and judges that log. With `"intake": true`, the inputs file may supply the log of a run made elsewhere instead; that log is judged by the same rules. `"lease": "build"` takes `--build-lease` around the command. |
 | `log` | Judges logs the inputs file names. It never runs anything. Use it for the snapshot report, card smoke summaries, the walkthrough record, asset checks, the notes and the review sign-off. |
@@ -161,9 +183,10 @@ candidate's evidence and is never committed. The record stores its hash.
 
 ```json
 {"schema": "brilliance-gate-inputs/1",
- "expect": {"commit": "<40 hex>", "version": "0.3.0"},
+ "expect": {"commit": "<40 hex>", "version": "<version>", "zip_sha256": "<Full SHA-256>"},
  "private_source": "<private commit the snapshot was made from>",
- "vars": {"model": "<minicpm .rad>", "port": "8071", "smoke": "<smoke.ps1>", "upstream_tag": "v2.2.0"},
+ "vars": {"model": "<minicpm .rad>", "port": "8071", "smoke": "<smoke.ps1>", "upstream_tag": "v2.2.0",
+          "server_zip_sha256": "<Server SHA-256>", "bootstrap_zip_sha256": "<bootstrap SHA-256>"},
  "evidence": {"S3.snapshot": {"log": "<snapshot report>"},
               "S4.models": {"logs": ["<family 1 summary>", "<family 2 summary>"]}},
  "skips": [{"gate": "S4.walkthrough", "reason": "..."}],
@@ -199,7 +222,7 @@ hashes it.
   {"gate": "S3.package_check", "line": "FAIL Nano excludes ... nemochonk-nano-native.recipe",
    "unmet": ["^every check passed"],
    "reason": "...", "approved_by": "...", "date": "2026-12-19", "candidate": {"commit": "<40 hex>"}},
-  {"gate": "S3.host_suite", "test": "q4g_pack_windows", "status": "Failed",
+  {"gate": "S3.host_suite", "test": "package_inventory_test", "status": "Failed",
    "reason": "...", "approved_by": "...", "date": "2026-12-19", "candidate": {"commit": "<40 hex>"}}]}
 ```
 

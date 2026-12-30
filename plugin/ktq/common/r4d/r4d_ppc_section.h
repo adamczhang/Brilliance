@@ -3,12 +3,15 @@
  *
  * The KTQ collectives meet in a table of pointers inside one process. In a process-per-card job a
  * peer is another process, so nobody else ever arrives there. This helper gives them libr4d's meeting
- * place instead (libr4d/r4d_mbsec.h): one named section for each instance, at fixed offsets, that
- * every rank maps and registers for its own card. A peer's buffers are then this rank's own card
- * address plus an offset, and no pointer is published.
+ * place instead (vendored unaltered common/r4d/r4d_mbsec.h, with r4d_brt_mailbox.h, from local
+ * libr4d/): one named section for each instance, at fixed offsets, that every rank maps and registers
+ * for its own card. A peer's buffers are then this rank's own card address plus an offset, and no
+ * pointer is published.
  *
  * It follows libr4d's switch, BRILLIANCE_MAILBOX_SECTIONS, which the engine turns on for every rank
  * of a job. With the switch off nothing here runs and the plugin's own meeting is unchanged.
+ * On Windows the include is unconditional: a missing or misplaced vendored header must fail the
+ * build, not silently disable KTQ_PPC_SECTIONS.
  *
  * THE NAME is `Local\Brilliance-<job>-g<group>-w<world>-<kind>-<key>-<k>`: the instance's own cache
  * key, and <k> the k-th instance of that key this rank has built. Ranks therefore meet by what the
@@ -24,11 +27,11 @@
  * The registration is passed in, so tests/ktq_ppc_section_test.cpp drives all of this without a card. */
 #pragma once
 
-#if defined(_WIN32) && __has_include("../../../../libr4d/r4d_mbsec.h")
+#if defined(_WIN32)
 #define KTQ_PPC_SECTIONS 1
 #include "r4d_ar_abort.h"
 
-#include "../../../../libr4d/r4d_mbsec.h"
+#include "r4d_mbsec.h"
 #include "rad_abi.h"
 
 #include <cstdint>

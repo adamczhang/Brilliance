@@ -19,13 +19,47 @@
 #define KTQ_HOST_TABLE_H
 
 #include <arch/rad_arch.h>
+#include <rad_plugin.h>
 #include "ktq_eblock.h"
 #include "ktq_hpack.h"
 
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace rad {
 namespace ktq {
+
+inline const char* eblock_placement_normalize(const char* v) {
+    if (!v || !*v || std::strcmp(v, "auto") == 0) return nullptr;
+    if (std::strcmp(v, "ram") == 0) return "ram";
+    if (std::strcmp(v, "vram") == 0) return "vram";
+    if (std::strcmp(v, "disk") == 0) return "disk";
+    return nullptr;
+}
+
+inline const char* eblock_placement_from(const RadModelMeta* meta) {
+    if (const char* r = eblock_placement_normalize(std::getenv("RADIANCE_KTQ_EBLOCK_PLACEMENT")))
+        return r;
+    if (meta) {
+        if (meta->options && meta->n_options > 0) {
+            for (const char* k : { "engram-placement", RAD_OPTION_PARAM_PREFIX "engram-placement" }) {
+                if (const char* r = eblock_placement_normalize(
+                        rad_param_gets(meta->options, meta->n_options, k, nullptr)))
+                    return r;
+            }
+        }
+        for (const char* k : { RAD_OPTION_PARAM_PREFIX "engram-placement", "engram-placement" }) {
+            if (const char* r = eblock_placement_normalize(rad_meta_gets(meta, k, nullptr)))
+                return r;
+        }
+    }
+    return "disk";
+}
+
+inline const char* eblock_placement_env() {
+    return eblock_placement_from(nullptr);
+}
 
 struct KtqHostTable {
     enum class Kind {
@@ -49,6 +83,7 @@ struct KtqHostTable {
     bool       has_scale    = false;
     bool       global_scale = false;
     bool       has_lut      = false;
+    const char* eblock_site = "disk"; /* "disk" (host mmap), "ram" (pinned zero-copy), "vram" */
 
     /* Planes: w0=codes, w1=scale, w2=table(opt)
      * Packed: w0=header, w1=offsets, w2=stream, w3=scale(opt)
@@ -62,6 +97,11 @@ struct KtqHostTable {
     bool is_planes() const { return kind == Kind::Planes; }
     bool is_packed() const { return kind == Kind::Packed; }
     bool is_eblock() const { return kind == Kind::EBlock; }
+    bool eblock_device() const {
+        return is_eblock() && eblock_site &&
+               (std::strcmp(eblock_site, "ram") == 0 || std::strcmp(eblock_site, "vram") == 0 ||
+                std::strcmp(eblock_site, "device") == 0);
+    }
     /* The rows are the checkpoint's BF16 values, bit for bit. */
     bool lossless_bf16() const { return is_eblock() || (is_packed() && !has_scale); }
 
@@ -80,7 +120,7 @@ struct KtqHostTable {
     }
 
     static bool probe(const RadEncoding& te, int64_t n_rows, int64_t n_cols,
-                      KtqHostTable* out = nullptr) {
+                      KtqHostTable* out = nullptr, const RadModelMeta* meta = nullptr) {
         if (n_rows <= 0 || n_cols <= 0) return false;
         KtqHostTable t{};
         t.rows = n_rows;
@@ -117,6 +157,7 @@ struct KtqHostTable {
                 return false;
             t.kind = Kind::EBlock;
             t.codes_dtype = RAD_U11;
+            t.eblock_site = eblock_placement_from(meta);
             if (out) *out = t;
             return true;
         }
@@ -159,8 +200,8 @@ struct KtqHostTable {
 
     int declare_weights(RadBuilder* b, rad::arch::Names& nm, const char* src, const char* stem,
                         int64_t n_rows, int64_t n_cols, const RadEncoding& te,
-                        bool primary_name_is_src = false) {
-        if (!probe(te, n_rows, n_cols, this)) return RAD_E_DTYPE;
+                        bool primary_name_is_src = false, const RadModelMeta* meta = nullptr) {
+        if (!probe(te, n_rows, n_cols, this, meta)) return RAD_E_DTYPE;
         using namespace rad::arch;
         if (kind == Kind::Planes) {
             w0 = primary_name_is_src
@@ -178,16 +219,19 @@ struct KtqHostTable {
             return (w0 && w1 && (!has_lut || w2)) ? RAD_OK : RAD_E_INVAL;
         }
         if (kind == Kind::EBlock) {
+            const bool ram_pin = eblock_site && std::strcmp(eblock_site, "ram") == 0;
+            const int acc_bulk = ram_pin ? RAD_ACCESS_PER_REQUEST : RAD_ACCESS_VOCAB;
+            const int acc_hdr  = ram_pin ? RAD_ACCESS_PER_REQUEST : RAD_ACCESS_PER_TOKEN;
             w0 = primary_name_is_src
                      ? decl_view(b, src, nullptr, "codes", codes_dtype, { rows, width },
-                                 RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model())
+                                 acc_bulk, RAD_SHARD_NONE, grp_model())
                      : decl_view(b, nm.f("%s.codes", stem), src, "codes", codes_dtype,
-                                 { rows, width }, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+                                 { rows, width }, acc_bulk, RAD_SHARD_NONE, grp_model());
             w1 = decl_view(b, nm.f("%s.header", stem), src, "header", RAD_U8,
-                           { 1, KTQ_EBLOCK_HEADER_BYTES }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                           { 1, KTQ_EBLOCK_HEADER_BYTES }, acc_hdr, RAD_SHARD_NONE,
                            grp_model());
             w2 = decl_view(b, nm.f("%s.exc", stem), src, "exc", RAD_U8, { exc_cap, width + 4 },
-                           RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+                           acc_bulk, RAD_SHARD_NONE, grp_model());
             w3 = 0;
             return (w0 && w1 && w2) ? RAD_OK : RAD_E_INVAL;
         }
@@ -234,9 +278,10 @@ struct KtqHostTable {
         }
         if (kind == Kind::EBlock) {
             ps.push_back(RAD_STR("dtype", dtype));
+            if (eblock_device()) ps.push_back(RAD_STR("site", eblock_site));
             const rad_weight wt[3] = { w0, w1, w2 };
             const rad_op raw = rad_decl_op(b, "embed_lookup_eblock", ps.data(), (int)ps.size(), wt, 3);
-            if (in_ids && in_ahead) return rw(b, raw, { in_ids, in_ahead }, { out_host });
+            if (in_ids && in_ahead && !eblock_device()) return rw(b, raw, { in_ids, in_ahead }, { out_host });
             return in_ids ? rw(b, raw, { in_ids }, { out_host }) : rw(b, raw, {}, { out_host });
         }
         if (has_scale && !global_scale && group > 0) ps.push_back(RAD_INT("group", group));
@@ -251,7 +296,8 @@ struct KtqHostTable {
     void issue(RadCtx* c, rad_op op, int64_t n_rows, const RadOperand& ids_opd,
                const RadOperand& out_opd, const RadOperand& ahead_opd = RAD_NONE) const {
         if (kind == Kind::EBlock) {
-            RAD_ISSUE_N(c, op, n_rows, ids_opd, RAD_W(w0), RAD_W(w1), RAD_W(w2), out_opd, ahead_opd);
+            RAD_ISSUE_N(c, op, n_rows, ids_opd, RAD_W(w0), RAD_W(w1), RAD_W(w2), out_opd,
+                        eblock_device() ? RAD_NONE : ahead_opd);
         } else if (kind == Kind::Planes) {
             RAD_ISSUE_N(c, op, n_rows, ids_opd, RAD_W(w0), RAD_W(w1),
                         w2 ? RAD_W(w2) : RAD_NONE, out_opd);

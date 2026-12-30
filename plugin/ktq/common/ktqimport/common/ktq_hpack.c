@@ -94,7 +94,7 @@ uint8_t ktq_hpack_f32_to_e4m3(float f) {
     if (af == 0.0f) return sign;
     /* Nearest-even quantization over the 126 finite non-negative E4M3FN values. */
     if (af < ldexpf(1.0f, -6)) {
-        /* Subnormal regime: multiples of 2^-9 in [0..7] -> or promotes to 1.0 * 2^-6 (0x08). */
+        /* Subnormal regime: multiples of 2^-9 in [0..7], or promotes to 1.0 * 2^-6 (0x08). */
         const float scaled = ldexpf(af, 9);
         const int q = (int)nearbyintf(scaled);
         if (q <= 0) return sign;

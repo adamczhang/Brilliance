@@ -4,7 +4,8 @@
     python -I win/tools/scoop_manifest.py --assets DIR [--out FILE]
 
 DIR is the release's assets folder (what the release uploads to GitHub): it holds
-exactly one Brilliance-<ver>-<sha>-win64.zip and its .sha256 (sha256sum format). The manifest takes
+exactly one Brilliance-<ver>-<sha>-win64-full.zip and its .sha256 (sha256sum format).
+Scoop ignores Server and the plain -win64.zip legacy bootstrap. The manifest takes
 the version from the name, the URL GitHub will serve it from, and the hash from the .sha256, after
 checking the ZIP against it. Nothing is published: where the bucket lives is decided separately.
 
@@ -25,8 +26,8 @@ import re
 import sys
 
 REPO = "adamczhang/Brilliance"
-ZIP_RE = re.compile(r"^Brilliance-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-([0-9a-f]{7,40})-win64\.zip$")
-CHECKVER_REGEX = r"/download/v(?<version>[\d.]+)/Brilliance-[\d.]+-(?<sha>[0-9a-f]{7,40})-win64\.zip"
+ZIP_RE = re.compile(r"^Brilliance-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-([0-9a-f]{7,40})-win64-full\.zip$")
+CHECKVER_REGEX = r'/download/v(?<version>[\d.]+)/Brilliance-[\d.]+-(?<sha>[0-9a-f]{7,40})-win64-full\.zip(?="|$)'
 
 
 def sha256(path):
@@ -42,7 +43,7 @@ def manifest_for(assets):
     problems = []
     zips = sorted(n for n in os.listdir(assets) if ZIP_RE.match(n))
     if len(zips) != 1:
-        return None, ["%s holds %d Brilliance-<ver>-<sha>-win64.zip files; one is needed" % (assets, len(zips))]
+        return None, ["%s holds %d Brilliance-<ver>-<sha>-win64-full.zip files; one is needed" % (assets, len(zips))]
     name = zips[0]
     m = ZIP_RE.match(name)
     version = m.group(1)
@@ -77,7 +78,7 @@ def manifest_for(assets):
         "persist": "Brilliance\\user",
         "checkver": {"url": "https://api.github.com/repos/%s/releases/latest" % REPO, "regex": CHECKVER_REGEX},
         "autoupdate": {"architecture": {"64bit": {
-            "url": "https://github.com/%s/releases/download/v$version/Brilliance-$version-$matchSha-win64.zip" % REPO,
+            "url": "https://github.com/%s/releases/download/v$version/Brilliance-$version-$matchSha-win64-full.zip" % REPO,
             "hash": {"url": "$url.sha256"}}}},
     }
     return man, problems

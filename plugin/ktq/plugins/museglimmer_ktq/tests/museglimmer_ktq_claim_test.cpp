@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* museglimmer_ktq_claim_test.cpp -- verify ABI 52 claim exports, chat format, and rad_arch_probe
+/* museglimmer_ktq_claim_test.cpp -- verify ABI 53 claim exports, chat format, and rad_arch_probe
  * for museglimmer_ktq.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
@@ -58,7 +58,7 @@ void check_probe(void* h) {
     text_meta.m.quant = "ktq";
     text_meta.build();
     RadArchProbe p_text{};
-    check(probe_fn(&text_meta.m, &p_text) == RAD_OK && p_text.shape_probe_ok == 0 &&
+    check(probe_fn(&text_meta.m, &p_text) == RAD_OK && p_text.shape_probe_ok == 1 &&
           p_text.chain_pays == RAD_CHAIN_ALWAYS && p_text.ar_slots_bounded == 1 &&
           p_text.draft_depth == 0 && p_text.draft_depth_fixed == 0 && p_text.enc_merge == 0,
           "rad_arch_probe text-only fields");
@@ -68,7 +68,7 @@ void check_probe(void* h) {
     v10_meta.build();
     RadArchProbe p_v10{};
     check(probe_fn(&v10_meta.m, &p_v10) == RAD_OK && p_v10.enc_merge == 4 &&
-          p_v10.chain_pays == RAD_CHAIN_ALWAYS && p_v10.shape_probe_ok == 0,
+          p_v10.chain_pays == RAD_CHAIN_ALWAYS && p_v10.shape_probe_ok == 1,
           "rad_arch_probe Muse 1.0 vision enc_merge == 4");
 
     MetaPack v15_meta = v10_meta;
@@ -81,7 +81,7 @@ void check_probe(void* h) {
     check(probe_fn(&v15_meta.m, &p_v15) == RAD_OK && p_v15.enc_merge == 16 &&
           p_v15.draft_depth == 15 && p_v15.draft_depth_fixed == 1 &&
           p_v15.tree_pays == 0 && p_v15.chain_pays == RAD_CHAIN_ALWAYS &&
-          p_v15.ar_slots_bounded == 1 && p_v15.shape_probe_ok == 0,
+          p_v15.ar_slots_bounded == 1 && p_v15.shape_probe_ok == 1,
           "rad_arch_probe Muse 1.5 vision vcr=4 (enc_merge=16) + DFlash2 (depth=15 fixed, tree_pays=0 default)");
 
     setenv("RADIANCE_MUSE_DRAFT_TREE", "1", 1);
@@ -130,7 +130,7 @@ void check_plugin_options(void* h) {
     check(cnt_fn != nullptr && at_fn != nullptr,
           "rad_plugin_option_{count,at} present (issue #64)");
     if (!cnt_fn || !at_fn) return;
-    check(cnt_fn() == 1, "rad_plugin_option_count == 1");
+    check(cnt_fn() == 2, "rad_plugin_option_count == 2");
     const RadOptionSpec* s = at_fn(0);
     check(s != nullptr, "rad_plugin_option_at(0) present");
     if (s) {
@@ -143,7 +143,11 @@ void check_plugin_options(void* h) {
         check(s->help != nullptr && std::strstr(s->help, "i8") != nullptr,
               "option help states the i8 requirement");
     }
-    check(at_fn(-1) == nullptr && at_fn(1) == nullptr, "rad_plugin_option_at bounds");
+    const RadOptionSpec* verify = at_fn(1);
+    check(verify && verify->key && !std::strcmp(verify->key, "int8-verify") &&
+          verify->type == RAD_OPT_ENUM && verify->n_values == 3 &&
+          verify->deflt && !std::strcmp(verify->deflt, "auto"), "int8-verify enum defaults to auto");
+    check(at_fn(-1) == nullptr && at_fn(2) == nullptr, "rad_plugin_option_at bounds");
 }
 
 void claims(const std::string& so) {

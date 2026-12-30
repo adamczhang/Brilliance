@@ -22,7 +22,7 @@
  *   vision: a 27-layer ViT (1152 wide, patch 16) and a two-convolution projector with a newline
  *     row closing each merged row (hyv4flash_vision.h); the trunk then rotates at M-RoPE positions
  *
- * ============================== THE GRAPH (PLAN sec. 1.2) ==============================
+ * ============================== THE GRAPH ==============================
  *
  * A step: the token embedding copied into every stream; per layer the Engram add in front of
  * layers 1, 11, 21 and 31 (hyv4flash_engram.h), the attention connection (ihc_pre, attn_norm),
@@ -30,13 +30,13 @@
  * feed-forward connection, the feed-forward (hyv4flash_moe.h), ihc_post; at the end the head's
  * collapse (ihc_pre over hc_head), the final norm and the lm_head into the declared logits.
  *
- * Served: one, two or four ranks (PLAN sec. 1.5: whole heads a rank, the dense and shared widths
+ * Served: one, two or four ranks (whole heads a rank, the dense and shared widths
  * split, KTQ routed experts sliced by width across ranks by default with whole-expert EP
  * fallback, the lm_head by vocabulary, two exact all-reduces a layer, the rest replicated;
- * split_ranks, Ffn::place), the text trunk, bf16 or quantised (PLAN Section 4.3): the routed experts in
+ * split_ranks, Ffn::place), the text trunk, bf16 or quantised: the routed experts in
  * KTQ (mad codebook) or plain bf16, the trunk linears bf16 or int8 (Lin: rotated or not,
  * IQ8R, the IQR trellis such as u5), the lm_head bf16 or int8, the Engram table bf16 or E4M3 rows. Refused
- * by name: other worlds, a trunk linear in another form, a quantised embedding, kv_b (DECISIONS U2),
+ * by name: other worlds, a trunk linear in another form, a quantised embedding, kv_b,
  * Engram projection or f32 parameter. Pictures and video through the tower
  * (hyv4flash_vision.h; the trunk then rotates at M-RoPE positions, `imrope_gptj`). DFly2 is
  * served at one, two or four ranks (split as the sparse layers) as a block drafter (hyv4flash_dfly.h)
@@ -45,7 +45,7 @@
  * dfly_num_hidden_layers > 0, and declaration skips DFly2 cleanly if its weights are absent
  * from the container or checkpoint); elsewhere it says why it is not served.
  *
- * The caches (PLAN sec. 1.3): the sliding layers' latent rows in a window group (block 16), the sparse
+ * The caches: the sliding layers' latent rows in a window group (block 16), the sparse
  * layers' in a full group of block 4 (a page is one indexer group, so the indexer's table is the
  * attention's), the indexer's pooled keys (block 4, one rotated key a page) and its raw-key tail
  * (a linear state of ratio + speculation rows), and each Engram layer's token history (a CONV
@@ -64,6 +64,8 @@
 
 #include "chat.h"
 
+#include <algorithm>
+#include <dlfcn.h>
 #include <functional>
 #include <memory>
 #include <string>
@@ -162,6 +164,38 @@ inline bool& pipe_said() {
  * tokens (the chat template included), and the probe reads the same count back. */
 constexpr int64_t kCvecTapRows = 192;
 
+/* The prefill_tail derivation's layout (abi/rad_runtime.h, RadBatch::prefill_tail_h):
+ * [rows, decode_rows, cu[S+1], prefill_cu[P+1], original_row[m], position[m],
+ * three rotary planes of m when the step carries rope_pos (an encoder is declared),
+ * ckpt_cu[3] when it carries ckpt_cut]. Both declare() and step() derive offsets from here. */
+struct TailLayout {
+    int64_t cu, pf_cu, ids, pos, rope, ckpt, end;
+    TailLayout(int64_t S, int64_t P, int64_t m, bool rope_planes)
+        : cu(2), pf_cu(cu + S + 1), ids(pf_cu + P + 1), pos(ids + m), rope(pos + m),
+          ckpt(rope + (rope_planes ? 3 * m : 0)), end(ckpt + 3) {}
+};
+
+#ifdef KTQ_TEST_HOOKS
+inline const void* (*&tail_host_ptr_hook())(RadCtx*, rad_buf) {
+    static const void* (*hook)(RadCtx*, rad_buf) = nullptr;
+    return hook;
+}
+#endif
+
+inline const void* tail_host_ptr(RadCtx* c, rad_buf buf) {
+#ifdef KTQ_TEST_HOOKS
+    if (auto fn = tail_host_ptr_hook()) return fn(c, buf);
+#endif
+    using HostPtrFn = const void* (*)(RadCtx*, rad_buf);
+    static const HostPtrFn sym = []() -> HostPtrFn {
+        void* self = dlopen(nullptr, RTLD_LAZY);
+        void* p = self ? dlsym(self, "rad_buf_host_ptr") : dlsym(RTLD_DEFAULT, "rad_buf_host_ptr");
+        if (self) dlclose(self);
+        return reinterpret_cast<HostPtrFn>(p);
+    }();
+    return sym ? sym(c, buf) : nullptr;
+}
+
 struct Layer {
     bool sliding = false;
     int engram = -1;      /* index into Model::engrams, -1 for none */
@@ -173,7 +207,7 @@ struct Layer {
     Ffn ffn{};
     Tap t_stream_in{}, t_attn_x{}, t_attn_post{}, t_mid{}, t_ffn_x{}, t_ffn_post{}, t_ffn_in{},
         t_resid{};
-    /* The iHC junctions (WP16.2): attention -> feed-forward, and the feed-forward -> the next
+    /* The iHC junctions: attention -> feed-forward, and the feed-forward -> the next
      * layer's attention (or the head; tail 0 when an Engram opens the next layer). */
     Junction j_mid{}, j_end{};
     /* Control-vector projection of the wide stream, after this layer's final write. */
@@ -198,10 +232,14 @@ struct Model {
     MoeWire mw{};
     EngramWire ew{};
     rad_buf x0 = 0, dense_gu = 0, dense_ff = 0, dense_out = 0, final_hidden = 0, logit_input = 0,
-            logits = 0;
+            logits = 0, logits_pad = 0, logits_span = 0, tail_meta = 0;
     rad_kvgroup kv_sparse = 0, kv_sliding = 0, kv_index = 0, kv_tail = 0, kv_engram = 0;
     rad_weight token = 0, head = 0, final_gain = 0;
-    rad_op embed = 0, op_stream = 0, op_norm = 0, op_gather = 0, op_head = 0;
+    rad::ktq::KtqDenseWeight wt_head{};
+    int64_t head_rows = 0, head_col_off = 0, head_vocab = 0, head_span_rows = 0;
+    bool head_padded = false;
+    rad_op embed = 0, op_stream = 0, op_norm = 0, op_gather = 0, op_head = 0, op_head_span = 0,
+           op_head_gather = 0, op_logits_slice = 0, pack_h = 0, pack_post = 0, unpack_hidden = 0;
     bool stream_hc_enter = false;
     Hyper hc_head{};
     std::vector<Layer> layers;
@@ -237,8 +275,7 @@ static std::unique_ptr<Model> models[MAX_SLOTS];
  * sizes to size the activation arena's levels, lends the memory above a level to the expert slab
  * while steps stay that small, and arms the prefill stager above the largest level. Such a declare
  * must leave the state step() reads alone, so it fills this model instead (nemotronh's and
- * glm5next's probe_model); the engine runs one per (level, rank) in parallel threads. The friend's
- * plugin measured the loan at 10.6 -> 24 tok/s decode on the real model at TP2 (tiered experts). */
+ * glm5next's probe_model); the engine runs one per (level, rank) in parallel threads. */
 static thread_local std::unique_ptr<Model> probe_model;
 
 /* ------------------------------------------------------------------ the config */
@@ -422,9 +459,8 @@ struct Decl {
     /* Where a single-plane weight's handle is recorded, by declared name (the drafter's ops read
      * them); null records nothing. */
     std::map<std::string, rad_weight>* rec = nullptr;
-    /* The ranks a RAD_SHARD_ROW / RAD_SHARD_COL weight splits over (the drafter at TP,
-     * kernels/dfly2.md sec. 3.6). At one rank every weight is declared whole and unsharded, as the
-     * container holds it. */
+    /* The ranks a RAD_SHARD_ROW / RAD_SHARD_COL weight splits over (the drafter at TP).
+     * At one rank every weight is declared whole and unsharded, as the container holds it. */
     int world = 1;
     /* A drafter linear stored quantised in a form the trunk's `Lin` reads is not declared here: the
      * drafter's own declare takes it over (hyv4flash_dfly.h proj), sliced at TP. Until the drafter
@@ -451,8 +487,38 @@ struct Decl {
                const std::vector<int64_t>& parts = {}) {
         RadEncoding e{};
         if (defer && m.df.served && weight_enc(b, name, &e) && e.n_planes > 1) {
+            const int64_t n = shape.size() > 0 ? shape[0] : 0;
             const int64_t k = shape.size() > 1 ? shape[1] : 0;
+            const int64_t n_local = (world > 1 && shard == RAD_SHARD_ROW) ? (n / world) : n;
             const int64_t k_local = (world > 1 && shard == RAD_SHARD_COL) ? (k / world) : k;
+            if (ktqi_encoding_is(&e)) {
+                int hm = 0, hcb = 0, hstk = 0, hr16 = 0;
+                int64_t her = 0, hec = 0;
+                bool parts_ok = true;
+                if (world > 1 && shard == RAD_SHARD_ROW) {
+                    for (int64_t p : parts)
+                        if ((p / world) % 128 != 0) parts_ok = false;
+                }
+                const bool ktq_ok =
+                    ktqi_encoding_read_r16(&e, &hm, &hcb, &hstk, &her, &hec, &hr16) == RAD_OK &&
+                    hr16 == 0 && n_local > 0 && k_local > 0 && (n_local % 128 == 0) &&
+                    (k_local % 128 == 0) && parts_ok;
+                if (ktq_ok) {
+                    ++m.df.n_quant;
+                    Decl self = *this;
+                    defer->push_back([self, name, shape, shard, parts]() mutable {
+                        return self.mat(name, shape, shard, parts);
+                    });
+                    return RAD_OK;
+                }
+                char en[256];
+                rad_enc_format(&e, en, sizeof en);
+                m.df.why_buf = std::string("'") + name + "' is " + en + " (per-rank [" +
+                               std::to_string(n_local) + ", " + std::to_string(k_local) +
+                               "]), which does not satisfy ktqi_dense 128-feature alignment";
+                m.df.refuse(m.df.why_buf.c_str());
+                return mat(name, shape, shard, parts);
+            }
             const int64_t g8 = linear_w8h_group(e);
             if (Dfly::lin_reads(e) && g8 > 0 && k_local > 0 && k_local % g8 == 0) {
                 ++m.df.n_quant;
@@ -470,8 +536,9 @@ struct Decl {
                                std::to_string(k_local) + " (use group <= K or bf16)";
             else
                 m.df.why_buf = std::string("'") + name + "' is " + en +
-                               ", which a draft linear does not read (bf16, int8 i8*bf16[1x128] "
-                               "optionally /fwht128, IQ8R, or a form the rotated int8 GEMM decodes)";
+                               ", which a draft linear does not read (bf16, ktqi cub/mad, int8 "
+                               "i8*bf16[1x128] optionally /fwht128, IQ8R, or a form the rotated "
+                               "int8 GEMM decodes)";
             m.df.refuse(m.df.why_buf.c_str());
         }
         return mat(name, shape, shard, parts);
@@ -529,6 +596,29 @@ struct Decl {
         int64_t rows = 1, cols = 1;
         std::vector<int64_t> dims(shape);
         rad_enc_view((uint32_t)dims.size(), dims.data(), &rows, &cols);
+        if (ktqi_encoding_is(&e)) {
+            int hm = 0, hcb = 0, hstk = 0, hr16 = 0;
+            int64_t her = 0, hec = 0;
+            if (ktqi_encoding_read_r16(&e, &hm, &hcb, &hstk, &her, &hec, &hr16) != RAD_OK)
+                return RAD_E_INVAL;
+            if (her > 0) rows = her;
+            if (hec > 0) cols = hec;
+            auto decl_ktq_view = [&](const char* suf, const char* role, uint32_t dt, int64_t r0,
+                                     int64_t c0) {
+                const char* view = m.nm.ckpt("%s.%s", name, suf);
+                RadWeightDecl d = weight_decl(dt, { r0, c0 }, access, RAD_SHARD_NONE, g, nullptr, 0);
+                d.optional = optional;
+                d.source = name;
+                d.planes = role;
+                return rad_decl_weight(b, view, &d) != 0;
+            };
+            if (!decl_ktq_view("record", "record", RAD_U32, rows / 16, ktqi_row_words(cols, hm)) ||
+                !decl_ktq_view("suh", "suh", RAD_F16, 1, cols) ||
+                !decl_ktq_view("svh", "svh", RAD_F16, rows, 1) ||
+                (hstk && !decl_ktq_view("suh1", "suh.1", RAD_F16, 1, cols)))
+                return RAD_E_INVAL;
+            return RAD_OK;
+        }
         std::string stem(name);
         if (stem.size() > 7 && stem.compare(stem.size() - 7, 7, ".weight") == 0)
             stem.resize(stem.size() - 7);
@@ -798,9 +888,8 @@ static rad_kvgroup latent_group(RadBuilder* b, Names& nm, bool sliding, int64_t 
         if (L <= 0 || L % 128 != 0 || R <= 0 || (R & 1) != 0) return 0;
         const int64_t rb = x07_row_bytes(L, R);
         /* Stock Radiance computes rad_kv_row_elems(RAD_I8, head_dim) = 2 * head_dim + 4
-         * across pool sizing, host mirror pitch, prefix cache, and kvbind. Since rb - 4 is
-         * even whenever L % 128 == 0 and R % 2 == 0, setting head_dim to (rb - 4) / 2
-         * allocates and binds exact 656 B X-07 rows without core patches. */
+         * across pool sizing, host mirror pitch, prefix cache, and kvbind. Since rb - 4 is even
+         * whenever L % 128 == 0 and R % 2 == 0, this allocates exact 656 B rows. */
         d.dtype = RAD_I8;
         d.head_dim = (rb - 4) / 2;
     } else {
@@ -810,7 +899,7 @@ static rad_kvgroup latent_group(RadBuilder* b, Names& nm, bool sliding, int64_t 
     return rad_decl_kv_group(b, nm.f(sliding ? "kv_latent_sliding" : "kv_latent_sparse"), &d);
 }
 
-static int buffers(RadBuilder* b, Model& m) {
+static int buffers(RadBuilder* b, Model& m, const RadModelMeta* meta) {
     auto& s = m.s;
     auto& g = m.g;
     auto& nm = m.nm;
@@ -830,7 +919,8 @@ static int buffers(RadBuilder* b, Model& m) {
     m.final_hidden = decl_b(b, nm.f("final_hidden"), RAD_BF16, { T, E },
                             m.df.served ? RAD_BUF_PERSIST : RAD_BUF_TRANSIENT);
     m.logit_input = bf("logit_input", { g.max_logit_rows, E });
-    m.logits = decl_b(b, nm.f("logits"), RAD_F32, { g.max_logit_rows, g.n_vocab });
+    m.logits = decl_b(b, nm.f("logits"), RAD_F32,
+                      { g.max_logit_rows, m.head_vocab > 0 ? m.head_vocab : g.n_vocab });
     if (!m.tr.h || !m.tr.x || !m.tr.post || !m.tr.xn || !m.tr.y || !m.x0 || !m.final_hidden ||
         !m.logit_input || !m.logits)
         return RAD_E_INVAL;
@@ -871,12 +961,12 @@ static int buffers(RadBuilder* b, Model& m) {
         if (!m.dense_gu || !m.dense_out) return RAD_E_INVAL;
     }
     m.ew.all = &m.eg_all;
-    if (!s.engram_layers.empty()) RAD_ARCH_TRY(m.ew.declare(b, nm, s, g));
+    if (!s.engram_layers.empty()) RAD_ARCH_TRY(m.ew.declare(b, nm, s, g, meta));
     return RAD_OK;
 }
 
 static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
-                       const RadControlVector* cvec) {
+                       const RadControlVector* cvec, const RadModelMeta* meta) {
     Names& nm = m.nm;
     const Shape& s = m.s;
     const Geom& g = m.g;
@@ -891,7 +981,8 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
         if (s.engram_layers[i] == l) {
             lay.engram = (int)i;
             Engram& eg = m.engrams[i];
-            RAD_ARCH_TRY(eg.declare(b, nm, s, g, l, s.engram_rows[i], m.ew, m.tr.h, m.kv_engram));
+            RAD_ARCH_TRY(eg.declare(b, nm, s, g, l, s.engram_rows[i], m.ew, m.tr.h, m.kv_engram,
+                                    meta));
         }
     RAD_ARCH_TRY(lay.t_stream_in.declare(b, nm, T, "stream_in", l, RAD_BF16, s.hc * E, m.tr.h));
 
@@ -994,6 +1085,11 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
     }
     RAD_ARCH_TRY(lay.attn.declare_core(b, nm, ap, lay.sliding ? 0 : m.iw.sel,
                                        lay.sliding ? 0 : m.iw.len, lay.sliding ? 0 : m.iw.nsel));
+    if (l + 1 == s.n_layer) {
+        m.pack_h = decl_copy(b, T, s.hc * E, RAD_BF16, m.tr.h, m.tr.h);
+        m.pack_post = decl_copy(b, T, s.hc, RAD_F32, m.tr.post, m.tr.post);
+        HY4_NEED(m.pack_h && m.pack_post, "cast (last layer streams and post)");
+    }
     RAD_ARCH_TRY(lay.hc_attn.declare_post(b, s, T, m.tr.h, m.tr.post, m.tr.y));
     RAD_ARCH_TRY(lay.t_mid.declare(b, nm, T, "resid_mid", l, RAD_BF16, s.hc * E, m.tr.h));
 
@@ -1051,7 +1147,7 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
     return RAD_OK;
 }
 
-/* This rank's share of the model (PLAN sec. 1.5, Shape's comment): whole heads a rank on both
+/* This rank's share of the model: whole heads a rank on both
  * attention kinds, the dense MLP's and the shared expert's widths evenly. 1, 2 or 4 ranks. The
  * routed experts' placement follows their format (Ffn::place). */
 static int split_ranks(Shape& s, int world, int rank) {
@@ -1129,6 +1225,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     RAD_ARCH_TRY(split_ranks(s, ctx->world_size ? ctx->world_size : 1, ctx->rank));
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
+    const rad::ktq::KtqActScope ktq_act_scope(meta, "hyv4flash_ktq");
+    const int kopt_layers = (int)std::max<int64_t>(s.n_layer, s.dfly_layers);
+    const rad::ktq::KtqKernelOpts ktq_kopts = rad::ktq::ktq_kernel_opts_build(
+        b, "hyv4flash_ktq", kopt_layers,
+        { "blk.%d.attn_q_a.weight", "blk.%d.attn_q_nope.weight", "blk.%d.attn_q_rope.weight",
+          "blk.%d.attn_kv_a.weight", "blk.%d.attn_gate.weight", "blk.%d.attn_output.weight",
+          "blk.%d.ffn_gate_up.weight", "blk.%d.ffn_down.weight",
+          "blk.%d.ffn_latent_in.weight", "blk.%d.ffn_latent_out.weight",
+          "blk.%d.ffn_gate_up_shexp.weight", "blk.%d.ffn_down_shexp.weight",
+          "dfly.blk.%d.attn_q_a.weight", "dfly.blk.%d.attn_q_b.weight",
+          "dfly.blk.%d.attn_kv_a.weight", "dfly.blk.%d.attn_gate.weight",
+          "dfly.blk.%d.attn_output.weight", "dfly.blk.%d.ffn_gate_up.weight",
+          "dfly.blk.%d.ffn_down.weight" },
+        [&](const char* pat, int l) -> const char* {
+            if (std::strncmp(pat, "dfly.", 5) == 0)
+                return l < s.dfly_layers ? nm.f(pat, l) : nullptr;
+            return l < s.n_layer ? nm.f(pat, l) : nullptr;
+        },
+        !ctx->shape_probe && ctx->rank == 0);
+    const rad::ktq::KtqKernelOptsScope ktq_kopts_scope(&ktq_kopts);
     m.df.configure(b, meta, s, ctx);   /* before the trunk: the snapshots follow its indexers */
     /* The producers write bf16 planes only: a bf16 trunk linear reads them, an int8 one quantises
      * its input itself into the rank's code pair (Lin), declared at the first one. */
@@ -1136,6 +1252,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.codes.b = b;
     m.codes.nm = &nm;
     m.codes.rows = g.max_tok;
+    {
+        const int64_t v_max = std::max<int64_t>(s.sliding_r.v_width(), s.sparse_r.v_width());
+        m.codes.init_ktq("trunk",
+                         { { s.n_embd, 4 },
+                           { v_max > 0 ? v_max : 128, 1 },
+                           { s.n_ff_r > 0 ? s.n_ff_r : 128, 1 },
+                           { s.n_ff_shared_r > 0 ? s.n_ff_shared_r : 128, 1 },
+                           { s.latent > 0 ? s.latent : 128, 1 } },
+                         { { s.q_lora > 0 ? s.q_lora : 128, 4 } });
+    }
     const CodesScope codes_scope(&m.codes);
     {
         const char* e = std::getenv("RADIANCE_HY4_PREFILL");
@@ -1157,7 +1283,24 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const char* token = nm.f("token_embd.weight");
     const char* headn = nm.f("output.weight");
     RAD_ARCH_TRY(map_copy(b, token, "model.embed_tokens.weight"));
-    RAD_ARCH_TRY(map_copy_alt(b, headn, "lm_head.weight", "model.embed_tokens.weight"));
+    int64_t head_pad_req = rad_meta_geti(meta, "ktq.head_pad_rows", 0);
+    if (head_pad_req == 0 && rad_meta_geti(meta, "ktq.head_pad", 0) != 0)
+        head_pad_req = (s.n_vocab + 127) & ~(int64_t)127;
+    if (head_pad_req != 0 &&
+        (head_pad_req < s.n_vocab || (head_pad_req % 128) != 0 ||
+         (head_pad_req - s.n_vocab) >= 512)) {
+        fprintf(stderr, "radiance: hyv4flash: invalid ktq.head_pad_rows=%lld for vocab_size=%lld "
+                        "(expected a multiple of 128 in [%lld, %lld))\n",
+                (long long)head_pad_req, (long long)s.n_vocab,
+                (long long)s.n_vocab, (long long)(s.n_vocab + 512));
+        return RAD_E_SHAPE;
+    }
+    if (head_pad_req > s.n_vocab) {
+        RAD_ARCH_TRY(map_pad_alt(b, headn, "lm_head.weight", "model.embed_tokens.weight",
+                                 0, head_pad_req));
+    } else {
+        RAD_ARCH_TRY(map_copy_alt(b, headn, "lm_head.weight", "model.embed_tokens.weight"));
+    }
     /* Guard DFly2 declaration when probe() enables auto depth=5 on a DFly2-less container
      * (for example, a container converted with --max-spec 0 or a trunk-only checkpoint). */
     bool dfly_present = true;
@@ -1185,25 +1328,83 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The head is bf16 or what a recipe made of it: declared over all its planes at the codes'
      * dtype, read by the `logits_gemm` whose layout takes that encoding (int8 codes with a bf16
      * scale per [1 x 128], qwen4exp_fp8's head). */
+    bool head_is_ktqi = false;
+    bool head_r16 = false;
+    int64_t head_enc_rows = s.n_vocab;
     {
         RadEncoding e{};
-        if (weight_enc(b, headn, &e) && !is_plain_bf16(b, headn) && !linear_is_w8(e)) {
+        int64_t hshape[RAD_MAX_RANK] = { 0 };
+        uint32_t hrank = 0;
+        const bool have_he = rad_weight_encoding(b, headn, &e, hshape, &hrank) == RAD_OK;
+        if (have_he && ktqi_encoding_is(&e)) {
+            head_is_ktqi = true;
+            int hm = 0, hcb = 0, hstk = 0, hr16 = 0;
+            int64_t her = 0, hec = 0;
+            if (ktqi_encoding_read_r16(&e, &hm, &hcb, &hstk, &her, &hec, &hr16) == RAD_OK && her > 0) {
+                head_enc_rows = her;
+                head_r16 = hr16 != 0;
+            } else if (hrank == 2 && hshape[0] > 0) {
+                head_enc_rows = hshape[0];
+            }
+        } else if (have_he && !is_plain_bf16(b, headn) && !linear_is_w8(e)) {
             char en[256];
             rad_enc_format(&e, en, sizeof en);
-            fprintf(stderr, "radiance: hyv4flash: the lm_head is %s; it is served bf16 or int8 "
-                            "(i8*bf16[1x128], unrotated)\n", en);
+            fprintf(stderr, "radiance: hyv4flash: the lm_head is %s; it is served bf16, ktqi "
+                            "(cub/mad) or int8 (i8*bf16[1x128], unrotated)\n", en);
             return RAD_E_DTYPE;
         }
+    }
+    m.head_padded = head_enc_rows > s.n_vocab;
+    if (m.head_padded &&
+        (!head_is_ktqi || (head_enc_rows % 128) != 0 || (head_enc_rows - s.n_vocab) >= 512)) {
+        fprintf(stderr, "radiance: hyv4flash: padded output.weight rows %lld for vocab_size=%lld "
+                        "requires a ktqi head aligned to 128 (< +512)\n",
+                (long long)head_enc_rows, (long long)s.n_vocab);
+        return RAD_E_SHAPE;
     }
     /* The embedding is replicated (no reduction behind the lookup); the head is split by
      * vocabulary, each rank's logits [rows, n_vocab / world] (Geom::n_vocab, vocab_off). */
     m.token = decl_w(b, token, RAD_BF16, { s.n_vocab, s.n_embd }, RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
                      grp_model());
-    m.head = decl_w(b, headn, weight_codes_dtype(b, headn, RAD_BF16), { g.n_vocab, s.n_embd },
-                    RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    bool head_sharded_pad = false;
+    if (head_is_ktqi) {
+        if (m.head_padded) {
+            const int64_t span_lo = (g.vocab_off / 128) * 128;
+            const int64_t span_hi = ((g.vocab_off + g.n_vocab + 127) / 128) * 128;
+            const int64_t span_n = span_hi - span_lo;
+            if (!head_r16 && g.world > 1 && span_hi <= head_enc_rows && span_n > 0) {
+                RAD_ARCH_TRY(rad::ktq::decl_ktq_weight_span(
+                    b, headn, span_n, s.n_embd, RAD_SHARD_ROW, grp_model(), 0, nullptr, &m.wt_head,
+                    g.world, span_lo, span_hi, head_enc_rows));
+                m.head_rows = span_n;
+                m.head_col_off = g.vocab_off - span_lo;
+                head_sharded_pad = true;
+            } else {
+                RAD_ARCH_TRY(rad::ktq::decl_ktq_weight(
+                    b, headn, head_enc_rows, s.n_embd, RAD_SHARD_NONE, grp_model(), 0, nullptr,
+                    &m.wt_head, g.world));
+                if (g.world > 1) m.wt_head.replicated = true;
+                m.head_rows = head_enc_rows;
+                m.head_col_off = 0;
+            }
+        } else {
+            RAD_ARCH_TRY(rad::ktq::decl_ktq_weight(
+                b, headn, g.n_vocab, s.n_embd, g.world > 1 ? RAD_SHARD_ROW : RAD_SHARD_NONE,
+                grp_model(), 0, nullptr, &m.wt_head, g.world));
+            m.head_rows = m.wt_head.replicated ? s.n_vocab : g.n_vocab;
+            m.head_col_off = 0;
+        }
+        m.head_vocab = ((m.head_padded && !head_sharded_pad) || m.wt_head.replicated)
+                           ? s.n_vocab
+                           : g.n_vocab;
+    } else {
+        m.head = decl_w(b, headn, weight_codes_dtype(b, headn, RAD_BF16), { g.n_vocab, s.n_embd },
+                        RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+        m.head_vocab = g.n_vocab;
+    }
     m.final_gain = decl_f32(b, nm.f("output_norm.weight"), "model.norm.weight", { s.n_embd },
                             grp_model());
-    if (!m.token || !m.head || !m.final_gain) return RAD_E_INVAL;
+    if (!m.token || (!m.head && !m.wt_head.is_ktqi) || !m.final_gain) return RAD_E_INVAL;
     m.n_weights += 3;
 
     /* The routed arms' format, before any buffer (MoeFP8::probe maps each probed expert). */
@@ -1212,14 +1413,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int l = 0; l < (int)s.n_layer; ++l) {
         if (s.is_moe[(size_t)l]) {
             any_moe = true;
-            RAD_ARCH_TRY(Ffn::probe(b, nm, s, l, &msrc[(size_t)l]));
+            RAD_ARCH_TRY(Ffn::probe(b, nm, s, l, &msrc[(size_t)l], ctx->expert_file_tier));
         }
     }
     bool all_ktqi = any_moe;
     for (int l = 0; l < (int)s.n_layer; ++l)
         if (s.is_moe[(size_t)l] && !msrc[(size_t)l].cfg.expert_ktqi) all_ktqi = false;
-    /* Width-shard KTQ routed experts across ranks when eligible; keep EP otherwise. */
-    RAD_ARCH_TRY(Ffn::place(s, all_ktqi));
+    /* Brilliance: the file tier reads whole experts. Probe and place the same rank's run. */
+    RAD_ARCH_TRY(Ffn::place(s, all_ktqi && !ctx->expert_file_tier));
     for (int l = 0; l < (int)s.n_layer; ++l)
         if (s.is_moe[(size_t)l]) Ffn::apply(s, msrc[(size_t)l].cfg);
 
@@ -1238,7 +1439,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         : nullptr;
     const bool vit = vit_weights && !why_not;
     s.mrope = vit;
-    RAD_ARCH_TRY(buffers(b, m));
+    RAD_ARCH_TRY(buffers(b, m, meta));
     m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
     m.tgate_row_gates = HcProject::declare_row_gates(b, nm.f("tgate_row_gates"), g, ctx->cvec);
     const int64_t T = g.max_tok, E = s.n_embd;
@@ -1283,11 +1484,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * bounds), declared where step() issues them, with the switch only, so the sizing declare is the
      * same with the pipeline on and off. A library without the rows leaves the attention whole. */
     if (m.cut.buf) {
-        m.op_cut_fill = optional_op(b, mk(b, "fill", { RAD_RANGE("M", 1, 1), RAD_INT("n", PieceCut::kSlots),
-                                                      RAD_STR("dtype", "i32") },
-                                          {}, {}, { m.cu_prefill }));
-        m.op_cut_sub = optional_op(b, mk(b, "sub_i32", { RAD_RANGE("M", 1, 1) }, {}, { m.cu_prefill },
-                                         { m.cu_prefill }));
+        m.op_cut_fill = mk_opt(b, "fill", { RAD_RANGE("M", 1, 1), RAD_INT("n", PieceCut::kSlots),
+                                            RAD_STR("dtype", "i32") },
+                               {}, {}, { m.cu_prefill });
+        m.op_cut_sub = mk_opt(b, "sub_i32", { RAD_RANGE("M", 1, 1) }, {}, { m.cu_prefill },
+                              { m.cu_prefill });
     }
     RAD_ARCH_TRY(m.t_embed.declare(b, nm, T, "embed", -1, RAD_BF16, E, m.x0));
 
@@ -1315,7 +1516,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * step adds its own half, and a library that serves no narrow reduction clears this below. */
     m.pipe_on = pipe_env_on() && g.world > 1 && !taps_on();
     for (int l = 0; l < (int)s.n_layer; ++l)
-        RAD_ARCH_TRY(trunk_layer(b, m, l, &msrc[(size_t)l], ctx->cvec));
+        RAD_ARCH_TRY(trunk_layer(b, m, l, &msrc[(size_t)l], ctx->cvec, meta));
+    /* Each routed layer predicts the next routed layer's experts at its router input (xp_next). */
+    for (int l = 0; l + 1 < (int)s.n_layer; ++l)
+        if (m.layers[(size_t)l].ffn.moe_layer && m.layers[(size_t)(l + 1)].ffn.moe_layer)
+            m.layers[(size_t)l].ffn.moe.xp_next = &m.layers[(size_t)(l + 1)].ffn.moe;
 
     /* The head: the streams' collapse, the final norm, the lm_head over the sampled rows. */
     RAD_ARCH_TRY(m.hc_head.declare(b, nm, s, T, nm.f("hc_head"), "model.hc_head.hc_head_fn",
@@ -1353,28 +1558,74 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
     }
     RAD_ARCH_TRY(m.t_final.declare(b, nm, T, "final_hidden", -1, RAD_BF16, E, m.final_hidden));
-    /* Prefetch the next block's first weight into the on-die cache beside each TP collective
-     * at decode/verify heights (rad_arch.h prefetch_beside; disabled by --no-weight-prefetch). */
+    m.unpack_hidden = decl_copy(b, T, E, RAD_BF16, m.final_hidden, m.final_hidden);
+    HY4_NEED(m.unpack_hidden, "cast (last layer hidden)");
+    /* Bounded leading-weight prefetch into the on-die cache beside TP decode collectives for
+     * temporal-load weights (cub under KTQI_PLAIN_DEC >= 1 / RADIANCE_KTQ_PREFETCH_CUB=1 /
+     * RADIANCE_KTQ_PREFETCH_KTQ=1, non-KTQ BF16/i8, or mad when KTQI_PLAIN_DEC >= 2 /
+     * RADIANCE_KTQ_PREFETCH_MAD=1; RADIANCE_KTQ_PREFETCH_KB=0 disables). */
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
-        for (size_t l = 0; l < m.layers.size(); ++l) {
-            Layer& lay = m.layers[l];
-            const rad_weight ffn_w = lay.ffn.moe_layer
-                ? lay.ffn.lat_in.pf_weight()
-                : lay.ffn.mlp.gate_up.pf_weight();
-            const rad_op pf_mid = decl_prefetch(b, ffn_w, kPrefetchBytes);
-            lay.attn.pf_w = ffn_w;
-            lay.attn.op_pf = pf_mid;
-            lay.j_mid.pf_w = ffn_w;
-            lay.j_mid.op_pf = pf_mid;
+        auto env_true = [](const char* k) -> bool {
+            const char* v = std::getenv(k);
+            return v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 ||
+                         std::strcmp(v, "true") == 0);
+        };
+        int64_t pf_kb = kPrefetchBytes >> 10;
+        if (const char* pfe = std::getenv("RADIANCE_KTQ_PREFETCH_KB")) {
+            char* end = nullptr;
+            const long v = std::strtol(pfe, &end, 10);
+            if (end != pfe && *end == '\0' && v >= 0 && v <= 65536) pf_kb = (int64_t)v;
+        }
+        const int64_t pf_cap = pf_kb << 10;
+        const char* pde = std::getenv("KTQI_PLAIN_DEC");
+        const int pmode = (pde && *pde) ? std::atoi(pde) : 1;
+        const bool plain_cub = pf_cap > 0 && (pmode >= 1 || env_true("RADIANCE_KTQ_PREFETCH_CUB") ||
+                                              env_true("RADIANCE_KTQ_PREFETCH_KTQ"));
+        const bool plain_mad = pf_cap > 0 && (pmode >= 2 || env_true("RADIANCE_KTQ_PREFETCH_MAD"));
+        auto lin_pf = [&](const Lin& ln, rad_weight& w_out, int64_t& b_out) {
+            if (ln.is_ktq()) {
+                const bool allow = (ln.ktq.codebook == KTQI_CB_CUB) ? plain_cub : plain_mad;
+                w_out = allow ? ln.ktq.pf_weight() : (rad_weight)0;
+                b_out = allow ? ln.ktq.pf_bytes(pf_cap) : 0;
+                return;
+            }
+            w_out = ln.pf_weight();
+            b_out = ln.pf_bytes(pf_cap);
+        };
+        if (pf_cap > 0) {
+            for (size_t l = 0; l < m.layers.size(); ++l) {
+                Layer& lay = m.layers[l];
+                rad_weight ffn_w = 0;
+                int64_t ffn_pf_b = 0;
+                lin_pf(lay.ffn.moe_layer ? lay.ffn.lat_in : lay.ffn.mlp.gate_up, ffn_w, ffn_pf_b);
+                if (ffn_w && ffn_pf_b >= 16) {
+                    const rad_op pf_mid = decl_prefetch(b, ffn_w, ffn_pf_b);
+                    lay.attn.pf_w = ffn_w;
+                    lay.attn.op_pf = pf_mid;
+                    lay.j_mid.pf_w = ffn_w;
+                    lay.j_mid.op_pf = pf_mid;
+                }
 
-            const rad_weight next_w = (l + 1 < m.layers.size())
-                ? m.layers[l + 1].attn.q_a.pf_weight()
-                : m.head;
-            const rad_op pf_end = decl_prefetch(b, next_w, kPrefetchBytes);
-            lay.ffn.pf_w = next_w;
-            lay.ffn.op_pf = pf_end;
-            lay.j_end.pf_w = next_w;
-            lay.j_end.op_pf = pf_end;
+                rad_weight next_w = 0;
+                int64_t next_pf_b = 0;
+                if (l + 1 < m.layers.size()) {
+                    lin_pf(m.layers[l + 1].attn.q_a, next_w, next_pf_b);
+                } else if (m.wt_head.is_ktqi) {
+                    const bool allow = (m.wt_head.codebook == KTQI_CB_CUB) ? plain_cub : plain_mad;
+                    next_w = allow ? m.wt_head.pf_weight() : (rad_weight)0;
+                    next_pf_b = allow ? m.wt_head.pf_bytes(pf_cap) : 0;
+                } else {
+                    next_w = m.head;
+                    next_pf_b = pf_cap;
+                }
+                if (next_w && next_pf_b >= 16) {
+                    const rad_op pf_end = decl_prefetch(b, next_w, next_pf_b);
+                    lay.ffn.pf_w = next_w;
+                    lay.ffn.op_pf = pf_end;
+                    lay.j_end.pf_w = next_w;
+                    lay.j_end.op_pf = pf_end;
+                }
+            }
         }
     }
     m.op_gather = mk(b, "gather_rows",
@@ -1383,15 +1634,63 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      {}, { m.final_hidden }, { m.logit_input });
     /* P-08: the direct head reads `final_hidden` in place of the gather; the declared read keeps
      * it live at this op now that a step-lifetime plane may be transient (P-09). */
-    m.op_head = mk(b, "logits_gemm",
-                   { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
-                     RAD_INT("n_embd", E), RAD_STR("dtype", "bf16") },
-                   { m.head }, { m.logit_input, m.final_hidden }, { m.logits });
-    HY4_NEED(m.op_norm && m.op_gather && m.op_head, "rmsnorm / gather_rows / logits_gemm");
+    if (m.wt_head.is_ktqi) {
+        rad_buf logits_dst = m.logits;
+        const int64_t logits_n = m.head_padded ? m.head_rows : m.head_vocab;
+        if (m.head_padded) {
+            m.logits_pad = decl_b(b, nm.f("logits_pad"), RAD_F32, { g.max_logit_rows, m.head_rows });
+            if (!m.logits_pad) return RAD_E_INVAL;
+            logits_dst = m.logits_pad;
+            m.op_logits_slice = decl_copy(b, g.max_logit_rows, m.head_vocab, RAD_F32,
+                                          m.logits_pad, m.logits);
+            HY4_NEED(m.op_logits_slice, "cast (f32)");
+        }
+        m.op_head = rad::ktq::decl_ktq_proj(b, g.max_logit_rows, logits_n, E, "bf16", m.wt_head,
+                                            m.logit_input, logits_dst);
+        if (m.op_head) RAD_ARCH_TRY(rad_op_reads(b, m.op_head, &m.final_hidden, 1));
+        if (m.wt_head.replicated && m.wt_head.r16 && g.world > 1 && rad_op_declared(b, "all_gather")) {
+            const int64_t V = m.head_padded ? m.head_rows : s.n_vocab;
+            const int64_t span_n = V / g.world;
+            if (V % (128 * g.world) == 0 && (span_n / 8) % 4 == 0) {
+                const int64_t span_rows = std::min<int64_t>(g.max_logit_rows, KTQI_SPAN_MAX_ROWS);
+                rad_buf bspan = decl_b(b, nm.f("logits_span"), RAD_F32, { span_rows, span_n });
+                const rad_op os = bspan
+                    ? rad::ktq::decl_ktq_proj_span(b, span_rows, span_n, E, m.wt_head,
+                                                   (int64_t)g.rank * span_n, V, m.logit_input,
+                                                   bspan)
+                    : 0;
+                if (os && rad_op_resolved(b, os)) {
+                    RAD_ARCH_TRY(rad_op_reads(b, os, &m.final_hidden, 1));
+                    const rad_op og = rw(b, RAD_OP(b, "all_gather",
+                                                   RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                              RAD_RANGE("numel", span_n,
+                                                                        span_rows * span_n),
+                                                              RAD_STR("dtype", "f32"),
+                                                              RAD_INT("row", span_n / 8)),
+                                                   RAD_NOWEIGHTS),
+                                         { bspan }, { logits_dst });
+                    if (og && rad_op_resolved(b, og)) {
+                        m.logits_span = bspan;
+                        m.op_head_span = os;
+                        m.op_head_gather = og;
+                        m.head_span_rows = span_rows;
+                    }
+                }
+            }
+        }
+    } else {
+        m.op_head = mk(b, "logits_gemm",
+                       { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
+                         RAD_INT("n_embd", E), RAD_STR("dtype", "bf16") },
+                       { m.head }, { m.logit_input, m.final_hidden }, { m.logits });
+    }
+    HY4_NEED(m.op_norm && m.op_gather && m.op_head,
+             m.wt_head.is_ktqi ? "rmsnorm / gather_rows / ktqi_dense"
+                               : "rmsnorm / gather_rows / logits_gemm");
 
     /* Every rank computes the whole latent rows (kv_a, its norm and rope are replicated; only the
      * heads split) and pools the whole indexer keys, so the host tier keeps each paged group once
-     * a slot (WP16.0c). The sliding window's latent is the same rows. The indexer's raw-key tail
+     * a slot. The sliding window's latent is the same rows. The indexer's raw-key tail
      * (LINEAR) and the Engram history (CONV) travel in the checkpoint store and stay per rank. */
     m.cut.groups[0] = m.kv_sparse;
     m.cut.groups[1] = m.kv_sliding;
@@ -1405,7 +1704,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const bool dfly = s.dfly_layers > 0 && rad_ctx_draft_head(ctx) && dfly_present;
     if (dfly) RAD_ARCH_TRY(drafter(b, m, dfly_sentinel_mapped));
     if (dfly && m.df.served)
-        RAD_ARCH_TRY(m.df.declare(b, nm, s, g, m.token, m.head, m.final_hidden, m.kv_sparse, m.iw));
+        RAD_ARCH_TRY(m.df.declare(b, nm, s, g, m.token, m.head, m.final_hidden, m.kv_sparse, m.iw,
+                                  m.wt_head.is_ktqi ? &m.wt_head : nullptr));
     if (dfly && !m.df.served) {
         /* Declined after the manifest (its declare found a handle it could not read): the linears
          * left to it are declared as their planes' views after all. */
@@ -1420,6 +1720,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (why_not) rad_note(b, "the vision tower is declared and not served: %s", why_not);
     }
 
+    if (!taps_on()) {
+        RadBufDecl d{};
+        d.dtype = RAD_I32;
+        d.rank = 1;
+        /* Largest tail: no decode sequences (P = max_seqs), every logit row kept, a checkpoint
+         * cut. The derivation writes rotary planes when the step carries rope_pos (an encoder is
+         * declared, i.e. s.mrope). */
+        d.shape[0] = TailLayout(g.max_seqs, g.max_seqs, g.max_logit_rows, s.mrope).end;
+        d.kind = RAD_BUF_DERIVED;
+        d.domain = RAD_DOMAIN_DEVICE;
+        d.derive = m.df.served ? "prefill_tail_anchors" : "prefill_tail";
+        m.tail_meta = rad_decl_buffer(b, nm.f("prefill_tail"), &d);
+        if (!m.tail_meta) return RAD_E_INVAL;
+    }
+
     int64_t n_sparse = 0, n_moe = 0;
     for (int64_t l = 0; l < s.n_layer; ++l) {
         n_sparse += !s.is_sliding[(size_t)l];
@@ -1429,7 +1744,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              "Hy4-flash (hyv4flash): %lld layers over %lld streams, %lld sparse + %lld sliding "
              "MLA (window %lld, dense to %lld keys), %lld latent MoE of %lld experts top-%lld, "
              "%zu Engram tables (eps %g), %s %s, vision %s; TP%d (rank %d: %lld/%lld sparse "
-             "and %lld/%lld sliding heads, experts %s), sparse kv %s, bf16%s",
+             "and %lld/%lld sliding heads, experts %s), sparse kv %s%s",
              (long long)s.n_layer, (long long)s.hc, (long long)n_sparse,
              (long long)(s.n_layer - n_sparse), (long long)s.window, (long long)s.dense_limit,
              (long long)n_moe, (long long)s.n_expert, (long long)s.top_k, s.engram_layers.size(),
@@ -1496,6 +1811,30 @@ static StepPlan plan(const Model& m, const RadBatch* batch) {
  * the gather before the head is an identity copy; the head can read final_hidden directly. */
 static bool head_reads_all_rows(const RadBatch* batch, const StepPlan& p) {
     return batch->n_out == p.T && p.D == p.S && p.DT == p.T;
+}
+
+/* The compact pass reads its rows [0, DT) as the batch's decode rows: paged() hands them the
+ * batch's block table, seqused and decode bounds, and the stable instance. The derivation keeps
+ * every decode row; a tail whose kept rows do not start with exactly those runs the full pass
+ * instead. The kept rows ascend, so the last decode row in place means all are. */
+static bool tail_keeps_decode(const int32_t* meta, const TailLayout& tl, int64_t DT) {
+    if (DT == 0) return true;
+    return meta[0] >= DT && meta[1] == DT && meta[tl.ids + DT - 1] == DT - 1;
+}
+
+/* In-place row moves issue disjoint slices: kernels copy in parallel within a launch.
+ * Pack low to high, expand high to low, including when two spans overlap each other. */
+static void move_rows(RadCtx* c, rad_op op, rad_buf buf, int64_t width, int64_t src,
+                      int64_t dst, int64_t n) {
+    if (src == dst) return;
+    const int64_t gap = std::abs(dst - src);
+    for (int64_t done = 0; done < n;) {
+        const int64_t count = std::min(n - done, gap);
+        const int64_t at = dst < src ? done : n - done - count;
+        RAD_ISSUE_N(c, op, count, brow_slice(buf, src + at, count, width),
+                    brow_slice(buf, dst + at, count, width));
+        done += count;
+    }
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
@@ -1588,10 +1927,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
     }
 
-    /* A junction (WP16.2) runs the chain from a block's reduction to the next block's input norm
+    /* A junction runs the chain from a block's reduction to the next block's input norm
      * in one launch; the taps behind it read what the chain would have left. */
+    RadBatch compact{};
     const RadBatch* queries = batch;
-    const QueryRows rows{nullptr, T};
+    QueryRows rows{nullptr, T};
     bool entered = false;   /* the previous junction ran this layer's connection and input norm */
     for (size_t i = 0; i < m.layers.size(); ++i) {
         const Layer& l = m.layers[i];
@@ -1608,6 +1948,34 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (!entered_layer)
             RAD_ISSUE_N(c, l.op_attn_norm, T, brows(m.tr.x, T), RAD_W(l.attn_gain), brows(m.tr.xn, T));
         StepPlan lp = p;
+        const int32_t* meta = (i + 1 == m.layers.size() && m.tail_meta && p.P)
+            ? static_cast<const int32_t*>(tail_host_ptr(c, m.tail_meta))
+            : nullptr;
+        const TailLayout tl(p.S, p.P, meta ? meta[0] : 0, batch->rope_pos != nullptr);
+        if (i + 1 == m.layers.size() && m.tail_meta && meta && p.P && meta[0] < T &&
+            tail_keeps_decode(meta, tl, p.DT)) {
+            lp.T = meta[0];
+            rows.n = lp.T;
+            if (rows.n) {
+                lp.DT = meta[1];
+                const auto* device = static_cast<const int32_t*>(rad_buf_ptr(c, m.tail_meta));
+                rows.ids = meta + tl.ids;
+                rows.pf_cu = device + tl.pf_cu;
+                compact = *batch;
+                compact.n_tok = lp.T;
+                compact.n_tok_decode = lp.DT;
+                compact.cu_seqlens = device + tl.cu;
+                compact.positions = device + tl.pos;
+                compact.positions_h = meta + tl.pos;
+                if (batch->ckpt_cut) {
+                    const int ck_cut = meta[tl.ckpt + 1];
+                    compact.ckpt_cut = ck_cut > 0 && ck_cut < lp.T ? ck_cut : 0;
+                    compact.ckpt_cu = compact.ckpt_cut ? device + tl.ckpt : nullptr;
+                }
+                compact.rope_pos = batch->rope_pos ? device + tl.rope : nullptr;
+                queries = &compact;
+            }
+        }
         if (!l.attn.front(c, batch, queries, rows, lp)) return;
         /* A pass on a streamed group's ring attends through the selection at every context
          * (hyv4flash_attn.h); every sparse layer of a pass agrees, the view being the pass's. */
@@ -1625,7 +1993,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (!l.sliding && !l.ix.step(c, batch, lp, queries, rows, direct ? &so : nullptr)) return;
         if (!rows.n) {
             const auto* kb = kv_batch(batch, l.attn.kv);
-            if (!l.j_mid && kb && kb->stream) kv_stage_next(c, l.attn.kv, l.attn.layer);
+            if (kb && kb->stream) kv_stage_next(c, l.attn.kv, l.attn.layer);
             return;
         }
         if (!l.sliding) m.df.snap_step(c, (int)i, m.iw, lp.select, rows, direct);
@@ -1652,7 +2020,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
                         direct ? so.nsel : m.iw.nsel, jm, queries, rows,
                         direct ? so.first : 0, direct ? so.first : 0);
         }
-        const bool pipe_tail = pipe && jm && je;
+        if (rows.ids)
+            rows.spans([&](int64_t src, int64_t dst, int64_t n) {
+                move_rows(c, m.pack_h, m.tr.h, s.hc * E, src, dst, n);
+                move_rows(c, m.pack_post, m.tr.post, s.hc, src, dst, n);
+            });
+        const bool pipe_tail = pipe && jm && je && !rows.ids;
         const int64_t pf_h = prefetch_height(batch);
         auto junction = [&](const Junction& j) {
             if (pipe_tail) {
@@ -1721,25 +2094,46 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (!entered)
         RAD_ISSUE_N(c, m.op_norm, rows.n, brows(m.tr.x, rows.n), RAD_W(m.final_gain), brows(m.final_hidden, rows.n));
     m.t_final.step(c, brows(m.final_hidden, rows.n), rows.n);
+    if (rows.ids) {
+        /* The sampler and the next draft pass both address the original trunk rows. */
+        for (int64_t end = rows.n; end > 0;) {
+            int64_t start = end - 1;
+            while (start && rows.ids[start - 1] + 1 == rows.ids[start]) --start;
+            move_rows(c, m.unpack_hidden, m.final_hidden, E, start, rows.ids[start], end - start);
+            end = start;
+        }
+    }
     if (batch->n_out > 0) {
-        if (head_reads_all_rows(batch, p)) {
-            /* P-08: every row outputs, so out_ids is 0..T-1 and the gather would copy
-             * final_hidden onto itself; the head reads final_hidden directly. */
-            RAD_ISSUE_N(c, m.op_head, batch->n_out, brows(m.final_hidden, T), RAD_W(m.head),
-                        brows(m.logits, batch->n_out));
-        } else {
+        const rad_buf logits_dst = m.logits_pad ? m.logits_pad : m.logits;
+        const bool all_rows = head_reads_all_rows(batch, p);
+        const rad_buf head_in = all_rows ? m.final_hidden : m.logit_input;
+        if (!all_rows) {
             RAD_ISSUE_N(c, m.op_gather, batch->n_out, brows(m.final_hidden, T),
                         praw(batch->out_ids, RAD_I32, batch->n_out),
                         brows(m.logit_input, batch->n_out));
-            RAD_ISSUE_N(c, m.op_head, batch->n_out, brows(m.logit_input, batch->n_out), RAD_W(m.head),
+        }
+        if (m.op_head_span && batch->n_out <= m.head_span_rows) {
+            const int64_t span_n = (m.head_padded ? m.head_rows : s.n_vocab) / s.world;
+            rad::ktq::issue_ktq_proj(c, m.op_head_span, batch->n_out, m.wt_head, head_in,
+                                     m.logits_span);
+            RAD_ISSUE_N(c, m.op_head_gather, batch->n_out * span_n,
+                        brows(m.logits_span, batch->n_out), brows(logits_dst, batch->n_out));
+        } else if (m.wt_head.is_ktqi) {
+            rad::ktq::issue_ktq_proj(c, m.op_head, batch->n_out, m.wt_head, head_in, logits_dst);
+        } else {
+            RAD_ISSUE_N(c, m.op_head, batch->n_out, brows(head_in, batch->n_out), RAD_W(m.head),
                         brows(m.logits, batch->n_out));
         }
+        if (m.op_logits_slice)
+            RAD_ISSUE_N(c, m.op_logits_slice, batch->n_out,
+                        bcol(m.logits_pad, m.head_col_off, m.head_vocab, batch->n_out),
+                        brows(m.logits, batch->n_out));
     }
 }
 
 /* Chained launches, with a drafter and without: the decode step is launch-bound and the rows that
  * have a chained form (GEMM, norm, rope, kv_store, add, silu_mul, MoE, gather) chain; the others
- * keep their barrier. Bit-identical: the same kernels launched with the barrier bit (WP16.1a).
+ * keep their barrier. Bit-identical: the same kernels launched with the barrier bit.
  * The sparse latent group can stream (--kv-resident): the attention declares the streamed store
  * and the resolve (hyv4flash_attn.h).
  *
@@ -1755,6 +2149,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->draft_depth = (int)dfly_depth;
     out->draft_depth_fixed = dfly_depth > 0 ? 1 : 0;
     out->chain_pays = RAD_CHAIN_ALWAYS;
+    out->ar_slots_bounded = 1;
+    /* Stock v2.13.0 parity: libr4d_hy4flash serves i8 and bf16 latent KV caches only (no fp8_e4m3
+     * KV kernels), so kv_fp8_ok remains 0 and Radiance refuses --kv-cache-dtype fp8 in favor of i8. */
+    out->kv_fp8_ok = 0;
     out->kv_stream_ok = 1;
     /* The gated streams are projected after every block's write (HcProject). */
     out->control_vector_ok = 1;
@@ -1770,7 +2168,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     return RAD_OK;
 }
 
-/* The recording key's own part (WP13.0). The core keys a pass by shapes and the context bound it
+/* The recording key's own part. The core keys a pass by shapes and the context bound it
  * rounds; what this step issues also depends on exact positions: whether any row is past the dense
  * limit (a selecting step issues the query side and qsa_select on the sparse layers, plan().select)
  * and whether the prefill sequences start at 0 (plan().nonabs). Without this, a verify of 6 rows at
@@ -1788,14 +2186,31 @@ static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t*) {
      * dense-or-selecting choice on the card); the context pass issues none. */
     if (batch->draft_pass) return batch->draft_pass > 0 ? 9u : 17u;
     if (batch->phase != RAD_PHASE_DECODE) return 0;
-    const StepPlan p = plan(*models[slot], batch);
+    const Model& mdl = *models[slot];
+    const StepPlan p = plan(mdl, batch);
+    if (mdl.tail_meta && p.P > 0) return 0;
+    const bool span_head = mdl.op_head_span && batch->n_out <= mdl.head_span_rows;
     /* The gather-or-direct head choice (P-08) changes what the step issues; the key separates it. */
     return 1u | (p.select ? 2u : 0u) | (p.nonabs ? 4u : 0u) |
-           (head_reads_all_rows(batch, p) ? 8u : 0u);
+           (head_reads_all_rows(batch, p) ? 8u : 0u) | (span_head ? 16u : 0u);
 }
+
+static const char* const kPluginPlaceVals[] = { "auto", "disk", "ram", "vram" };
+static const RadOptionSpec kPluginOptions[] = {
+    { "engram-placement", RAD_OPT_ENUM, "auto", kPluginPlaceVals, 4,
+      "packed n-gram table (ktq_eblock): container mmap (disk), pinned RAM (ram), or VRAM (vram); "
+      "auto follows RADIANCE_KTQ_EBLOCK_PLACEMENT, default disk" },
+};
+static constexpr int kPluginOptionsCount = (int)(sizeof kPluginOptions / sizeof kPluginOptions[0]);
 } // namespace hyv4flash
 
 #ifndef RAD_ARCH_NO_EXPORTS
+extern "C" int rad_plugin_option_count(void) {
+    return hyv4flash::kPluginOptionsCount;
+}
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return (i >= 0 && i < hyv4flash::kPluginOptionsCount) ? &hyv4flash::kPluginOptions[i] : nullptr;
+}
 /* The model's state is indexed by slot (rad_build_slot). */
 RAD_ARCH_PROBE(hyv4flash)
 RAD_ARCH_MULTI_INSTANCE()

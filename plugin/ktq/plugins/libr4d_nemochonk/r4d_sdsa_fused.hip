@@ -18,6 +18,10 @@
  *   4. sdsa_dense_prep:
  *      Fuses kv_store_fp8ds, idx_wkw[0..127] GEMM, k_norm/store, and sdsa_dense_slots into one
  *      chained launch for M <= 64 short-context steps.
+ *
+ *   5. sdsa_sparse_prep:
+ *      Fuses kv_store_fp8ds, idx_wkw[0..128+heads-1] GEMM, k_norm/store, and optional BF16-to-F32
+ *      head-weight gate cast into one chained launch for M <= 64 long-context (ctx > 2048) steps.
  */
 
 #include <hip/hip_runtime.h>
@@ -463,6 +467,174 @@ struct SdsaPrepArgs {
 static_assert((sizeof(SdsaPrepArgs) % 8u) == 0u && sizeof(SdsaPrepArgs) < RAD_CHAIN_KARG_OFF,
               "SdsaPrepArgs must be 8-byte aligned without padding holes and below chain offset");
 
+template <bool WRITE_GATE>
+__device__ __forceinline__ void sdsa_prep_wkw_2col(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ wkw,
+    uint16_t*       __restrict__ kw_tmp,
+    float*          __restrict__ gate,
+    int M, int idx_k, int64_t x_ld, int64_t wkw_ld, int64_t kw_ld, int64_t gate_ld,
+    uint32_t col, uint32_t gcol, bool live_c,
+    uint32_t cl, uint32_t kh, int lane, float (&sh_kred)[2][4])
+{
+    const uint32_t half_k = (uint32_t)(idx_k >> 1);
+    const uint32_t k_beg  = kh * half_k + (uint32_t)lane * 8u;
+    const uint32_t k_end  = (kh + 1u) * half_k;
+    const uint16_t* const wrow = wkw + (size_t)col * (size_t)wkw_ld;
+
+    for (int m0 = 0; m0 < M; m0 += 4) {
+        const int nt = (M - m0 < 4) ? (M - m0) : 4;
+        float acc0[4] = { 0.f, 0.f, 0.f, 0.f };
+        float acc1[4] = { 0.f, 0.f, 0.f, 0.f };
+        if (nt == 4) {
+            const uint16_t* const x0 = x + (size_t)(m0 + 0) * (size_t)x_ld;
+            const uint16_t* const x1 = x + (size_t)(m0 + 1) * (size_t)x_ld;
+            const uint16_t* const x2 = x + (size_t)(m0 + 2) * (size_t)x_ld;
+            const uint16_t* const x3 = x + (size_t)(m0 + 3) * (size_t)x_ld;
+            for (uint32_t k = k_beg; k < k_end; k += 256u) {
+                const uint4 wv = *(const uint4*)(wrow + k);
+                const uint4 a0 = *(const uint4*)(x0 + k);
+                const uint4 a1 = *(const uint4*)(x1 + k);
+                const uint4 a2 = *(const uint4*)(x2 + k);
+                const uint4 a3 = *(const uint4*)(x3 + k);
+                acc0[0] = s_bfdot2(a0.x, wv.x, acc0[0]);
+                acc1[0] = s_bfdot2(a0.y, wv.y, acc1[0]);
+                acc0[0] = s_bfdot2(a0.z, wv.z, acc0[0]);
+                acc1[0] = s_bfdot2(a0.w, wv.w, acc1[0]);
+                acc0[1] = s_bfdot2(a1.x, wv.x, acc0[1]);
+                acc1[1] = s_bfdot2(a1.y, wv.y, acc1[1]);
+                acc0[1] = s_bfdot2(a1.z, wv.z, acc0[1]);
+                acc1[1] = s_bfdot2(a1.w, wv.w, acc1[1]);
+                acc0[2] = s_bfdot2(a2.x, wv.x, acc0[2]);
+                acc1[2] = s_bfdot2(a2.y, wv.y, acc1[2]);
+                acc0[2] = s_bfdot2(a2.z, wv.z, acc0[2]);
+                acc1[2] = s_bfdot2(a2.w, wv.w, acc1[2]);
+                acc0[3] = s_bfdot2(a3.x, wv.x, acc0[3]);
+                acc1[3] = s_bfdot2(a3.y, wv.y, acc1[3]);
+                acc0[3] = s_bfdot2(a3.z, wv.z, acc0[3]);
+                acc1[3] = s_bfdot2(a3.w, wv.w, acc1[3]);
+            }
+        } else {
+            for (uint32_t k = k_beg; k < k_end; k += 256u) {
+                const uint4 wv = *(const uint4*)(wrow + k);
+                for (int ti = 0; ti < nt; ++ti) {
+                    const uint4 av = *(const uint4*)(x + (size_t)(m0 + ti) * (size_t)x_ld + k);
+                    acc0[ti] = s_bfdot2(av.x, wv.x, acc0[ti]);
+                    acc1[ti] = s_bfdot2(av.y, wv.y, acc1[ti]);
+                    acc0[ti] = s_bfdot2(av.z, wv.z, acc0[ti]);
+                    acc1[ti] = s_bfdot2(av.w, wv.w, acc1[ti]);
+                }
+            }
+        }
+        float sums[4];
+#pragma unroll
+        for (int ti = 0; ti < 4; ++ti) {
+            sums[ti] = (ti < nt) ? s_wave_sum_f(acc0[ti] + acc1[ti]) : 0.f;
+            if (ti < nt && kh == 1u && lane == 0) sh_kred[cl][ti] = sums[ti];
+        }
+        lds_barrier();
+        if ((!WRITE_GATE || live_c) && kh == 0u && lane == 0) {
+            for (int ti = 0; ti < nt; ++ti) {
+                const uint16_t bv = s_rne_bf16(sums[ti] + sh_kred[cl][ti]);
+                kw_tmp[(size_t)(m0 + ti) * (size_t)kw_ld + col] = bv;
+                if constexpr (WRITE_GATE) {
+                    if (gate) gate[(size_t)(m0 + ti) * (size_t)gate_ld + gcol] = bf16_to_f32(bv);
+                }
+            }
+        }
+        if (m0 + 4 < M) lds_barrier();
+    }
+}
+
+template <bool WF32>
+__device__ __forceinline__ void sdsa_prep_idx_k_store(
+    const uint16_t* __restrict__ kw_tmp,
+    const void*     __restrict__ kn_w,
+    const void*     __restrict__ kn_b,
+    const int32_t*  __restrict__ idx_sm,
+    uint8_t*        __restrict__ idx_kv,
+    int M, int bs, float eps,
+    int64_t kw_ld, int64_t ism_s, int64_t ikv_p, int64_t ikv_t, int64_t ikv_pages,
+    int wave, int lane)
+{
+    const uint32_t c0 = (uint32_t)(lane * 4);
+    for (int m = wave; m < M; m += kPrepWaves) {
+        const uint16_t* const row = kw_tmp + (size_t)m * (size_t)kw_ld;
+        float v[4];
+        if ((((uintptr_t)row) & 7u) == 0u) {
+            const uint2 u = *(const uint2*)(row + c0);
+            v[0] = bf16_to_f32((uint16_t)(u.x & 0xffffu));
+            v[1] = bf16_to_f32((uint16_t)(u.x >> 16));
+            v[2] = bf16_to_f32((uint16_t)(u.y & 0xffffu));
+            v[3] = bf16_to_f32((uint16_t)(u.y >> 16));
+        } else {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) v[k] = bf16_to_f32(row[c0 + (uint32_t)k]);
+        }
+
+        const float mean = s_wave_sum_f(v[0] + v[1] + v[2] + v[3]) * (1.0f / 128.0f);
+        float d[4];
+        float vv = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            d[k] = v[k] - mean;
+            vv = fmaf(d[k], d[k], vv);
+        }
+        const float inv_std = rsqrtf(s_wave_sum_f(vv) * (1.0f / 128.0f) + eps);
+
+        float qv[4];
+        float amax = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t c = c0 + (uint32_t)k;
+            float y = d[k] * inv_std * s_ldw<WF32>(kn_w, c);
+            if (kn_b) y += s_ldw<WF32>(kn_b, c);
+            const float qb = bf16_to_f32(s_rne_bf16(y));
+            qv[k] = qb;
+            amax = fmaxf(amax, fabsf(qb));
+        }
+
+        amax = s_wave_max_f(amax);
+        const float sc   = s_ceil_pow2_bits(__fdiv_rn(amax, kE4m3Max));
+        const float qinv = (sc == 0.0f) ? 0.0f : __fdiv_rn(1.0f, sc);
+        const uint32_t pk = s_e4m3_pack4(qv[0], qv[1], qv[2], qv[3], qinv);
+
+        const int32_t slot = idx_sm[(int64_t)m * ism_s];
+        if (slot >= 0 && (int64_t)slot < ikv_pages * bs) {
+            const int64_t page = (int64_t)(slot / bs);
+            const int64_t off  = (int64_t)(slot % bs);
+            uint8_t* const dst = idx_kv + page * ikv_p + off * ikv_t;
+            *(uint32_t*)(dst + lane * 4) = pk;
+            if (lane == 0) *(float*)(dst + 128) = sc;
+        }
+    }
+}
+
+__device__ __forceinline__ void sdsa_prep_kv_store_row(
+    const uint16_t* __restrict__ kv_in,
+    const int32_t*  __restrict__ core_sm,
+    uint8_t*        __restrict__ core_kv,
+    int64_t m, int bs, int64_t kvin_ld, int64_t csm_s, int64_t ckv_p, int64_t ckv_t, int64_t ckv_slots,
+    int wave, int lane)
+{
+    const int64_t sl = (int64_t)core_sm[m * csm_s];
+    if (sl >= 0 && sl < ckv_slots) {
+        uint8_t* const dst = core_kv + (sl / bs) * ckv_p + (sl % bs) * ckv_t;
+        const uint16_t* const src = kv_in + m * kvin_ld + (int64_t)wave * 128L + (int64_t)lane * 4L;
+        const uint2 u = *(const uint2*)src;
+        const float a = bf16_to_f32((uint16_t)(u.x & 0xffffu));
+        const float b = bf16_to_f32((uint16_t)(u.x >> 16));
+        const float c = bf16_to_f32((uint16_t)(u.y & 0xffffu));
+        const float d = bf16_to_f32((uint16_t)(u.y >> 16));
+        const float amax = r4d_wave_max(fmaxf(fmaxf(fabsf(a), fabsf(b)), fmaxf(fabsf(c), fabsf(d))));
+        const float sc   = s_ceil_pow2_bits(__fdiv_rn(amax, kE4m3Max));
+        const float inv  = (sc == 0.0f) ? 0.0f : __fdiv_rn(1.0f, sc);
+        const uint32_t w = s_e4m3_pack4(a, b, c, d, inv);
+        *(uint32_t*)(dst + wave * 128 + lane * 4) = w;
+        if (lane == 0) *(float*)(dst + 512 + 4 * wave) = sc;
+    }
+}
+
 template <bool WF32, class CH>
 __global__ __launch_bounds__(kPrepThr, 4)
 void sdsa_dense_prep_kernel(SdsaPrepArgs p) {
@@ -477,73 +649,12 @@ void sdsa_dense_prep_kernel(SdsaPrepArgs p) {
         __shared__ float        sh_kred[2][4];
         __shared__ unsigned int sh_arr;
 
-        const uint32_t cl     = (uint32_t)(wave >> 1);
-        const uint32_t kh     = (uint32_t)(wave & 1);
-        const uint32_t col    = bx * 2u + cl;
-        const uint32_t half_k = (uint32_t)(p.idx_k >> 1);
-        const uint32_t k_beg  = kh * half_k + (uint32_t)lane * 8u;
-        const uint32_t k_end  = (kh + 1u) * half_k;
-        const uint16_t* const wrow = p.wkw + (size_t)col * (size_t)p.wkw_ld;
-
-        for (int m0 = 0; m0 < p.M; m0 += 4) {
-            const int nt = (p.M - m0 < 4) ? (p.M - m0) : 4;
-            float acc0[4] = { 0.f, 0.f, 0.f, 0.f };
-            float acc1[4] = { 0.f, 0.f, 0.f, 0.f };
-            if (nt == 4) {
-                const uint16_t* const x0 = p.x + (size_t)(m0 + 0) * (size_t)p.x_ld;
-                const uint16_t* const x1 = p.x + (size_t)(m0 + 1) * (size_t)p.x_ld;
-                const uint16_t* const x2 = p.x + (size_t)(m0 + 2) * (size_t)p.x_ld;
-                const uint16_t* const x3 = p.x + (size_t)(m0 + 3) * (size_t)p.x_ld;
-                for (uint32_t k = k_beg; k < k_end; k += 256u) {
-                    const uint4 wv = *(const uint4*)(wrow + k);
-                    const uint4 a0 = *(const uint4*)(x0 + k);
-                    const uint4 a1 = *(const uint4*)(x1 + k);
-                    const uint4 a2 = *(const uint4*)(x2 + k);
-                    const uint4 a3 = *(const uint4*)(x3 + k);
-                    acc0[0] = s_bfdot2(a0.x, wv.x, acc0[0]);
-                    acc1[0] = s_bfdot2(a0.y, wv.y, acc1[0]);
-                    acc0[0] = s_bfdot2(a0.z, wv.z, acc0[0]);
-                    acc1[0] = s_bfdot2(a0.w, wv.w, acc1[0]);
-                    acc0[1] = s_bfdot2(a1.x, wv.x, acc0[1]);
-                    acc1[1] = s_bfdot2(a1.y, wv.y, acc1[1]);
-                    acc0[1] = s_bfdot2(a1.z, wv.z, acc0[1]);
-                    acc1[1] = s_bfdot2(a1.w, wv.w, acc1[1]);
-                    acc0[2] = s_bfdot2(a2.x, wv.x, acc0[2]);
-                    acc1[2] = s_bfdot2(a2.y, wv.y, acc1[2]);
-                    acc0[2] = s_bfdot2(a2.z, wv.z, acc0[2]);
-                    acc1[2] = s_bfdot2(a2.w, wv.w, acc1[2]);
-                    acc0[3] = s_bfdot2(a3.x, wv.x, acc0[3]);
-                    acc1[3] = s_bfdot2(a3.y, wv.y, acc1[3]);
-                    acc0[3] = s_bfdot2(a3.z, wv.z, acc0[3]);
-                    acc1[3] = s_bfdot2(a3.w, wv.w, acc1[3]);
-                }
-            } else {
-                for (uint32_t k = k_beg; k < k_end; k += 256u) {
-                    const uint4 wv = *(const uint4*)(wrow + k);
-                    for (int ti = 0; ti < nt; ++ti) {
-                        const uint4 av = *(const uint4*)(p.x + (size_t)(m0 + ti) * (size_t)p.x_ld + k);
-                        acc0[ti] = s_bfdot2(av.x, wv.x, acc0[ti]);
-                        acc1[ti] = s_bfdot2(av.y, wv.y, acc1[ti]);
-                        acc0[ti] = s_bfdot2(av.z, wv.z, acc0[ti]);
-                        acc1[ti] = s_bfdot2(av.w, wv.w, acc1[ti]);
-                    }
-                }
-            }
-            float sums[4];
-#pragma unroll
-            for (int ti = 0; ti < 4; ++ti) {
-                sums[ti] = (ti < nt) ? s_wave_sum_f(acc0[ti] + acc1[ti]) : 0.f;
-                if (ti < nt && kh == 1u && lane == 0) sh_kred[cl][ti] = sums[ti];
-            }
-            lds_barrier();
-            if (kh == 0u && lane == 0) {
-                for (int ti = 0; ti < nt; ++ti) {
-                    p.kw_tmp[(size_t)(m0 + ti) * (size_t)p.kw_ld + col] =
-                        s_rne_bf16(sums[ti] + sh_kred[cl][ti]);
-                }
-            }
-            if (m0 + 4 < p.M) lds_barrier();
-        }
+        const uint32_t cl  = (uint32_t)(wave >> 1);
+        const uint32_t kh  = (uint32_t)(wave & 1);
+        const uint32_t col = bx * 2u + cl;
+        sdsa_prep_wkw_2col<false>(p.x, p.wkw, p.kw_tmp, nullptr, p.M, p.idx_k,
+                                  p.x_ld, p.wkw_ld, p.kw_ld, 0L, col, 0u, true,
+                                  cl, kh, lane, sh_kred);
 
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
         lds_barrier();
@@ -555,77 +666,14 @@ void sdsa_dense_prep_kernel(SdsaPrepArgs p) {
         if (sh_arr + 1u == kPrepWkwWgs) {
             if (t == 0) __hip_atomic_store(p.ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-            const uint32_t c0 = (uint32_t)(lane * 4);
-            for (int m = wave; m < p.M; m += kPrepWaves) {
-                const uint16_t* const row = p.kw_tmp + (size_t)m * (size_t)p.kw_ld;
-                float v[4];
-                if ((((uintptr_t)row) & 7u) == 0u) {
-                    const uint2 u = *(const uint2*)(row + c0);
-                    v[0] = bf16_to_f32((uint16_t)(u.x & 0xffffu));
-                    v[1] = bf16_to_f32((uint16_t)(u.x >> 16));
-                    v[2] = bf16_to_f32((uint16_t)(u.y & 0xffffu));
-                    v[3] = bf16_to_f32((uint16_t)(u.y >> 16));
-                } else {
-#pragma unroll
-                    for (int k = 0; k < 4; ++k) v[k] = bf16_to_f32(row[c0 + (uint32_t)k]);
-                }
-
-                const float mean = s_wave_sum_f(v[0] + v[1] + v[2] + v[3]) * (1.0f / 128.0f);
-                float d[4];
-                float vv = 0.0f;
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    d[k] = v[k] - mean;
-                    vv = fmaf(d[k], d[k], vv);
-                }
-                const float inv_std = rsqrtf(s_wave_sum_f(vv) * (1.0f / 128.0f) + p.eps);
-
-                float qv[4];
-                float amax = 0.0f;
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const uint32_t c = c0 + (uint32_t)k;
-                    float y = d[k] * inv_std * s_ldw<WF32>(p.kn_w, c);
-                    if (p.kn_b) y += s_ldw<WF32>(p.kn_b, c);
-                    const float qb = bf16_to_f32(s_rne_bf16(y));
-                    qv[k] = qb;
-                    amax = fmaxf(amax, fabsf(qb));
-                }
-
-                amax = s_wave_max_f(amax);
-                const float sc   = s_ceil_pow2_bits(__fdiv_rn(amax, kE4m3Max));
-                const float qinv = (sc == 0.0f) ? 0.0f : __fdiv_rn(1.0f, sc);
-                const uint32_t pk = s_e4m3_pack4(qv[0], qv[1], qv[2], qv[3], qinv);
-
-                const int32_t slot = p.idx_sm[(int64_t)m * p.ism_s];
-                if (slot >= 0 && (int64_t)slot < p.ikv_pages * p.bs) {
-                    const int64_t page = (int64_t)(slot / p.bs);
-                    const int64_t off  = (int64_t)(slot % p.bs);
-                    uint8_t* const dst = p.idx_kv + page * p.ikv_p + off * p.ikv_t;
-                    *(uint32_t*)(dst + lane * 4) = pk;
-                    if (lane == 0) *(float*)(dst + 128) = sc;
-                }
-            }
+            sdsa_prep_idx_k_store<WF32>(p.kw_tmp, p.kn_w, p.kn_b, p.idx_sm, p.idx_kv,
+                                        p.M, p.bs, p.eps, p.kw_ld, p.ism_s,
+                                        p.ikv_p, p.ikv_t, p.ikv_pages, wave, lane);
         }
     } else if (bx < kPrepWkwWgs + (uint32_t)p.M) {
         /* Exact kv_store_fp8ds for row m (4 waves = 4 groups of 128 across [K(256) | V(256)]). */
-        const int64_t m  = (int64_t)(bx - kPrepWkwWgs);
-        const int64_t sl = (int64_t)p.core_sm[m * p.csm_s];
-        if (sl >= 0 && sl < p.ckv_slots) {
-            uint8_t* const dst = p.core_kv + (sl / p.bs) * p.ckv_p + (sl % p.bs) * p.ckv_t;
-            const uint16_t* const src = p.kv_in + m * p.kvin_ld + (int64_t)wave * 128L + (int64_t)lane * 4L;
-            const uint2 u = *(const uint2*)src;
-            const float a = bf16_to_f32((uint16_t)(u.x & 0xffffu));
-            const float b = bf16_to_f32((uint16_t)(u.x >> 16));
-            const float c = bf16_to_f32((uint16_t)(u.y & 0xffffu));
-            const float d = bf16_to_f32((uint16_t)(u.y >> 16));
-            const float amax = r4d_wave_max(fmaxf(fmaxf(fabsf(a), fabsf(b)), fmaxf(fabsf(c), fabsf(d))));
-            const float sc   = s_ceil_pow2_bits(__fdiv_rn(amax, kE4m3Max));
-            const float inv  = (sc == 0.0f) ? 0.0f : __fdiv_rn(1.0f, sc);
-            const uint32_t w = s_e4m3_pack4(a, b, c, d, inv);
-            *(uint32_t*)(dst + wave * 128 + lane * 4) = w;
-            if (lane == 0) *(float*)(dst + 512 + 4 * wave) = sc;
-        }
+        sdsa_prep_kv_store_row(p.kv_in, p.core_sm, p.core_kv, (int64_t)(bx - kPrepWkwWgs), p.bs,
+                               p.kvin_ld, p.csm_s, p.ckv_p, p.ckv_t, p.ckv_slots, wave, lane);
     } else {
         /* Exact sdsa_dense_slots for row m (128 threads = 4 waves). */
         __shared__ int      sh_seq;
@@ -708,6 +756,89 @@ void sdsa_dense_prep_kernel(SdsaPrepArgs p) {
                 }
             }
         }
+    }
+
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+/* ================================================================ 5. sdsa_sparse_prep */
+
+/* Fuses kv_store_fp8ds + idx_wkw[0..128+heads-1] + sdsa_idx_k_store_gate into ONE chained
+ * 128-thread/WG launch for ctx > 2048 decode/verify steps (M <= 64):
+ *   WGs [0..63]:                 idx_wkw[0..127] BF16 dot2 GEMM + last-WG k_norm/store to idx_kv.
+ *   WGs [64..64+M-1]:            exact kv_store_fp8ds into core_kv.
+ *   WGs [64+M..64+M+gate_wgs-1]: idx_wkw[128..128+heads-1] -> kw_tmp + optional F32 gate cast. */
+struct SdsaSparsePrepArgs {
+    const uint16_t* kv_in;
+    const int32_t*  core_sm;
+    uint8_t*        core_kv;
+    const uint16_t* x;
+    const uint16_t* wkw;
+    const void*     kn_w;
+    const void*     kn_b;
+    const int32_t*  idx_sm;
+    uint8_t*        idx_kv;
+    uint16_t*       kw_tmp;
+    float*          gate;
+    unsigned int*   ctr;
+    int   M, idx_k, heads, bs;
+    float eps;
+    int   _pad;
+    int64_t  kvin_ld, csm_s, ckv_p, ckv_t, ckv_slots;
+    int64_t  x_ld, wkw_ld, kw_ld, ism_s, ikv_p, ikv_t, ikv_pages, gate_ld;
+};
+static_assert(sizeof(SdsaSparsePrepArgs) == 224u && (sizeof(SdsaSparsePrepArgs) % 8u) == 0u &&
+              sizeof(SdsaSparsePrepArgs) < RAD_CHAIN_KARG_OFF,
+              "SdsaSparsePrepArgs must be 8-byte aligned without padding holes and below chain offset");
+
+template <bool WF32, class CH>
+__global__ __launch_bounds__(kPrepThr, 4)
+void sdsa_sparse_prep_kernel(SdsaSparsePrepArgs p) {
+    if constexpr (CH::on) r4d_chain_wait();
+
+    __shared__ float        sh_kred[2][4];
+    __shared__ unsigned int sh_arr;
+
+    const uint32_t bx   = blockIdx.x;
+    const int      t    = (int)threadIdx.x;
+    const int      wave = t >> 5;
+    const int      lane = t & 31;
+
+    if (bx < kPrepWkwWgs) {
+        const uint32_t cl  = (uint32_t)(wave >> 1);
+        const uint32_t kh  = (uint32_t)(wave & 1);
+        const uint32_t col = bx * 2u + cl;
+        sdsa_prep_wkw_2col<false>(p.x, p.wkw, p.kw_tmp, nullptr, p.M, p.idx_k,
+                                  p.x_ld, p.wkw_ld, p.kw_ld, 0L, col, 0u, true,
+                                  cl, kh, lane, sh_kred);
+
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        lds_barrier();
+        if (t == 0) {
+            sh_arr = __hip_atomic_fetch_add(p.ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        lds_barrier();
+
+        if (sh_arr + 1u == kPrepWkwWgs) {
+            if (t == 0) __hip_atomic_store(p.ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            sdsa_prep_idx_k_store<WF32>(p.kw_tmp, p.kn_w, p.kn_b, p.idx_sm, p.idx_kv,
+                                        p.M, p.bs, p.eps, p.kw_ld, p.ism_s,
+                                        p.ikv_p, p.ikv_t, p.ikv_pages, wave, lane);
+        }
+    } else if (bx < kPrepWkwWgs + (uint32_t)p.M) {
+        sdsa_prep_kv_store_row(p.kv_in, p.core_sm, p.core_kv, (int64_t)(bx - kPrepWkwWgs), p.bs,
+                               p.kvin_ld, p.csm_s, p.ckv_p, p.ckv_t, p.ckv_slots, wave, lane);
+    } else {
+        const uint32_t gbx    = bx - kPrepWkwWgs - (uint32_t)p.M;
+        const uint32_t cl     = (uint32_t)(wave >> 1);
+        const uint32_t kh     = (uint32_t)(wave & 1);
+        const uint32_t gcol   = gbx * 2u + cl;
+        const bool     live_c = (gcol < (uint32_t)p.heads);
+        const uint32_t col    = 128u + (live_c ? gcol : 0u);
+        sdsa_prep_wkw_2col<true>(p.x, p.wkw, p.kw_tmp, p.gate, p.M, p.idx_k,
+                                 p.x_ld, p.wkw_ld, p.kw_ld, p.gate_ld, col, gcol, live_c,
+                                 cl, kh, lane, sh_kred);
     }
 
     if constexpr (CH::on) r4d_chain_done();
@@ -1137,4 +1268,145 @@ extern "C" int r4d_rad_nemo_sdsa_dense_prep(const RadArgs* a, RadStream s) {
     }
     if (ch) return R4D_EMIT(st, (sdsa_dense_prep_kernel<false, r4dchain>), grid, dim3(kPrepThr), 0, p);
     return R4D_EMIT(st, (sdsa_dense_prep_kernel<false, R4dUnchained>), grid, dim3(kPrepThr), 0, p);
+}
+
+extern "C" int r4d_rad_nemo_sdsa_sparse_prep(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 10) return R4D_NO(RAD_E_INVAL);
+    const RadTensor* tkvin = r4d_opt(a, 0);
+    const RadTensor* tcsm  = r4d_opt(a, 1);
+    const RadTensor* tckv  = r4d_opt(a, 2);
+    const RadTensor* tx    = r4d_opt(a, 3);
+    const RadTensor* twkw  = r4d_opt(a, 4);
+    const RadTensor* tknw  = r4d_opt(a, 5);
+    const RadTensor* tknb  = r4d_opt(a, 6);
+    const RadTensor* tism  = r4d_opt(a, 7);
+    const RadTensor* tikv  = r4d_opt(a, 8);
+    const RadTensor* tkwt  = r4d_opt(a, 9);
+    const RadTensor* tgat  = (a->n_t > 10) ? r4d_opt(a, 10) : nullptr;
+    if (!tkvin || !tcsm || !tckv || !tx || !twkw || !tknw || !tism || !tikv || !tkwt ||
+        !tkvin->data || !tcsm->data || !tckv->data || !tx->data || !twkw->data || !tknw->data ||
+        !tism->data || !tikv->data || !tkwt->data)
+        return R4D_NO(RAD_E_INVAL);
+
+    const SdpInst* const inst = (const SdpInst*)a->instance;
+    if (!inst || !inst->ctr) return R4D_NO(RAD_E_STATE);
+
+    if (tkvin->dtype != RAD_BF16 || tcsm->dtype != RAD_I32 || tckv->dtype != RAD_U8 ||
+        tx->dtype != RAD_BF16 || twkw->dtype != RAD_BF16 ||
+        (tknw->dtype != RAD_F32 && tknw->dtype != RAD_BF16) ||
+        tism->dtype != RAD_I32 || tikv->dtype != RAD_U8 || tkwt->dtype != RAD_BF16)
+        return R4D_NO(RAD_E_DTYPE);
+    const void* bptr = (tknb && tknb->data) ? tknb->data : nullptr;
+    if (bptr && tknb->dtype != tknw->dtype) return R4D_NO(RAD_E_DTYPE);
+    float* gptr = (tgat && tgat->data) ? (float*)tgat->data : nullptr;
+    if (gptr && tgat->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+
+    const int64_t hd    = (int64_t)r4d_geti_or(a, "head_dim", 256);
+    const int64_t idx_n = (int64_t)r4d_geti_or(a, "idx_n", 128);
+    const int64_t idx_k = (int64_t)r4d_geti_or(a, "idx_k", 3072);
+    const int64_t heads = (int64_t)r4d_geti_or(a, "heads", 4);
+    const int64_t bs    = (int64_t)r4d_geti_or(a, "block_size", 16);
+    const float eps  = (float)r4d_getf(a, "eps", 1e-6);
+    if (hd != 256 || idx_n != 128 || idx_k < 512 || (idx_k % 512) != 0 ||
+        heads < 1 || heads > 32 || bs < 1 || !(eps > 0.0f))
+        return R4D_NO(RAD_E_SHAPE);
+
+    if (tkvin->rank != 2 || tkvin->stride[1] != 1 || (int64_t)tkvin->shape[1] < 512 ||
+        tx->rank != 2 || tx->stride[1] != 1 || (int64_t)tx->shape[1] < idx_k ||
+        twkw->rank != 2 || twkw->stride[1] != 1 || (int64_t)twkw->shape[0] < idx_n + heads ||
+        (int64_t)twkw->shape[1] < idx_k ||
+        tkwt->rank != 2 || tkwt->stride[1] != 1 || (int64_t)tkwt->shape[1] < idx_n + heads ||
+        tcsm->rank < 1 || tism->rank < 1 ||
+        r4d_numel(tknw) < 128 || (bptr && r4d_numel(tknb) < 128))
+        return R4D_NO(RAD_E_SHAPE);
+
+    const int64_t M_x = (int64_t)tx->shape[0];
+    const int64_t M   = std::min<int64_t>(M_x, (int64_t)r4d_geti_or(a, "M", M_x));
+    if (M < 1 || M > 64 || (int64_t)tkvin->shape[0] < M || (int64_t)tcsm->shape[0] < M ||
+        (int64_t)tism->shape[0] < M || (int64_t)tkwt->shape[0] < M)
+        return R4D_NO(RAD_E_SHAPE);
+
+    int64_t gate_ld = heads;
+    if (gptr) {
+        if (tgat->rank != 2 || tgat->stride[1] != 1 || (int64_t)tgat->shape[0] < M ||
+            (int64_t)tgat->shape[1] < heads)
+            return R4D_NO(RAD_E_SHAPE);
+        gate_ld = (int64_t)tgat->stride[0];
+    }
+
+    if (tckv->rank != 4 || tckv->shape[0] < 1 || tckv->shape[1] != 1 || (int64_t)tckv->shape[2] != bs ||
+        (int64_t)tckv->shape[3] < 528 || tckv->stride[3] != 1)
+        return R4D_NO(RAD_E_SHAPE);
+    int64_t ikv_pages = 0, ikv_p = 0, ikv_t = 0;
+    if (tikv->rank == 4) {
+        if (tikv->shape[1] != 1 || (int64_t)tikv->shape[2] != bs || (int64_t)tikv->shape[3] < 132 ||
+            tikv->stride[3] != 1)
+            return R4D_NO(RAD_E_SHAPE);
+        ikv_pages = (int64_t)tikv->shape[0];
+        ikv_p     = (int64_t)tikv->stride[0];
+        ikv_t     = (int64_t)tikv->stride[2];
+    } else if (tikv->rank == 3) {
+        if ((int64_t)tikv->shape[1] != bs || (int64_t)tikv->shape[2] < 132 || tikv->stride[2] != 1)
+            return R4D_NO(RAD_E_SHAPE);
+        ikv_pages = (int64_t)tikv->shape[0];
+        ikv_p     = (int64_t)tikv->stride[0];
+        ikv_t     = (int64_t)tikv->stride[1];
+    } else {
+        return R4D_NO(RAD_E_SHAPE);
+    }
+    if (ikv_pages < 1) return R4D_NO(RAD_E_SHAPE);
+
+    if (((uintptr_t)tkvin->data & 7u) || (tkvin->stride[0] & 3) ||
+        ((uintptr_t)tx->data & 15u)   || (tx->stride[0] & 7) ||
+        ((uintptr_t)twkw->data & 15u) || (twkw->stride[0] & 7) ||
+        ((uintptr_t)tckv->data & 3u)  || (tckv->stride[0] & 3) || (tckv->stride[2] & 3) ||
+        ((uintptr_t)tikv->data & 3u)  || (ikv_p & 3L) || (ikv_t & 3L))
+        return R4D_NO(RAD_E_ALIGN);
+
+    SdsaSparsePrepArgs p;
+    std::memset(&p, 0, sizeof(p));
+    p.kv_in     = (const uint16_t*)tkvin->data;
+    p.core_sm   = (const int32_t*)tcsm->data;
+    p.core_kv   = (uint8_t*)tckv->data;
+    p.x         = (const uint16_t*)tx->data;
+    p.wkw       = (const uint16_t*)twkw->data;
+    p.kn_w      = tknw->data;
+    p.kn_b      = bptr;
+    p.idx_sm    = (const int32_t*)tism->data;
+    p.idx_kv    = (uint8_t*)tikv->data;
+    p.kw_tmp    = (uint16_t*)tkwt->data;
+    p.gate      = gptr;
+    p.ctr       = inst->ctr;
+    p.M         = (int)M;
+    p.idx_k     = (int)idx_k;
+    p.heads     = (int)heads;
+    p.bs        = (int)bs;
+    p.eps       = eps;
+    p.kvin_ld   = (int64_t)tkvin->stride[0];
+    p.csm_s     = (tcsm->stride[0] > 0) ? (int64_t)tcsm->stride[0] : 1L;
+    p.ckv_p     = (int64_t)tckv->stride[0];
+    p.ckv_t     = (int64_t)tckv->stride[2];
+    p.ckv_slots = (int64_t)tckv->shape[0] * bs;
+    p.x_ld      = (int64_t)tx->stride[0];
+    p.wkw_ld    = (int64_t)twkw->stride[0];
+    p.kw_ld     = (int64_t)tkwt->stride[0];
+    p.ism_s     = (tism->stride[0] > 0) ? (int64_t)tism->stride[0] : 1L;
+    p.ikv_p     = ikv_p;
+    p.ikv_t     = ikv_t;
+    p.ikv_pages = ikv_pages;
+    p.gate_ld   = gate_ld;
+
+    const bool wf32 = (tknw->dtype == RAD_F32);
+    const uint32_t gate_wgs = (uint32_t)((heads + 1) / 2);
+    const dim3 grid(kPrepWkwWgs + (uint32_t)M + gate_wgs);
+    const bool ch   = (r4d_geti_or(a, "chain", 0) != 0) &&
+                      (sdsa_chain_unbounded() || (long long)grid.x * kPrepWaves <= 384);
+    const hipStream_t st = (hipStream_t)s;
+
+    if (wf32) {
+        if (ch) return R4D_EMIT(st, (sdsa_sparse_prep_kernel<true, r4dchain>), grid, dim3(kPrepThr), 0, p);
+        return R4D_EMIT(st, (sdsa_sparse_prep_kernel<true, R4dUnchained>), grid, dim3(kPrepThr), 0, p);
+    }
+    if (ch) return R4D_EMIT(st, (sdsa_sparse_prep_kernel<false, r4dchain>), grid, dim3(kPrepThr), 0, p);
+    return R4D_EMIT(st, (sdsa_sparse_prep_kernel<false, R4dUnchained>), grid, dim3(kPrepThr), 0, p);
 }

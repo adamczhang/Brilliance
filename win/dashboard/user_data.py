@@ -2,7 +2,6 @@
 
 import json
 import os
-import stat
 import sys
 import tempfile
 import threading
@@ -22,38 +21,6 @@ def canonical_choice(choice):
 
 class UnsupportedSchema(ValueError):
     """A newer app owns this data. Leave the file intact."""
-
-
-def workspace_link(attrs):
-    """Reject redirects and unknown tags. Cloud Files placeholders preserve the path."""
-    if stat.S_ISLNK(attrs.st_mode):
-        return True
-    if not getattr(attrs, "st_file_attributes", 0) & 0x400:
-        return False
-    # IO_REPARSE_TAG_CLOUD and CLOUD_1 through CLOUD_F.
-    return not ((stat.S_ISDIR(attrs.st_mode) or stat.S_ISREG(attrs.st_mode))
-                and getattr(attrs, "st_reparse_tag", 0) & 0xFFFF0FFF == 0x9000001A)
-
-
-def checked_path(root, *parts, cloud_workspace=None):
-    """Check every existing component, including the configured root."""
-    root = root.absolute()
-    path = root.joinpath(*parts)
-    if not path.is_relative_to(root) or path.resolve() != path:
-        raise ValueError("Private Goose data contains a linked path.")
-    workspace_path = cloud_workspace is not None and root.is_relative_to(cloud_workspace.absolute())
-    for item in (path, *path.parents):
-        try:
-            attrs = item.lstat()
-        except FileNotFoundError:
-            continue
-        # Only explicit workspace operations can traverse a synced folder.
-        # App-owned configuration, global Memory and databases stay strict.
-        if workspace_path and not workspace_link(attrs):
-            continue
-        if stat.S_ISLNK(attrs.st_mode) or getattr(attrs, "st_file_attributes", 0) & 0x400:
-            raise ValueError("Private Goose data contains a reparse point.")
-    return path
 
 
 @contextmanager
@@ -113,9 +80,9 @@ def load_json(path, default, *, versions=(1,)):
 
 
 class UserData:
+    views = ("models", "chat", "benchmarks")
     defaults = {
-        "preferences": {"view": "chat", "welcome_hidden": False, "theme": "dark", "model_scan": {},
-                        "discover_hidden": False},
+        "preferences": {"view": "models", "welcome_hidden": False, "theme": "dark", "model_scan": {}},
         "models": {"selected": None, "recent": []},
         "workspaces": {"selected": "", "recent": []},
     }
@@ -134,6 +101,10 @@ class UserData:
             if "recent" in defaults and not isinstance(data.get("recent"), list):
                 raise ValueError("Invalid recent selections.")
             data = {**defaults, **data}
+            if name == "preferences" and data.get("view") not in self.views:
+                # Older installations can remember pages that are no longer available.
+                data["view"] = defaults["view"]
+                store_json(path, data)
             if name == "models":
                 data["selected"] = canonical_choice(data.get("selected"))
                 recent = []
@@ -165,6 +136,9 @@ class UserData:
                 path = self.folder / f"{name}.json"
                 if not path.exists():
                     store_json(path, value)
+            # Keep retired settings on disk, but expose only the current preferences to the UI.
+            prefs = content["preferences"]
+            content["preferences"] = {key: prefs[key] for key in ("schema", *self.defaults["preferences"])}
             return content
 
     def set_welcome_hidden(self, hidden):
@@ -173,14 +147,6 @@ class UserData:
         with disk_lock(self.folder):
             prefs = self.load("preferences")
             prefs["welcome_hidden"] = hidden
-            store_json(self.folder / "preferences.json", prefs)
-
-    def set_discover_hidden(self, hidden):
-        if type(hidden) is not bool:
-            raise ValueError("Choose whether to show Discover.")
-        with disk_lock(self.folder):
-            prefs = self.load("preferences")
-            prefs["discover_hidden"] = hidden
             store_json(self.folder / "preferences.json", prefs)
 
     def set_scan(self, settings):
@@ -204,7 +170,7 @@ class UserData:
         companion's threads out of order, so a lower sequence than one already applied is stale
         and ignored. Choosing the page that is already saved writes nothing.
         """
-        if page not in ("chat", "models", "monitor", "running-model", "updates", "benchmarks", "recipes"):
+        if page not in self.views:
             raise ValueError("Choose a Dashboard page.")
         if (client is None) != (sequence is None) or client is not None and (
                 not isinstance(client, str) or not 1 <= len(client) <= 64 or not client.isalnum()

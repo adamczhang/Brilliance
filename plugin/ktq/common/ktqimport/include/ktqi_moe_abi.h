@@ -497,7 +497,7 @@ static inline const RadOpSchema* ktqi_moe_schema_at(int i) {
 }
 
 typedef struct KtqiMoeGeom {
-    int     op;                 /* KTQI_MOE_GATE_UP / _DOWN / _UP / _GATE_UP4 / _DOWN4 / _UP4 / _DOWN_GATHER */
+    int     op;                 /* KTQI_MOE_GATE_UP / _DOWN / _UP / _GATE_UP4 / _DOWN4 / _UP4 / _DOWN_GATHER / _UP_RK / _DN_RK */
     int64_t M, N, K;            /* max [rows, cols] across classes (gate_up: N = 2 * max_W) */
     int64_t N_q[4], K_q[4];     /* per-class [rows, cols] */
     int     n_class;            /* 2 (parity) or 4 (mod4) */
@@ -544,7 +544,7 @@ static inline int ktqi_moe_geom_parse(int op, const RadParam* p, int n_p, KtqiMo
     g->op = op;
     g->m = ktqi_rate_parse(dt);
     g->cb = ktqi_codebook_from_name(cb);
-    if (g->m < 0 || g->cb < 0) return RAD_E_DTYPE;
+    if (g->m < 0 || g->cb < 0 || !ktqi_cb_rate_ok(g->cb, g->m)) return RAD_E_DTYPE;
     if (lm != 0.0 && !gate_up && !is_up) return RAD_E_INVAL;
     if (!(lm >= 0.0) || lm > 65504.0) return RAD_E_INVAL;
     g->limit = (gate_up || is_up) ? (float)lm : 0.0f;

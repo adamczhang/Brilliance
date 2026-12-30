@@ -1,144 +1,154 @@
 # Checking Brilliance on an RX 9060 or RX 9070 card (RDNA4)
 
-Brilliance's GPU code is built for two chips, in the same package: gfx1201 (Radeon AI PRO R9700 and the
-RX 9070 series) and gfx1200 (the RX 9060 series). The engine loads the code for the card it finds. The
-maintainers run it on 32 GB Radeon AI PRO R9700 cards only. Both consumer families are a preview:
+Use **Full** to check one card and save a local `report.md`. Both editions can serve
+models on these Preview cards. Only Full includes the validation scripts and device test.
 
-- **RX 9060 series (gfx1200):** not run by the maintainers; community-tested on an RX 9060 XT.
-- **RX 9070 series (gfx1201):** the same GPU code as the R9700, but not run by the maintainers on an
-  RX 9070, and these cards have 16 GB instead of 32.
+The card checks need no model or download. To check that a model loads, answers
+a chat request and stops cleanly, give the kit a local model file. Allow about
+10 minutes for the check or about 20 with Qwen4, plus any download time.
 
-This page is a short functional check of the package on your card. It takes about ten minutes, or
-about twenty with the optional Qwen4-35B step. You, or a coding agent you point at this file, can
-follow it step by step. At the end it writes one report that you can attach to a GitHub issue, so
-the next release can say what works on these cards.
+| Card | GPU target | What to try |
+|---|---|---|
+| RX 9060 series, 8 GB | `gfx1200` | MiniCPM5-2B only |
+| RX 9060 or RX 9070 series, 16 GB | `gfx1200` or `gfx1201` respectively | MiniCPM5-2B first, then Qwen4-35B-A3B with at least 32 GB of system RAM |
 
-**Which models fit a 16 GB card:** the README's "16 GB cards" table. Start with MiniCPM5-2B
-(`minicpm5-2b-1card`), the kit's smoke test, then Qwen4-35B-A3B (`qwen4-35b-1card-16g`), the
-recommended model for 16 GB cards. An 8 GB RX 9060 runs MiniCPM5-2B only.
+The maintainers test on 32 GB Radeon AI PRO R9700 cards (`gfx1201`). Community
+reports include the RX 9060 XT with [0.4.5](https://github.com/adamczhang/Brilliance/issues/20)
+and [2026.12.18-r2 with Qwen4](https://github.com/adamczhang/Brilliance/issues/47),
+and the RX 9070 XT with [2026.12.20 and MiniCPM](https://github.com/adamczhang/Brilliance/issues/51).
 
-## For a coding agent: the rules
+## For a coding agent, the rules
 
-Follow these exactly. They keep the check safe for the card and the machine.
-
-- **Run only what this page says**, in this order, from the unzipped package folder. Use the kit script
-  (`tools\validate-rdna4.ps1`); do not run the test programs by other means.
-- **Never run `r4d_selftest` without `--case <name>`.** Its default catalogue starts many test processes
-  on the card at once and can crash the graphics driver. Never pass `--catalogue`, `-Full`, a timing mode or
-  `--jobs`. The kit runs only named cases, one at a time, and checks each with `--which` first.
-- **One GPU process per card.** Stop every other Brilliance server, model app or game that uses the card
-  before you start. The kit refuses to start while a `radiance`, `r4d_selftest` or `device_test` process is
-  running.
-- **Never end a GPU process by force** (Task Manager's End task, `Stop-Process`, `taskkill`). Servers stop
-  with Ctrl-Break through `tools\stop-server.ps1`, which the kit uses. If a process does not end, leave it,
-  tell the user, and suggest a restart of Windows.
-- **Ask the user before any download.** The kit downloads nothing. The model steps need one file
-  each (step 2); ask before fetching either, naming its size (3.04 GiB, 39.85 GiB).
-- **Never post anything yourself.** The kit prints a link and a `gh issue create` command; the user reads
-  the report and files it.
-- **Do not change** environment variables such as `BRILLIANCE_PIN_LIMIT_GIB`, the driver's settings or the
-  profiles for this check.
-- Run PowerShell commands hidden or in the current console; do not open new windows.
+- Follow this guide in order. Use only the kit for testing, in the current console
+  or hidden. Leave the driver, profiles, environment and `BRILLIANCE_PIN_LIMIT_GIB` alone.
+- Keep **one GPU process per card**. Leave the process check enabled.
+- Never run `r4d_selftest` yourself. The kit verifies `--case <name>` with `--which`
+  and runs one case at a time. The default catalogue can crash the driver.
+  Avoid `--catalogue`, `-Full`, timing modes and `--jobs`.
+- Never force a GPU process to end. If one stays running, leave it alone, tell
+  the user and follow the recovery instructions below.
+- Ask before each download. Name the file, source and size. Leave the report
+  for the user to review and submit. Never post it yourself.
 
 ## 1. Before you start
 
-- Windows 11, and the current AMD Adrenalin driver.
-- Unzip the package into a short folder you can write to, for example `C:\Brilliance`.
-  With the 0.4.5 package, unblock the downloaded ZIP first (right-click it, Properties, tick Unblock,
-  then unzip). Without that, 0.4.5's model step stalls on a hidden Windows security warning (issue #22).
-  Later packages don't need this.
-- Open PowerShell in that folder.
-- Close other programs that use the card (games, other AI apps, another Brilliance).
+1. Use Windows 11 with a current AMD Adrenalin driver. Extract the verified Full
+   ZIP to a short, writable path such as `C:\Brilliance`. Open PowerShell in the
+   folder containing `MANIFEST.json` and `tools\validate-rdna4.ps1`. After an
+   update, use the active `current` folder.
+2. Stop other servers normally. Close games and other apps using the card.
+   The kit checks for `radiance`, `r4d_selftest`, `device_test`, `rad-info` and
+   `rad-kbench` anywhere on the PC. It cannot detect every GPU user.
+3. With multiple discrete cards, find the decimal PCI bus under **Device Manager
+   → Display adapters → Properties → Location**. Add `-Bus 3` to the kit command
+   for PCI bus 3. For model checks, leave port 8000 free or choose another free
+   loopback port with `-Port 8001`.
+
+For the original 0.4.5 ZIP only, use **Properties → Unblock** on the verified ZIP
+before extraction. A hidden security prompt could stall that version's model
+check ([issue #22](https://github.com/adamczhang/Brilliance/issues/22)).
 
 ## 2. The model files (optional, but please include them)
 
-The model step loads MiniCPM5-2B IQ8R, the starter model, on the card and sends it one chat message. It
-needs `minicpm5-2b-iq8r.rad` (3.04 GiB, from StillDeadcode/minicpm5-2b-iq8r on Hugging Face). If you
-already have it, note its full path. If not, and the user agrees to the download, fetch it with the
-package's own fetcher (`libexec\brilliance\hfget.ps1`), which shows the file and its size first, resumes a
-cut transfer and checks the SHA-256. It only downloads; it starts nothing:
+[Skip to the card check](#3-run-the-kit) if you have no model files. If you
+already have either file, use its full path in step 3.
+
+For a new download, choose the matching preview below. `-Plan` contacts Hugging
+Face for metadata and shows the destination and size. To download, repeat the
+command without `-Plan` after approval. The fetcher resumes partial transfers
+and checks the download against its SHA-256. Use the path it prints as verified.
+
+**MiniCPM5-2B IQ8R** uses `minicpm5-2b-iq8r.rad` (3.04 GiB) from StillDeadcode.
 
 ```powershell
-$dest = Join-Path $env:LOCALAPPDATA 'radiance\hf\StillDeadcode\minicpm5-2b-iq8r'
-powershell -NoProfile -ExecutionPolicy Bypass -File libexec\brilliance\hfget.ps1 StillDeadcode/minicpm5-2b-iq8r $dest main minicpm5-2b-iq8r.rad -Plan
+.\runtime\python\python.exe -I -B engine\manage.py hfget StillDeadcode/minicpm5-2b-iq8r `
+    -Rev 5fdbcc99560829da68659bf4fa6cbf1f356ccfc1 -Only minicpm5-2b-iq8r.rad -Plan
 ```
 
-`-Plan` prints what it would fetch and transfers nothing. Run the same line without `-Plan` to download.
-The file is then `$dest\minicpm5-2b-iq8r.rad`, the folder `serve.ps1 minicpm5-2b-1card -Fetch` uses by default.
-
-**On a 16 GB card, Qwen4-35B-A3B as well.** The qwen4 steps load `qwen4-35b-1card-16g`, the recommended
-model for 16 GB cards, and send it one chat message. They need `qwen4-35b-a3b-iq4r-v4-df2.rad`
-(39.85 GiB, from davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2) and a machine with 32 GB of RAM or
-more: the profile pins about 10.9 GiB of system RAM, within the 11.8-12.2 GiB Windows lets one process
-plan on a 32 GB PC. Ask the user before this download as well:
+**Qwen4-35B-A3B IQ4R-V4 with DFlash2** uses `qwen4-35b-a3b-iq4r-v4-df2.rad`
+(39.85 GiB) from davetha. The 16 GB profile budgets 14 GiB of VRAM including
+what the desktop already uses. It pins about 10.9 GiB of system RAM and needs
+additional memory during startup. Close GPU-heavy apps before loading it.
 
 ```powershell
-$dest4 = Join-Path $env:LOCALAPPDATA 'radiance\hf\davetha\Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2'
-powershell -NoProfile -ExecutionPolicy Bypass -File libexec\brilliance\hfget.ps1 davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2 $dest4 7cec5d629cdc6d933266bef30302212e95e1ba53 qwen4-35b-a3b-iq4r-v4-df2.rad -Plan
+.\runtime\python\python.exe -I -B engine\manage.py hfget davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2 `
+    -Rev 7cec5d629cdc6d933266bef30302212e95e1ba53 -Only qwen4-35b-a3b-iq4r-v4-df2.rad -Plan
 ```
-
-Without the files the kit still runs the card checks and marks the model steps "skip".
 
 ## 3. Run the kit
 
+For the card alone, run this command.
+
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\validate-rdna4.ps1 -Model "C:\path\to\minicpm5-2b-iq8r.rad" -Qwen4Model "C:\path\to\qwen4-35b-a3b-iq4r-v4-df2.rad"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\validate-rdna4.ps1
 ```
 
-Leave out `-Qwen4Model` on an 8 GB card, or without the file. `tools\validate-gfx1200.ps1`, the kit's
-0.4.5 name, runs the same script with the same arguments.
+To include a model, add its option to that command. Replace the example paths
+with your own. You can use either option alone or both together.
 
-- With more than one discrete card, add `-Bus <n>`: the card's PCI bus as Device Manager shows it
-  (Properties, Location: "PCI bus 3" is `-Bus 3`).
-- If port 8000 is taken, add `-Port <free port>`.
-- The report and the logs go to `user\validation\<date-time>\` in the package (`-Out` changes it).
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\validate-rdna4.ps1 `
+    -Model "C:\Models\minicpm5-2b-iq8r.rad" `
+    -Qwen4Model "C:\Models\qwen4-35b-a3b-iq4r-v4-df2.rad"
+```
 
-It prints one `RESULT <step> pass|fail|skip` line per step:
+Omit `-Qwen4Model` below 16 GB of VRAM or 32 GB of system RAM. The kit skips
+Qwen4 if Windows reports less than 15.5 GiB of VRAM or 29.5 GiB of visible
+system RAM. If VRAM is unknown, check the card size yourself.
 
-| Step | What it checks |
+The model checks bind to `127.0.0.1` and use a temporary private key for each
+server. They leave your saved network settings unchanged. If the first server
+fails to start or stop cleanly, the kit skips the second model. Check the
+report before retrying.
+
+Each `RESULT <step> pass|fail|skip` line tells you how far the check got.
+**PASS covers only the steps that ran.** Check for skips before reporting a model result.
+
+| Step | What a pass means |
 |---|---|
-| preflight | the package, Windows, the driver; nothing else is running on the card |
-| cards | the HIP runtime sees the card, on which PCI bus; its name, its VRAM, and how much of it the desktop and other programs already use |
-| target | the card reports gfx1200 or gfx1201 and each GPU kernel library declares all architectures in the package manifest |
-| device_test | the device layer on the card: memory, copies, streams and events (`bin\device_test.exe`) |
-| selftest | 19 named kernel cases on the card, one process at a time: the ten `attn_prefill_h256` rows, then norms, GEMMs, embedding, attention, routing and logits |
-| model | `serve.ps1 minicpm5-2b-1card` starts on the card in the background and answers `/health` |
-| chat | one chat request gets an answer |
-| stop | Ctrl-Break stops the server cleanly (`radiance exit status 0`) |
-| qwen4_model, qwen4_chat, qwen4_stop | the same for `qwen4-35b-1card-16g` (Qwen4-35B-A3B on a 16 GB card); skipped without `-Qwen4Model`, on a card under 16 GB, and with less than 32 GB of RAM |
+| `preflight`, `cards` | The kit recorded system details and selected a HIP device by PCI bus. It reports VRAM usage when available. |
+| `target` | The card matches the package targets. The kit loads stock and KTQ plugins separately and checks the paths and declared targets of the KTQ libraries. This step checks registration only. It does not run a KTQ model. |
+| `device_test` | Device memory, copies, streams and events worked. Exit 77 skips this step when no card is usable. |
+| `selftest` | All 19 named cases passed, including the ten `attn_prefill_h256` cases. |
+| `model`, `chat`, `stop` | `minicpm5-2b-1card` answered `/health`, returned nonempty text and exited with `radiance exit status 0` after Ctrl-Break. |
+| `qwen4_model`, `qwen4_chat`, `qwen4_stop` | The same checks ran with `qwen4-35b-1card-16g`. |
 
-**If the package is not built for the card, the kit stops at the target step** (exit status 2) and runs
-nothing else on it: the package's GPU code runs on gfx1201 and gfx1200 only. An RX 9060 series card
-(gfx1200) and an RX 9070 series card (gfx1201) are the results to file. **On a Radeon AI PRO card**
-(R9700), the maintainers' own, the kit runs the same steps as a general check of the package and
-offers no issue.
+The chat asks for the capital of France. Read the answer in the report.
+An answer that omits Paris can still pass.
 
-**If this card also drives your monitors,** the desktop and open programs hold part of its memory; the
-kit prints how much before it starts anything. `qwen4-35b-1card-16g` holds the card to 14 GiB in all,
-counting that share. Close GPU-heavy apps (games, video, other AI apps) first; lower `gpu-memory-mib`
-in the profile if loading fails.
+| Exit code | What to do |
+|---|---|
+| 0 | Review passes and skips. |
+| 1 | Read the failed step and log excerpts. For a script or file error, check the console first. A report may be missing. |
+| 2 | Stop here. The package lacks code for this card. The kit stops before the device and model tests. |
+| 3 | Close conflicting programs normally or check the selected PCI bus. |
+| 4 | A child process exceeded its time limit (20 minutes by default) and may still be running. Wait before doing anything else. |
 
-Exit status: 0 every step that ran passed, 1 a step failed, 2 the package is not built for the card, 3 the kit refused
-to start (another process running, no card, a wrong argument), 4 a test process did not end in time and
-was left running.
+If a server stays alive after a failed stop, use `tools\stop-server.ps1` with
+`-ProcessId` and the reported server PID to retry Ctrl-Break. Never use End task,
+`Stop-Process` or `taskkill`. If a process stays stuck, save your work and restart
+Windows before retrying. After a driver reset, stop GPU work and restart Windows.
 
 ## 4. Read the report, then file it
 
-The kit writes `report.md` with the results, the system details (GPU, driver, Windows build, package
-version, CPU, RAM) and short log excerpts. It replaces personal paths, your user and computer names,
-e-mail and IP addresses, and anything shaped like a token or key. **Read it before you share it**, and
-remove anything else you would rather not post.
+Open `report.md` in `user\validation\<date-time>\` under the active package.
+The kit prints the folder. Use `-Out` with a new, empty folder to choose another
+location. Keep the raw logs private.
 
-Then file it. The kit prints both ways:
+The report includes hardware, driver and Windows details, package version,
+results, chat answers and log excerpts. The kit masks common paths, account and
+computer names, email addresses, many IPv4 addresses and recognizable secrets.
+Read the entire report and remove any remaining private details.
 
-- **A link** to a new issue on github.com/adamczhang/Brilliance with the form for your card ("gfx1200
-  validation" for an RX 9060, "RX 9070 validation" for an RX 9070) partly filled in. Paste the whole
-  `report.md` into the form's Report field and submit.
-- **Or the GitHub CLI**, if it is installed and signed in:
+For either a pass or a failure, review the printed link before opening it.
+It includes system details and a result summary. Open the **gfx1200 validation**
+form for an RX 9060 or **RX 9070 validation** for an RX 9070. Paste the reviewed
+text into **Report**, describe any hang, black screen or driver reset, and submit.
+Alternatively, the printed `gh issue create` command posts the file directly
+when you run it with a signed-in GitHub CLI. Check that it points to the reviewed
+copy. GitHub issues are public.
 
-  ```powershell
-  gh issue create --repo adamczhang/Brilliance --title "RX 9070 validation: PASS on <GPU>, Brilliance <version>" --body-file "<the report.md path>"
-  ```
+The kit posts nothing. A Radeon AI PRO run is a local package check and has no
+consumer issue form. The [0.4.5 script name](VALIDATE-GFX1200.md) still works.
 
-A failing report is as useful as a passing one. If something went wrong outside the kit (a driver
-reset, a black screen, a hang), say so in the issue as well, with what you were doing at the time.
+Back to Models · Open `docs\SUPPORT.md` offline or [read Models online](https://github.com/adamczhang/Brilliance/blob/main/win/SUPPORT.md).

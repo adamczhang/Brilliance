@@ -1,13 +1,8 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Brilliance: bin\rad-export.cmd in an unpacked package finds the rad-convert beside it, with that
-  folder not on PATH (win\libexec\rad-export.cmd).
-.DESCRIPTION
-  ctest runs it (win\tests\CMakeLists.txt). It lays out a package's bin\ and share\radiance\recipes
-  in a temporary folder -- rad-export.cmd and rad-export from the tree, a stub rad-convert.cmd that
-  only says it ran, the tree's recipes -- and runs `rad-export.cmd --list-recipes --json` with a PATH
-  that holds no rad-convert. Exit 0 when every check holds, 1 otherwise, 77 (skipped) with no Python.
+  Exercise the packaged and checkout rad-export.cmd with isolated Python fixtures.
+  No real converter, tensor library, model, network or GPU. Exit 77 without fixture Python.
 #>
 param()
 $ErrorActionPreference = 'Stop'
@@ -18,58 +13,117 @@ function Check([bool]$ok, [string]$what) {
   $script:checks++
   if (-not $ok) { $script:failed++; Write-Host "  FAIL $what" }
 }
-if (-not (Get-Command py -ErrorAction SilentlyContinue) -and -not (Get-Command python -ErrorAction SilentlyContinue)) {
-  Write-Host 'rad_export_cmd_test: no Python 3 (py or python) on PATH; skipped'
-  exit 77
+function Invoke-Export([string]$wrapper) {
+  $ErrorActionPreference = 'Continue'  # PowerShell 5.1 wraps native stderr as error records
+  $lines = & $wrapper --config $noConfig @args 2>&1 | ForEach-Object { "$_" }
+  $script:rc = $LASTEXITCODE
+  $lines -join [Environment]::NewLine
 }
 
-$tmp = Join-Path ([IO.Path]::GetTempPath()) ("brl-rad-export-test-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
-$pkg = Join-Path $tmp 'Brilliance pkg'   # a space in the path, as an unpacked ZIP may have
+. (Join-Path $PSScriptRoot 'serve_fixture.ps1')
+$base = $env:RAD_TEST_TMPDIR
+if (-not $base) { $base = Join-Path $repo 'artifacts' }
+$tmp = Join-Path $base ("brl-rad-export-test-" + [Guid]::NewGuid().ToString('N'))
+$pkg = Join-Path $tmp 'Brilliance pkg'
 $bin = Join-Path $pkg 'bin'
+$cmd = Join-Path $bin 'rad-export.cmd'
 $recipes = Join-Path $pkg 'share\radiance\recipes'
-New-Item -ItemType Directory $bin, $recipes | Out-Null
+$runtime = Join-Path $pkg 'runtime\python'
+$noConfig = Join-Path $tmp 'no-config.json'
+$merged = Join-Path $tmp 'merged checkpoint'
+$adapter = Join-Path $tmp 'my adapter'
+$out = Join-Path $tmp 'my output.rad'
+$savedPath = $env:PATH
+$savedVenv = $env:VIRTUAL_ENV
+$savedPython = $env:BRILLIANCE_EXPORT_PYTHON
+New-Item -ItemType Directory $bin, $recipes, $merged, $adapter | Out-Null
 try {
+  if ((Test-Path (Join-Path $repo '.toolchain\python\python.exe')) -or (Get-Command python.exe -ErrorAction SilentlyContinue)) {
+    Install-ServeFixture $pkg
+  } elseif (Get-Command py.exe -ErrorAction SilentlyContinue) {
+    & py.exe -3 -I -B (Join-Path $PSScriptRoot 'dashboard_fixture.py') $pkg
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot stage the test runtime' }
+  } else {
+    Write-Host 'rad_export_cmd_test: no Python 3 to stage the fixture, skipped'
+    exit 77
+  }
   Copy-Item (Join-Path $repo 'win\libexec\rad-export.cmd') $bin
   Copy-Item (Join-Path $repo 'tools\rad-export') $bin
-  [IO.File]::WriteAllText((Join-Path $bin 'rad-convert.cmd'), "@echo stub rad-convert %*`r`n@exit /b 0`r`n")
   $src = @(Get-ChildItem (Join-Path $repo 'data\recipes') -Filter '*.recipe' | Select-Object -First 3)
   $src | Copy-Item -Destination $recipes
-  # PATH without any folder that holds a rad-convert (a build tree's bin\ may be on it)
-  $path = (($env:PATH -split ';') | Where-Object { $_ -and -not (Test-Path -LiteralPath (Join-Path $_ 'rad-convert.exe')) -and
-                                                   -not (Test-Path -LiteralPath (Join-Path $_ 'rad-convert.cmd')) }) -join ';'
-  $saved = $env:PATH
-  $env:PATH = $path
-  try {
-    $ErrorActionPreference = 'Continue'
-    $o = & (Join-Path $bin 'rad-export.cmd') --list-recipes --json 2>&1 | ForEach-Object { "$_" }
-    $rc = $LASTEXITCODE
-  } finally { $env:PATH = $saved; $ErrorActionPreference = 'Stop' }
-  $text = $o -join "`n"
-  Check ($rc -eq 0) "rad-export.cmd --list-recipes exits 0 (got $rc):`n$text"
-  Check (-not ($text -match 'no rad-convert on PATH')) "it finds the rad-convert beside it:`n$text"
-  foreach ($r in $src) { Check ($text.Contains($r.BaseName)) "it lists the recipe beside it, $($r.BaseName):`n$text" }
-  # --rad-convert still chooses another
-  $other = Join-Path $tmp 'other'
-  New-Item -ItemType Directory $other | Out-Null
-  $env:PATH = $path
-  try {
-    $ErrorActionPreference = 'Continue'
-    $o = & (Join-Path $bin 'rad-export.cmd') --list-recipes --rad-convert (Join-Path $other 'rad-convert.exe') 2>&1 | ForEach-Object { "$_" }
-    $rc = $LASTEXITCODE
-  } finally { $env:PATH = $saved; $ErrorActionPreference = 'Stop' }
-  Check (($o -join "`n") -match 'no recipes next to') "--rad-convert PATH is still honoured:`n$($o -join "`n")"
-  # ...and that refusal is rad-export's exit status (die: 1), not the wrapper's 0
-  Check ($rc -eq 1) "a failed rad-export fails rad-export.cmd (exit $rc, expected 1)"
-  # a Python exit status passes through as it is: an option argparse refuses (2)
-  $env:PATH = $path
-  try {
-    $ErrorActionPreference = 'Continue'
-    $o = & (Join-Path $bin 'rad-export.cmd') --no-such-option 2>&1 | ForEach-Object { "$_" }
-    $rc = $LASTEXITCODE
-  } finally { $env:PATH = $saved; $ErrorActionPreference = 'Stop' }
-  Check ($rc -eq 2) "argparse's refusal is rad-export.cmd's exit status (exit $rc, expected 2):`n$($o -join "`n")"
+  [IO.File]::WriteAllText((Join-Path $recipes 'local.recipe'), '# local fixture')
+  [IO.File]::WriteAllText((Join-Path $merged 'config.json'), '{}')
+
+  # As the converter, an isolated python.exe runs the checkpoint directory's __main__.py.
+  # This exercises the actual subprocess and output checks, including paths with spaces.
+  Copy-Item (Join-Path $runtime 'python.exe') (Join-Path $bin 'rad-convert.exe')
+  Copy-Item (Join-Path $runtime '*.dll') $bin
+  Copy-Item (Join-Path $runtime 'python._pth') (Join-Path $bin 'rad-convert._pth')
+  [IO.File]::WriteAllText((Join-Path $merged '__main__.py'), @'
+from pathlib import Path
+import sys
+assert sys.argv[1] == "-o" and sys.argv[3] == "--recipe"
+assert Path(sys.argv[4]).read_text() == "# local fixture"
+Path(sys.argv[2]).write_text("fixture output")
+'@)
+
+  $env:PATH = Join-Path $env:SystemRoot 'System32'
+  $env:VIRTUAL_ENV = $null
+  $env:BRILLIANCE_EXPORT_PYTHON = Join-Path $tmp 'absent python.exe'
+  $text = Invoke-Export $cmd --list-recipes --json
+  Check ($rc -eq 0) "list recipes with no system Python ($rc) $text"
+  foreach ($r in $src) { Check ($text.Contains($r.BaseName)) "lists $($r.BaseName) beside the converter $text" }
+  $text = Invoke-Export $cmd --recipe local $merged -o $out
+  Check ($rc -eq 0 -and (Test-Path $out) -and [IO.File]::ReadAllText($out) -eq 'fixture output') "merged export ($rc) $text"
+
+  $text = Invoke-Export $cmd --list-recipes --rad-convert (Join-Path $tmp 'other\rad-convert.exe')
+  Check ($rc -eq 1 -and $text -match 'no recipes next to') "honours --rad-convert and returns failure ($rc) $text"
+  $text = Invoke-Export $cmd --no-such-option
+  Check ($rc -eq 2) "returns argparse status ($rc) $text"
+
+  # Empty safetensors headers suffice to reach the optional import without loading any tensors.
+  [IO.File]::WriteAllText((Join-Path $adapter 'adapter_config.json'), '{"r":1,"lora_alpha":1}')
+  $empty = [byte[]](2,0,0,0,0,0,0,0,123,125)
+  [IO.File]::WriteAllBytes((Join-Path $adapter 'adapter_model.safetensors'), $empty)
+  [IO.File]::WriteAllBytes((Join-Path $merged 'model.safetensors'), $empty)
+  $fold = @('--recipe', 'local', $adapter, '--base', $merged, '-o', (Join-Path $tmp 'fold output.rad'))
+  $text = Invoke-Export $cmd @fold --dry-run
+  Check ($rc -eq 0 -and $text -match 'rad-convert ') "adapter preview stays bundled ($rc) $text"
+  $env:BRILLIANCE_EXPORT_PYTHON = $null
+  $text = Invoke-Export $cmd @fold
+  Check ($rc -eq 1 -and $text -match 'torch and safetensors' -and $text -match 'BRILLIANCE_EXPORT_PYTHON') "no external Python ($rc) $text"
+
+  $env:VIRTUAL_ENV = Join-Path $tmp 'training env'
+  $scripts = Join-Path $env:VIRTUAL_ENV 'Scripts'
+  New-Item -ItemType Directory $env:VIRTUAL_ENV | Out-Null
+  Copy-Item -LiteralPath $runtime -Destination $scripts -Recurse
+  $text = Invoke-Export $cmd @fold
+  Check ($rc -eq 1 -and $text -match 'training env' -and $text -match 'torch and safetensors' -and $text -notmatch 'Traceback') "missing imports ($rc) $text"
+  $env:BRILLIANCE_EXPORT_PYTHON = Join-Path $scripts 'python.exe'
+  $env:VIRTUAL_ENV = Join-Path $tmp 'other env'
+  $text = Invoke-Export $cmd @fold
+  Check ($rc -eq 1 -and $text -match 'training env' -and $text -match 'torch and safetensors') "explicit Python wins ($rc) $text"
+
+  $env:VIRTUAL_ENV = $null
+  $env:BRILLIANCE_EXPORT_PYTHON = $null
+  $env:PATH = "$scripts;$env:PATH"
+  Rename-Item -LiteralPath (Join-Path $runtime 'python.exe') -NewName 'missing.exe'
+  $text = Invoke-Export $cmd --list-recipes
+  Check ($rc -eq 1 -and $text -match 'Full ZIP') "missing package runtime asks for repair despite PATH Python ($rc) $text"
+
+  $libexec = Join-Path $tmp 'win\libexec'
+  $tools = Join-Path $tmp 'tools'
+  New-Item -ItemType Directory $libexec, $tools | Out-Null
+  New-Item -ItemType File (Join-Path $tmp 'CMakeLists.txt') | Out-Null
+  Copy-Item $cmd $libexec
+  Copy-Item (Join-Path $bin 'rad-export') $tools
+  $text = Invoke-Export (Join-Path $libexec 'rad-export.cmd') --list-recipes --json --recipes-dir $recipes
+  Check ($rc -eq 0 -and $text -match '"local"') "checkout uses tools\rad-export and PATH Python ($rc) $text"
 } finally {
-  Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+  $env:PATH = $savedPath
+  $env:VIRTUAL_ENV = $savedVenv
+  $env:BRILLIANCE_EXPORT_PYTHON = $savedPython
+  Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
 Write-Host "rad_export_cmd_test: $($script:checks - $script:failed) of $($script:checks) checks hold"
 if ($script:failed) { exit 1 }

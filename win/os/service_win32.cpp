@@ -668,7 +668,7 @@ int service_main(int argc, char** argv, int (*run_engine)(int, char**)) {
                      "radiance --service: %s\n"
                      "usage: radiance --service NAME --config FILE [--log FILE] [--env-from-file VAR=FILE]...\n"
                      "                [--stop-timeout SECONDS]\n"
-                     "  what the Service Control Manager starts (win\\serve.ps1 -Install; win\\SERVICE.md)\n",
+                     "  what the Service Control Manager starts (Brilliance Server.cmd option -Install, see SERVICE.md)\n",
                      g_args_error.c_str());
         return kExitArgs;
     }
@@ -678,7 +678,7 @@ int service_main(int argc, char** argv, int (*run_engine)(int, char**)) {
     std::fprintf(stderr,
                  "radiance --service %s: not started by the Service Control Manager, so it runs in this\n"
                  "  console as the service would. Its output goes to %s.\n"
-                 "  Ctrl-C or Ctrl-Break stops it (win\\tools\\stop-server.ps1 -ProcessId %lu), as does\n"
+                 "  Ctrl-C or Ctrl-Break stops it (process %lu), as does\n"
                  "  setting the event %s, which takes the service's own STOP path.\n",
                  g_args.name.c_str(), g_args.log.c_str(), GetCurrentProcessId(), narrow(ev_name).c_str());
     std::fflush(stderr);

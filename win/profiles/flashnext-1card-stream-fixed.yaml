@@ -1,0 +1,32 @@
+# Brilliance profile: Flash-Next IQR-V4 on one card, RAM streaming, fixed placement.
+# Uses the budgets and model files of flashnext-1card-stream.yaml.
+# Stage overflow from ordinary RAM, then read any missing experts from the .rad file.
+# Copies can slow decoding. File reads can be much slower.
+# Fixed placement disables live expert promotion and cache loans.
+# The n-gram table stays on disk. Keep additional RAM free for the prefix cache.
+# SHA-256 25aff8c950f4b823bc8b77c8184ed48827cb47058ffce08ae2c83b12e021fea0
+# Use the local qwen3.8-next-flash-iqr-v4.rad from StillDeadcode, revision 679c9432.
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-headroom-mib: 160
+scheduler:
+  load-timeout: 600s
+models:
+  qwen3.8-next-flash:
+    model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
+    tp: 1
+    max-num-seqs: 4
+    max-model-len: 200000
+    placement: expert_tiered
+    host-pool-mib: 16384
+    weights-disk-tier: true
+    expert-ram-mib: 32768
+    deterministic: true
+    kv-cache-dtype: i8
+    prefix-cache-mib: 1024
+    num-speculative-tokens: 3
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 4096
+    ngram-placement: disk

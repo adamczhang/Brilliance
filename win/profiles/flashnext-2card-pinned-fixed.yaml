@@ -1,0 +1,45 @@
+# Brilliance profile: Flash-Next IQR-V4 on two cards, pinned overflow, fixed placement.
+# Based on flashnext-2card.yaml.
+# All routed experts must fit in VRAM or the pinned pool. A tight budget can prevent loading.
+# Fixed placement disables live expert promotion and cache loans.
+# SHA-256 25aff8c950f4b823bc8b77c8184ed48827cb47058ffce08ae2c83b12e021fea0
+# brilliance-fetch: StillDeadcode/qwen3.8-next-flash-iqr-v4 679c943216e5a33da5f458b5da378586219e874b qwen3.8-next-flash-iqr-v4.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-headroom-mib: 160
+  # A card that also drives a display or runs other GPU applications can keep more free on its
+  # own: card-headroom-mib: {1: 1536}, by its card number in the startup report (0, 1, ...).
+  # The other card keeps 160 MiB and puts the room it has beyond the busy card into resident
+  # experts; the KV cache is the same on every card.
+scheduler:
+  load-timeout: 600s
+models:
+  qwen3.8-next-flash:
+    model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
+    tp: 2
+    placement: expert_tiered
+    host-pool-mib: 16384
+    weights-disk-tier: false
+    expert-ram-mib: 0
+    deterministic: true
+    max-num-seqs: 8
+    max-model-len: 262144
+    kv-cache-dtype: i8
+    prefix-cache-mib: 4096
+    checkpoint-slots: 8
+    vision-tower-placement: ram
+    # No draft-depth-max. With a limit of 2 one request was 5.9% slower (182.7 against 193.6 tok/s) and
+    # eight at once no faster (618.8 against 613.4, repeats 6% apart): Radiance 2.13, 2026-12-23, greedy,
+    # one load, both orders.
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.85
+    draft-depth-load: on
+    max-num-batched-tokens: 6144
+    prefill-span: 3
+    ngram-warm: false
+    weight-prefetch: off

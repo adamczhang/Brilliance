@@ -20,10 +20,12 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 #if defined(_WIN32)
+#include <fstream>
 #include "os/os.h"   /* Brilliance: exe_dir, spawn_and_wait, local_app_data -- the Windows fetcher */
 #endif
 
@@ -44,6 +46,7 @@ bool repo_part(const std::string& p) {
 }
 
 #if !defined(_WIN32)   /* Brilliance: no fork or /bin/sh on Windows; see resolve_hf_model */
+constexpr const char* kHfgetCommand = "hfget.sh";
 /* <exe>/../libexec/radiance/hfget.sh, which is where the install puts it and where the build
  * copies it. */
 std::string hfget_path() {
@@ -69,7 +72,9 @@ int run_hfget(const std::string& script, const std::string& repo, const std::str
         const char* argv[] = { "sh", script.c_str(), repo.c_str(), dest.c_str(),
                                rev.empty() ? nullptr : rev.c_str(), nullptr };
         execv("/bin/sh", const_cast<char* const*>(argv));
-        std::fprintf(stderr, "hfget: /bin/sh: %s\n", std::strerror(errno));
+        static constexpr char kMsg[] = "hfget: execv /bin/sh failed\n";
+        const ssize_t ignored = ::write(STDERR_FILENO, kMsg, sizeof(kMsg) - 1);
+        (void)ignored;
         _exit(127);
     }
     int status = 0;
@@ -78,39 +83,57 @@ int run_hfget(const std::string& script, const std::string& repo, const std::str
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 #else
-/* Brilliance: the Windows fetcher, win/libexec/hfget.ps1, which the build and the install put in
- * <exe>\..\libexec\brilliance\. It is hfget.sh's twin, exit code for exit code, on the curl.exe and
- * PowerShell Windows ships. The process-per-card supervisor of the package is in runtime\brt, one
- * folder deeper than bin. */
-std::string hfget_path() {
-    for (const char* up : { "..", "../.." }) {
-        const fs::path p = fs::path(os::exe_dir()) / up / "libexec" / "brilliance" / "hfget.ps1";
-        std::error_code ec;
-        if (fs::is_regular_file(p, ec)) return p.lexically_normal().string();
+constexpr const char* kHfgetCommand = "manage.py hfget";
+/* Brilliance: keep Python and the manager in the same package as the running binary, including
+ * a version reached through current\. Never search PATH, the working directory or a parent install. */
+struct Hfget {
+    std::string python, manager;
+    bool empty() const { return python.empty(); }
+};
+
+Hfget hfget_path() {
+    const fs::path dir(os::widen(os::exe_dir()));
+    if (!dir.is_absolute()) return {};
+    const bool supervisor = _wcsicmp(dir.filename().c_str(), L"brt") == 0 &&
+                            _wcsicmp(dir.parent_path().filename().c_str(), L"runtime") == 0;
+    const fs::path root = supervisor ? dir.parent_path().parent_path() : dir.parent_path();
+    fs::path python = root / "runtime/python/python.exe";
+    fs::path manager = root / "engine/manage.py";
+    std::error_code ec;
+    // Only an uninstalled build has this CMake locator. A partial package must fail closed.
+    if (!supervisor && !fs::exists(root / "runtime", ec) && !ec && !fs::exists(root / "engine", ec) && !ec &&
+        fs::is_regular_file(root / "CMakeCache.txt", ec)) {
+        std::ifstream locator(root / "CMakeFiles/brilliance-source.txt");
+        std::string source;
+        if (!std::getline(locator, source)) return {};
+        const fs::path checkout(os::widen(source));
+        if (!checkout.is_absolute()) return {};
+        python = checkout / ".toolchain/python/python.exe";
+        manager = checkout / "win/engine/manage.py";
     }
-    return std::string();
+    if (!fs::is_regular_file(python, ec) || !fs::is_regular_file(manager, ec)) return {};
+    return {os::narrow(python.make_preferred().native()), os::narrow(manager.make_preferred().native())};
 }
 
 /* The script's exit status, or -1 when it could not be run; started in a job that dies with this
- * process (os::spawn_and_wait), so a server stopped mid-fetch leaves no curl writing the cache.
- * `resolved`, when given, receives the folder hfget.ps1 used (its -ResolvedTo): a repository its owner
+ * process (os::spawn_and_wait), so a server stopped mid-fetch leaves no child writing the cache.
+ * `resolved`, when given, receives the folder hfget used (its -ResolvedTo): a repository its owner
  * renamed is one model under both names (win/libexec/repo-aliases.json), and a copy already held under
  * the old name's folder is served there rather than fetched again into the one `dest` names. */
-int run_hfget(const std::string& script, const std::string& repo, const std::string& dest,
+int run_hfget(const Hfget& script, const std::string& repo, const std::string& dest,
               const std::string& rev, std::string* resolved = nullptr) {
-    const std::string ps = os::system_dir() + "\\WindowsPowerShell\\v1.0\\powershell.exe";
-    std::string cmd = "\"" + ps + "\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
-                      script + "\" \"" + repo + "\" \"" + dest + "\"";
-    if (!rev.empty()) cmd += " \"" + rev + "\"";
+    std::string cmd = os::quote_arg(script.python) + " -I -B " + os::quote_arg(script.manager) +
+                      " hfget " + os::quote_arg(repo) + " " + os::quote_arg(dest);
+    if (!rev.empty()) cmd += " " + os::quote_arg(rev);
     std::string note;
     if (resolved) {
         static std::atomic<int> seq{0};
         note = os::temp_dir() + "\\brl-hfget-" + std::to_string((long long)getpid()) + "-" +
                std::to_string(++seq) + ".txt";
-        cmd += " -ResolvedTo \"" + note + "\"";
+        cmd += " -ResolvedTo " + os::quote_arg(note);
     }
     const long long rc = os::spawn_and_wait(cmd);
-    if (rc < 0) RAD_ERR("hfget: could not start %s: %s", ps.c_str(), std::strerror(errno));
+    if (rc < 0) RAD_ERR("hfget: could not start %s: %s", script.python.c_str(), std::strerror(errno));
     if (resolved) {
         resolved->clear();
         if (FILE* f = std::fopen(note.c_str(), "rb")) {
@@ -151,6 +174,27 @@ std::string join_subpath(const char* base, const char* sub) {
     return b + sub;
 }
 
+#if !defined(_WIN32)
+bool safe_private_dir_or_creatable(const std::string& root, const std::string& leaf) {
+    auto check_existing = [](const std::string& p) -> int {
+        struct stat st{};
+        if (::lstat(p.c_str(), &st) != 0) return errno == ENOENT ? 0 : -1;
+        if (!S_ISDIR(st.st_mode)) return -1;
+        if (st.st_uid != ::geteuid() || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) return -1;
+        return ::access(p.c_str(), W_OK | X_OK) == 0 ? 1 : -1;
+    };
+    const int r = check_existing(root);
+    if (r < 0) return false;
+    if (r == 0) {
+        if (::mkdir(root.c_str(), 0700) != 0 && errno != EEXIST) return false;
+        if (check_existing(root) <= 0) return false;
+    }
+    const int l = check_existing(leaf);
+    if (l < 0) return false;
+    return true;
+}
+#endif
+
 }  /* namespace */
 
 bool hf_repo_id(const std::string& s) {
@@ -182,8 +226,10 @@ std::string hf_default_download_dir() {
         if (path_creatable_or_writable(dir)) return dir;
         const char* tmp = std::getenv("TMPDIR");
         const char* base = (tmp && *tmp) ? tmp : "/tmp";
-        const std::string fallback = join_subpath(base, "/radiance/hf");
-        if (path_creatable_or_writable(fallback)) return fallback;
+        const std::string uid_root =
+            join_subpath(base, ("/radiance-" + std::to_string((unsigned long)::geteuid())).c_str());
+        const std::string fallback = uid_root + "/hf";
+        if (safe_private_dir_or_creatable(uid_root, fallback)) return fallback;
         return dir;
     }
     return std::string();
@@ -204,22 +250,24 @@ std::string hf_served_path(const std::string& dir, std::string* why) {
         else if (name.ends_with(".safetensors") || name.ends_with(".gguf")) ++other_fmt;
     }
     if (ec) {
-        *why = dir + ": " + ec.message();
+        if (why) *why = dir + ": " + ec.message();
         return std::string();
     }
     if (rad.empty()) return dir;
     if (rad.size() == 1) {
         if (other_fmt > 0) {
-            *why = dir + " holds the container " + rad[0] + " beside safetensors or gguf weights; " +
-                   "pass the one to serve as --model " + dir + "/<file>";
+            if (why)
+                *why = dir + " holds the container " + rad[0] + " beside safetensors or gguf weights; " +
+                       "pass the one to serve as --model " + dir + "/<file>";
             return std::string();
         }
         return dir + "/" + rad[0];
     }
     std::string names;
     for (size_t i = 0; i < rad.size(); ++i) names += (i ? ", " : "") + rad[i];
-    *why = dir + " holds " + std::to_string(rad.size()) + " containers (" + names +
-           "); pass the one to serve as --model " + dir + "/<file>";
+    if (why)
+        *why = dir + " holds " + std::to_string(rad.size()) + " containers (" + names +
+               "); pass the one to serve as --model " + dir + "/<file>";
     return std::string();
 }
 
@@ -254,41 +302,46 @@ bool resolve_hf_model(Config& c) {
     std::error_code ec;
     bool cached = fs::is_regular_file(dest + "/.hfget-manifest", ec);
 
-    const std::string script = hfget_path();
+    const auto script = hfget_path();
     if (script.empty()) {
+        if (!cached) {
 #if defined(_WIN32)
-        /* Brilliance: Windows' fetcher and where it is (hfget_path). */
-        RAD_ERR("--model %s: not a path here, and hfget.ps1, which fetches a Hugging Face repo, "
-                "is not installed beside this binary (libexec\\brilliance\\)", repo.c_str());
+            /* Brilliance: Windows' fetcher and where it is (hfget_path). */
+            RAD_ERR("--model %s: not a path here, and the Hugging Face fetcher is incomplete "
+                    "(need private Python and engine\\manage.py)", repo.c_str());
 #else
-        RAD_ERR("--model %s: not a path here, and hfget.sh, which fetches a Hugging Face repo, is "
-                "not installed beside this binary (libexec/radiance/)", repo.c_str());
+            RAD_ERR("--model %s: not a path here, and hfget.sh, which fetches a Hugging Face repo, is "
+                    "not installed beside this binary (libexec/radiance/)", repo.c_str());
 #endif
-        return false;
-    }
-    RAD_INFO("model: %s is not a path here; fetching it as a Hugging Face repo into %s",
-             repo.c_str(), dest.c_str());
-#if defined(_WIN32)
-    /* Brilliance: hfget.ps1 says which folder it used (a renamed repository, run_hfget); that folder
-     * is served, and its own manifest says whether a copy there is complete. */
-    std::string used;
-    const int rc = run_hfget(script, repo, dest, c.model_revision, &used);
-    if (!used.empty() && fs::path(used).lexically_normal() != fs::path(dest).lexically_normal()) {
-        std::error_code uec;
-        cached = fs::is_regular_file(used + "/.hfget-manifest", uec);
-        dest = used;
-    }
-#else
-    const int rc = run_hfget(script, repo, dest, c.model_revision);
-#endif
-    if (rc != 0) {
-        if (rc == 3 && cached) {
-            RAD_WARN("model: %s could not be checked for changes (hfget.sh, above); serving the "
-                     "copy fetched before", repo.c_str());
-        } else {
-            RAD_ERR("--model %s: not a path here, and fetching it as a Hugging Face repo failed "
-                    "(hfget.sh exit %d, above)", repo.c_str(), rc);
             return false;
+        }
+        RAD_WARN("model: the fetcher is not installed beside this binary; serving cached copy of %s",
+                 repo.c_str());
+    } else {
+        RAD_INFO("model: %s is not a path here; fetching it as a Hugging Face repo into %s",
+                 repo.c_str(), dest.c_str());
+#if defined(_WIN32)
+        /* Brilliance: hfget says which folder it used (a renamed repository, run_hfget); that folder
+         * is served, and its own manifest says whether a copy there is complete. */
+        std::string used;
+        const int rc = run_hfget(script, repo, dest, c.model_revision, &used);
+        if (!used.empty() && fs::path(used).lexically_normal() != fs::path(dest).lexically_normal()) {
+            std::error_code uec;
+            cached = fs::is_regular_file(used + "/.hfget-manifest", uec);
+            dest = used;
+        }
+#else
+        const int rc = run_hfget(script, repo, dest, c.model_revision);
+#endif
+        if (rc != 0) {
+            if (rc == 3 && cached) {
+                RAD_WARN("model: %s could not be checked for changes (%s, above); serving the "
+                         "copy fetched before", repo.c_str(), kHfgetCommand);
+            } else {
+                RAD_ERR("--model %s: not a path here, and fetching it as a Hugging Face repo failed "
+                        "(%s exit %d, above)", repo.c_str(), kHfgetCommand, rc);
+                return false;
+            }
         }
     }
     std::string why;
@@ -323,24 +376,29 @@ bool hf_fetch_vectors(const Config& c, std::string* out_dir) {
         if (cached && out_dir) *out_dir = dest;
         return cached;
     }
-    const std::string script = hfget_path();
+    const auto script = hfget_path();
     if (script.empty()) {
         if (cached) {
             if (out_dir) *out_dir = dest;
             return true;
         }
+#if defined(_WIN32)
+        RAD_WARN("control vectors: private Python or engine\\manage.py is missing, "
+                 "so %s could not be fetched", kHfVectorsRepo);
+#else
         RAD_WARN("control vectors: hfget.sh is not installed beside this binary (libexec/radiance/), "
                  "so %s could not be fetched", kHfVectorsRepo);
+#endif
         return false;
     }
     RAD_INFO("control vectors: fetching %s into %s", kHfVectorsRepo, dest.c_str());
     const int rc = run_hfget(script, kHfVectorsRepo, dest, std::string());
     if (rc != 0) {
         if (rc == 3 && cached) {
-            RAD_WARN("control vectors: %s could not be checked for updates (hfget.sh, above); "
-                     "using cached copy in %s", kHfVectorsRepo, dest.c_str());
+            RAD_WARN("control vectors: %s could not be checked for updates (%s, above); "
+                     "using cached copy in %s", kHfVectorsRepo, kHfgetCommand, dest.c_str());
         } else {
-            RAD_WARN("control vectors: fetching %s failed (hfget.sh exit %d)", kHfVectorsRepo, rc);
+            RAD_WARN("control vectors: fetching %s failed (%s exit %d)", kHfVectorsRepo, kHfgetCommand, rc);
             return false;
         }
     }

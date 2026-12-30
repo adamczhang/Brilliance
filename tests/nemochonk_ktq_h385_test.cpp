@@ -287,12 +287,17 @@ TEST(nemochonk_ktq_h385_pixtral_encoder_and_draft_history) {
         ec.world = 2;
         nemochonk_ktq::step(&ec, &enc);
         REQUIRE(ec.step_fail.empty());
-        CHECK(issue_of(b, ec, "pixtral_rope"));
-        CHECK(issue_of(b, ec, "pixtral_merge"));
-        CHECK(!issue_of(b, ec, "embed_lookup"));
-        REQUIRE(!ec.issues.empty());
-        CHECK_EQ(ec.issues.back().op, m.vision.project2);
-        CHECK_EQ(ec.issues.back().n, 2);
+        /* Only rank 0 runs the vision tower (m.g.rank == 0 guard in nemochonk_ktq::step). */
+        if (rank == 0) {
+            CHECK(issue_of(b, ec, "pixtral_rope"));
+            CHECK(issue_of(b, ec, "pixtral_merge"));
+            CHECK(!issue_of(b, ec, "embed_lookup"));
+            REQUIRE(!ec.issues.empty());
+            CHECK_EQ(ec.issues.back().op, m.vision.project2);
+            CHECK_EQ(ec.issues.back().n, 2);
+        } else {
+            CHECK(ec.issues.empty());
+        }
 
         auto trunk = kit(b, {}, {8});
         auto history = history_pass(b, *trunk);
@@ -313,9 +318,16 @@ TEST(nemochonk_ktq_h385_pixtral_encoder_and_draft_history) {
             REQUIRE(scatter && !issue_of(b, *v[p], "scatter_rows", 1));
             REQUIRE(scatter > &v[p]->issues.front() && scatter < &v[p]->issues.back());
             CHECK_EQ(scatter[-1].op, p ? m.mtp.op_embed : m.embed);
-            // MTP can fold the embedding reduce into its normalization.
-            const auto draft_reduce = m.mtp.op_eh_ar_fused ? m.mtp.op_eh_ar_fused : m.mtp.op_embed_ar;
-            CHECK_EQ(scatter[1].op, p ? draft_reduce : m.embed_ar);
+            // MTP can fold the embedding reduce into its normalization; the history pass uses the
+            // prev-hidden fused collective, and r0.7.12's decode weight prefetch is issued beside it first.
+            const auto draft_reduce = (m.mtp.op_eh_ar_fused_prev ? m.mtp.op_eh_ar_fused_prev
+                                                                 : m.mtp.op_embed_ar);
+            const bool eh_prefetch = p && m.mtp.eh_ahead.op &&
+                                     v[p]->batch->phase == RAD_PHASE_DECODE &&
+                                     v[p]->batch->n_tok <= rad::arch::WeightAhead::kRows;
+            REQUIRE(&v[p]->issues.back() - scatter >= (eh_prefetch ? 2 : 1));
+            if (eh_prefetch) CHECK_EQ(scatter[1].op, m.mtp.eh_ahead.op);
+            CHECK_EQ(scatter[eh_prefetch ? 2 : 1].op, p ? draft_reduce : m.embed_ar);
             REQUIRE_EQ(scatter->opd.size(), (size_t)3);
             CHECK(scatter->opd[0].raw == rows.data());
             CHECK(scatter->opd[1].raw == (p ? shifted : at));
@@ -377,8 +389,8 @@ TEST(nemochonk_ktq_declined_fusions_keep_reductions_without_a_tower) {
     CHECK(count_issued(ops, "wres_read") > 0);
     CHECK(count_issued(ops, "all_reduce") > 1);
     CHECK_EQ(count_issued(ops, "ar_wres_write"), 0);
-    // Widen the physical tables past each boundary. Only the long tier needs
-    // multiple slices for these 160 rows (64 + 64 + 32).
+    // Widen the physical tables past each boundary. Decode sharding scores this rank's 80 rows:
+    // the medium tier fits in one slice; the long tier's 64-row score plane needs two (64 + 16).
     for (int pitch : {1025, 4097}) {
         batch->table.resize(2 * pitch);
         for (auto& kv : batch->kv) {
@@ -389,8 +401,8 @@ TEST(nemochonk_ktq_declined_fusions_keep_reductions_without_a_tower) {
         const auto wider = run_passes(b, nemochonk_ktq::step, {batch.get()}, 0, 2);
         CHECK_PASSES(b, wider);
         const auto list = issued_ops(b, *wider[0]);
-        CHECK_EQ(count_issued(list, "dsa_token_score"), pitch == 1025 ? 1 : 3);
-        CHECK_EQ(count_issued(list, "dsa_token_select"), pitch == 1025 ? 1 : 3);
+        CHECK_EQ(count_issued(list, "dsa_token_score"), pitch == 1025 ? 1 : 2);
+        CHECK_EQ(count_issued(list, "dsa_token_select"), pitch == 1025 ? 1 : 2);
     }
     RadArchProbe probe{};
     REQUIRE_EQ(nemochonk_ktq::probe(f.meta(), &probe), RAD_OK);

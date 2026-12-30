@@ -64,7 +64,11 @@
  * Version 10: ktqi_actq sandwich norm (pre = "rmsnorm", res = 1): optional post = 1 (weight w_post [K], bf16|f32:
  * post-norm of branch `res` before adding to `x`), optional post_eps (f64: override epsilon for w_post when it
  * differs from `eps`), and scale = 1 (weight scalar [1], bf16|f32: layer scalar applied to the residual sum before
- * storing `xo` and computing the second rmsnorm). */
+ * storing `xo` and computing the second rmsnorm).
+ * Version 11: ktqi_dense optional `softcap` (f64, default 0): when > 0 the f32 (y_dt == 1) epilogue writes
+ * cap * tanh(x / cap) in-register -- nt_pass / nt_pass_i8 / the byte-sum GEMV (including the KS reduction, which
+ * sums raw partials before the epilogue) and the A8 / FP8 prefill stores -- so a caller can skip its separate
+ * logit_softcap pass. Refused (RAD_E_DTYPE) for a non-f32 y; 0 / absent is byte-identical to before. */
 #ifndef KTQI_ABI_H
 #define KTQI_ABI_H
 
@@ -81,7 +85,7 @@ extern "C" {
 #endif
 
 #ifndef KTQI_IFACE_VERSION
-#define KTQI_IFACE_VERSION 10
+#define KTQI_IFACE_VERSION 11
 #endif
 
 #define KTQI_OP_NT "ktqi_dense"
@@ -147,6 +151,8 @@ static inline const RadOpSchema* ktqi_schema_at(int i) {
         { "int8_verify", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* version 8: absent = 0 */
         { "row0",     RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* version 9: a row span (ktqi_span_parse) */
         { "rec_rows", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "wcache",   RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* 1: immutable model weight eligible for scratch plane cache */
+        { "softcap",  RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },   /* version 11: absent / 0 = none; > 0 fuses cap * tanh(x / cap) into the f32 epilogue */
     };
     static const RadOperandSpec nt_opd[KTQI_N_OPD] = {
         { "a",      RAD_OPD_IN,     0 },
@@ -204,6 +210,12 @@ static inline const RadOpSchema* ktqi_schema_at(int i) {
     return i >= 0 && i < 2 ? &s[i] : 0;
 }
 
+/* ktqi_dense fused softcap (version 11): the cap, or 0 when absent / <= 0 */
+static inline double ktqi_softcap(const RadParam* p, int n_p) {
+    const double v = rad_param_getf(p, n_p, "softcap", 0.0);
+    return v > 0.0 ? v : 0.0;
+}
+
 /* ktqi_actq's producer stage: KTQI_AQ_PRE_*, -1 for a name not known */
 static inline int ktqi_aq_pre_parse(const char* s) {
     if (!s || !strcmp(s, "none")) return KTQI_AQ_PRE_NONE;
@@ -254,7 +266,9 @@ static inline int ktqi_aq_parse(const RadParam* p, int n_p, int64_t* M, int64_t*
 
 /* Version 9's row span: row0 (default 0) and rec_rows (default N), both multiples of 128, row0 + N <= rec_rows. RAD_OK
  * or RAD_E_SHAPE. */
-#define KTQI_SPAN_MAX_ROWS 16
+/* Row-span (version 9) decode band: nt_pass's decode / slab forms only, one 16-row tile a workgroup
+ * (MT 1 up to 16 rows, MT 2 at 17..32), so the launch grid and the region scratch scale linearly in rows. */
+#define KTQI_SPAN_MAX_ROWS 32
 static inline int ktqi_span_parse(const RadParam* p, int n_p, int64_t N, int64_t* row0, int64_t* rec_rows) {
     *row0 = rad_param_geti(p, n_p, "row0", 0);
     *rec_rows = rad_param_geti(p, n_p, "rec_rows", N);
@@ -284,7 +298,7 @@ static inline int ktqi_geom_parse(const RadParam* p, int n_p, KtqiGeom* g) {
     if (!rt || !cb) return RAD_E_SCHEMA;
     g->m = ktqi_rate_parse(rt);
     g->cb = ktqi_codebook_from_name(cb);
-    if (g->m < 0 || g->cb < 0) return RAD_E_DTYPE;
+    if (g->m < 0 || g->cb < 0 || !ktqi_cb_rate_ok(g->cb, g->m)) return RAD_E_DTYPE;
     if (ktq_act_parse(ac ? ac : "f16", &g->act) != 0) return RAD_E_DTYPE;
     g->N = rad_param_geti(p, n_p, "N", 0);
     g->K = rad_param_geti(p, n_p, "K", 0);

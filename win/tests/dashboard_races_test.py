@@ -2,8 +2,7 @@
 
 The browser script holds chosen API replies so each race happens every run instead of only when a
 click lands inside a few milliseconds:
-- Scan settings must not open over another page (live defect: Detect local models, then Sandbox).
-- History actions must not reach the previously shown chat while another one loads or fails.
+- Scan settings must not open over another page (live defect: Detect local models, then Chat).
 - Editing only the engine port or API mode must keep a finished or pending memory estimate.
 - Estimate details (canned replies): requested against effective settings, tiers, refusals with their
   shortfall, legacy and newer formats, the 600 s and 256 MiB stale thresholds and one below, and memory
@@ -11,8 +10,8 @@ click lands inside a few milliseconds:
   tick, and none of it changes Load. Rows shaped as the engine writes them: GPU budgets no flag sets and
   the resolved pinned pool show only their planned values, the RAM fallback notice survives the
   240-character limit, and a stage-prefixed refusal keeps its error, at 390 and 728 pixels in the dark theme.
-- A burst of navigation saves only the final view, once.
-- A hidden Sandbox keeps chat state current without repainting the transcript or fast polling.
+- Navigation updates the current page without writing the previous session's view.
+- Chat stops polling when hidden and fetches the latest transcript on return.
 - First start: a first catalog request that is held, then fails, shows a visible wait and error where the list
   goes; the page asks again until the list arrives, and once more when the machine reading finishes.
 """
@@ -20,12 +19,10 @@ click lands inside a few milliseconds:
 import json
 import os
 import re
-import secrets
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -38,7 +35,7 @@ CHROME = os.getenv("BRILLIANCE_COMPOSER_TEST_CHROME")
 
 
 class ExtrasAssets(BaseHTTPRequestHandler):
-    """No Dashboard instance, API handlers, scheduler, update worker or child launcher."""
+    """No Dashboard instance, API handlers, scheduler or child launcher."""
 
     folder = Path(__file__).resolve().parents[1] / "dashboard"
     assets = {"/": (folder / "index.html", "text/html")}
@@ -83,7 +80,6 @@ class DashboardRaceBrowserTests(unittest.TestCase):
         steps = self.steps = os.environ.get("DASHBOARD_RACE_STEPS", "")
         if "extras" in (step.strip() for step in steps.split(",")):
             self.assertEqual(steps, "extras", "Run extras alone with the static-only fixture")
-            self.chats = ["unused", "unused"]
             self.server = ThreadingHTTPServer(("127.0.0.1", 0), ExtrasAssets)
             self.server.unexpected = []
             self.start_server()
@@ -107,24 +103,24 @@ class DashboardRaceBrowserTests(unittest.TestCase):
         profile.write_text(f"models:\n  tiny:\n    model: {self.model.as_posix()}\n"
                            "    tp: 1\n    max-model-len: 32768\n    max-num-seqs: 8\n", encoding="utf-8")
         state = root / "user/dashboard"
-        (state / "threads").mkdir(parents=True)
+        state.mkdir(parents=True)
         (state / "preferences.json").write_text(json.dumps(
             {"schema": 1, "view": "chat", "welcome_hidden": True, "theme": "dark", "model_scan": {}}), encoding="utf-8")
         workspace = root / "workspace"
         workspace.mkdir()
-        self.chats = []
-        for index in range(2):
-            chat = secrets.token_hex(16)
-            now = int(time.time() * 1000) - index
-            record = {"schema": 1, "id": chat, "title": f"Race chat {index + 1}", "model": "tiny", "local": True,
-                      "provider": "brilliance-radiance", "generation": 0, "locator": None, "workspace_id": None,
-                      "created": now, "updated": now, "working_folder": str(workspace), "workspace": str(workspace),
-                      "messages": [{"id": f"u{index}", "role": "user", "text": f"Race message {index + 1}",
-                                    "time": now, "display_only": True}]}
-            (state / "threads" / f"{chat}.json").write_text(json.dumps(record), encoding="utf-8")
-            self.chats.append(chat)
+        run = {"result": "pass", "date": "2026-12-01", "build": "a" * 40, "edition": "server", "profile": "absent",
+               "provider": "radiance", "reader": "fixture", "extensions": [], "cards": 1, "hardware": "fixture",
+               "buses": [3], "checks": ["chat"], "limitations": []}
+        model = {"id": "absent", "name": "Missing fixture", "repo": "fixture/absent", "file": "absent.rad",
+                 "runs": [run], "limitations": [], "download_profile": "absent", "format": "rad"}
 
         for patcher in (patch("dashboard.WIN", root),
+                        patch("verified_models.catalog", return_value={"schema": 1, "models": [model]}),
+                        patch("desktop_engine.resolve_engine", lambda options, win, user=None: {
+                            "connected": True, "root": str(win),
+                            "exe": str(getattr(options, "exe", None) or Path(win) / "bin/radiance.exe"),
+                            "selection": None, "installation": str(win), "source": "packaged",
+                            "reason": "", "detail": ""}),
                         patch("dashboard.windows_adapters", return_value=[
                             {"bus": 3, "name": "fixture", "bytes": 32 << 30, "integrated": False}]),
                         # Only the Dashboard module's view of subprocess; the test still needs real ones.
@@ -132,9 +128,9 @@ class DashboardRaceBrowserTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.app = Dashboard(SimpleNamespace(desktop=True, user_dir=root / "user", state_dir=root / "runs",
-                                             observe=None, engine_port=8001, port=1, exe=None, goose=None,
+                                             observe=None, engine_port=8001, port=1, exe=None, upi=None,
                                              model_dir=[]))
-        self.app.powershell = Mock(side_effect=lambda _path, args: args)
+        self.app.manage_command = Mock(side_effect=lambda command, args: [command, *args])
         self.app.benchmarks = Mock()
         self.app.benchmarks.active.return_value = False
         self.addCleanup(self.app.chat.shutdown)
@@ -150,9 +146,10 @@ class DashboardRaceBrowserTests(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
 
     def launcher(self, args, **kwargs):
-        # Stands in for serve.ps1 -EstimateDir: writes the one-rank plan the Dashboard reads back.
+        # Stands in for manage.py serve -EstimateDir: writes the one-rank plan the Dashboard reads back.
         if not isinstance(args, list) or "-EstimateDir" not in args:
             return subprocess.Popen(args, **kwargs)
+        self.assertEqual(args[0], "serve")
         self.estimates += 1
         run = Path(args[args.index("-EstimateDir") + 1])
         rank = {"rank": 0, "bdf": "0000:03:00.0", "integrated": False, "weights_pool_bytes": 2 << 30,
@@ -167,24 +164,25 @@ class DashboardRaceBrowserTests(unittest.TestCase):
         return Mock(**{"wait.return_value": 0})
 
     def test_click_races(self):
-        # Optional comma list of steps: scan, picker, review, estimate, plan, history, sandbox, status, polling, catalog,
+        # Optional comma list of steps: scan, picker, review, estimate, plan, chat, status, polling, catalog,
         # view.
         # The default is unchanged. DASHBOARD_RACE_STEPS=extras runs separately.
         steps = self.steps
         chosen = set(steps.split(",")) if steps else {"estimate", "plan", "view"}
         script = Path(__file__).with_name("dashboard_races_browser_test.mjs")
         call = subprocess.run(["node", str(script), CHROME, f"http://127.0.0.1:{self.server.server_port}/",
-                               str(self.root / "browser"), *self.chats, *([steps] if steps else [])],
+                               str(self.root / "browser"), *([steps] if steps else [])],
                               capture_output=True, text=True, encoding="utf-8", timeout=150,
                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         self.assertEqual(call.returncode, 0, call.stdout + call.stderr)
         report = json.loads(call.stdout.strip().splitlines()[-1])
         if "extras" in chosen:
             self.assertEqual(self.server.unexpected, [])
+            self.assertNotIn("/updates.js", ExtrasAssets.assets)
             self.assertEqual(report["extras"], [
-                "bench-browse", "bench-launch", "bench-cancel", "bench-save-report", "bench-save-data",
-                "open-monitor", "copy-monitor-key", "Save update settings", "check-update", "install-update",
-                "cancel-update", "install-update", "confirm-update", "reopen-update",
+                "bench-launch", "bench-cancel", "bench-save-report", "bench-save-data",
+                "open-monitor", "copy-monitor-key", "open-settings", "engine-select",
+                "engine-clear", "engine-open-settings",
             ])
             print(json.dumps(report))
         if "catalog" in chosen:
@@ -192,11 +190,10 @@ class DashboardRaceBrowserTests(unittest.TestCase):
             if "catalog" in steps.split(","):
                 self.assertTrue(report["catalog"]["native"], "the fixture's local-file profile is in the catalog")
         if "view" in chosen:
-            writes = report["view_writes"]
-            self.assertEqual([write["view"] for write in writes], ["recipes"], report)
-            self.assertIsInstance(writes[0]["sequence"], int)
+            self.assertEqual(report["view_writes"], [], report)
+            self.assertEqual(report["current_view"], "#benchmarks")
             saved = json.loads((self.root / "user/dashboard/preferences.json").read_text(encoding="utf-8"))
-            self.assertEqual(saved["view"], "recipes")
+            self.assertEqual(saved["view"], "chat", "navigation leaves old preferences untouched")
         if "estimate" in chosen:
             self.assertEqual(self.estimates, 2, "an engine-port or API edit never needs a second estimate")
         if "plan" in chosen:

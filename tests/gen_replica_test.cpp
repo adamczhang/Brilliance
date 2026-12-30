@@ -137,6 +137,9 @@ TEST(a_video_pass_brings_its_continuation_state) {
     Pass p;
     VideoGenPass v;
     v.v.step = 5;
+    v.v.seed = reinterpret_cast<const uint32_t*>(p.dev.data() + 16);
+    v.v.step_seed = reinterpret_cast<const uint32_t*>(p.dev.data() + 32);
+    v.v.er_sde = reinterpret_cast<const int32_t*>(p.dev.data() + 48);
     v.cont.cont_has_cond = 1;
     v.cont.cont_copy_v = 77;
     v.cont.cont_blend_a_total = 9;
@@ -154,12 +157,15 @@ TEST(a_video_pass_brings_its_continuation_state) {
     if (!f) fprintf(stderr, "    %s\n", why.c_str());
     REQUIRE(f != nullptr && f->vgen_b != nullptr && f->vgen_b != &v.v);
     CHECK_EQ(f->vgen_b->step, 5);
+    const char* dev = reinterpret_cast<const char*>(f->token_ids);
+    CHECK(reinterpret_cast<const char*>(f->vgen_b->seed) == dev + 16);
+    CHECK(reinterpret_cast<const char*>(f->vgen_b->step_seed) == dev + 32);
+    CHECK(reinterpret_cast<const char*>(f->vgen_b->er_sde) == dev + 48);
     const RadVideoGenCont& c = VideoGenPass::of(f->vgen_b)->cont;
     CHECK_EQ(c.cont_has_cond, 1);
     CHECK_EQ(c.cont_copy_v, 77);
     CHECK_EQ(c.cont_blend_a_total, 9);
-    CHECK_EQ((int64_t)(reinterpret_cast<const char*>(c.cont_weights) -
-                       reinterpret_cast<const char*>(f->token_ids)), (int64_t)256);
+    CHECK(reinterpret_cast<const char*>(c.cont_weights) == dev + 256);
     CHECK(c.cont_weights != v.cont.cont_weights);
     REQUIRE_OK(r.done());
     r.fini();

@@ -60,7 +60,7 @@ template <class F> void each_pointer(RadAudioGenBatch& b, F&& f) {
 template <class F> void each_pointer(RadVideoGenBatch& b, F&& f) {
     P(geom_d); P(lane_d); P(first_d); P(seg_cu); P(lat_cu); P(t_video); P(t_audio); P(sched);
     P(pos); P(seed); P(upscale); P(guidance_h); P(image); P(guidance); P(enc_pixels);
-    P(enc_samples); P(enc_geom_d); P(ref_tab); P(mod_cu);
+    P(enc_samples); P(enc_geom_d); P(ref_tab); P(mod_cu); P(step_seed); P(er_sde);
 }
 template <class F> void each_pointer(RadVideoGenCont& b, F&& f) {
     P(cont_weights);

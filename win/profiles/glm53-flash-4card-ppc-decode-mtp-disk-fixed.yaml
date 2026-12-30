@@ -1,0 +1,37 @@
+# Brilliance profile: GLM 5.3 Flash MTP on four cards, disk overflow, fixed placement.
+# Based on glm53-flash-4card-ppc-decode-mtp-stream.yaml.
+# Read experts beyond VRAM and the pinned pool from the original .rad file.
+# No ordinary RAM expert store. File reads can make responses much slower.
+# Fixed placement disables live expert promotion and cache loans.
+# The file tier gives each rank whole experts. Rounding can change the generated text.
+# Each rank still pins its own copy of the vision tower.
+# brilliance-fetch: AustinM731/glm-5.3-flash-iqr-v4-mtp 2c7b31fbbf3d238ae4ee9b1a01f6254171bfd3b7 glm53-flash-iqr-v4-mtp.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: glm,libr4d,libavx,libref
+  ppc-pin-limit-gib: 100
+scheduler:
+  load-timeout: 1200s
+models:
+  glm-5.3-flash:
+    model: D:/models/hf/AustinM731/glm-5.3-flash-iqr-v4-mtp/glm53-flash-iqr-v4-mtp.rad
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 24576
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: true
+    max-num-seqs: 1
+    max-model-len: 65536
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    mm-max-patches: 4096
+    vision-tower-placement: ram
+    num-speculative-tokens: 2
+    prefill-stage: auto
+    expert-profile: glm53-expert-profile.json
+    weight-prefetch: off

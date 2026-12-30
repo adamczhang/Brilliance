@@ -19,6 +19,7 @@
 // weight waves through the staging LDS, one activation tile at a time), then x WS / sqrt(128) x svh, and stored as
 // bf16 / f16 / f32 (one 16- or 32-byte write a lane a tile).
 #pragma once
+#include <cmath>
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -161,32 +162,30 @@ struct Tile {
     void* y;             // [M][y_pitch]
     uint32_t M, K, N;    // N: the whole weight's (the seam, svh)
     uint32_t c0;         // the chunk's first column
-    uint32_t gn;         // live weight blocks (nc / kPBN); gridDim.y may exceed gn for cliff padding
+    uint32_t gm;         // live activation tile rows (ceil(M / kPBM))
+    uint32_t gn;         // live weight blocks (nc / kPBN); 1D gridDim.x may exceed gm * gn for cliff padding
     uint32_t mats;
     uint32_t y_pitch;    // elements
     uint32_t y_dt;       // 0 bf16, 1 f32, 2 f16
+    uint32_t group_m;    // activation-tile swizzle group height (0 -> kGroupM)
     float C;             // WS / sqrt(128)
+    float softcap;       // > 0: f32 stores write cap * tanh(x / cap) (ktqi_abi.h v11); 0 = none
     // the activation planes' addressing: row pitches (A in bytes, Sa in floats) and the second plane's offset
     // (ktqi_a8_dev.h a_ld .. sa_ms: the arena's [mats][M][K] or the producer's packed rows)
     uint64_t a_ld, a_ms, sa_ld, sa_ms;
 };
 
-template <class TileT>   // Tile (the A8 tile): the store's fields
-__device__ __forceinline__ void ktq_store(const TileT& p, uint32_t m, uint32_t n, const float (&r)[8]) {
-    float sv[8];
-    {
-        const uint4 s = *(const uint4*)(p.svh + n);
-        const uint32_t w[4] = { s.x, s.y, s.z, s.w };
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            sv[2 * q] = (float)__builtin_bit_cast(_Float16, (uint16_t)(w[q] & 0xFFFFu));
-            sv[2 * q + 1] = (float)__builtin_bit_cast(_Float16, (uint16_t)(w[q] >> 16));
-        }
-    }
+template <class TileT>   // Tile (the A8 tile): the store's fields with preloaded svh[8]
+__device__ __forceinline__ void ktq_store_sv(const TileT& p, uint32_t m, uint32_t n, const float (&r)[8],
+                                             const float (&sv)[8]) {
     float o[8];
 #pragma unroll
     for (int t = 0; t < 8; ++t) o[t] = (r[t] * p.C) * sv[t];
     if (p.y_dt == 1) {
+        if (p.softcap > 0.f) {
+#pragma unroll
+            for (int t = 0; t < 8; ++t) o[t] = p.softcap * tanhf(o[t] / p.softcap);
+        }
         float* const d = (float*)p.y + (size_t)m * p.y_pitch + n;
         *(f4v*)d = (f4v){ o[0], o[1], o[2], o[3] };
         *(f4v*)(d + 4) = (f4v){ o[4], o[5], o[6], o[7] };
@@ -203,40 +202,83 @@ __device__ __forceinline__ void ktq_store(const TileT& p, uint32_t m, uint32_t n
     }
 }
 
-// The block's (activation tile bm, weight tile bn) under the raster grouping (kGroupM activation tiles a group).
-// Callers return early on blockIdx.y >= gn before calling raster so [0, gridDim.x) x [0, gn) maps bijectively.
-__device__ __forceinline__ void raster(uint32_t& bm, uint32_t& bn, uint32_t gn) {
-    bm = blockIdx.x;
-    bn = blockIdx.y;
-    if (gridDim.x > kGroupM) {
-        const uint32_t per = kGroupM * gn;
-        const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
-        const uint32_t first = (lin / per) * kGroupM, r = lin % per;
-        const uint32_t gm = min(gridDim.x - first, kGroupM);
+template <class TileT>   // Tile (the A8 tile): the store's fields
+__device__ __forceinline__ void ktq_store(const TileT& p, uint32_t m, uint32_t n, const float (&r)[8]) {
+    float sv[8];
+    const uint4 s = *(const uint4*)(p.svh + n);
+    const uint32_t w[4] = { s.x, s.y, s.z, s.w };
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        sv[2 * q] = (float)__builtin_bit_cast(_Float16, (uint16_t)(w[q] & 0xFFFFu));
+        sv[2 * q + 1] = (float)__builtin_bit_cast(_Float16, (uint16_t)(w[q] >> 16));
+    }
+    ktq_store_sv(p, m, n, r, sv);
+}
+
+// Choose activation-tile swizzle group height so active A rows (<= 28 MiB) plus active decoded
+// weight tiles stay inside RDNA 4's 64 MiB Infinity Cache without re-streaming 110-190 MiB planes.
+static __host__ __device__ __forceinline__ uint32_t a8_group_m(uint32_t K, uint32_t mats) {
+    const uint64_t row_b = (uint64_t)(mats > 0u ? mats : 1u) * (uint64_t)(K > 0u ? K : 1u);
+    const uint64_t max_rows = (28ull << 20) / row_b;
+    const uint32_t gm = (uint32_t)(max_rows / kPBM);
+    return gm < kGroupM ? kGroupM : (gm > 32u ? 32u : gm);
+}
+
+// The block's (activation tile bm, weight tile bn) under the 1D raster grouping (group_m activation tiles a group).
+// Pure 1D grid (blockIdx.x / ttmp9 only) to match Radiance 2.14.0's gfx12 TTMP7 2D-grid fix.
+// Returns false for cliff-padding blocks past gm_total * gn.
+__device__ __forceinline__ bool raster1d(uint32_t& bm, uint32_t& bn, uint32_t gm_total,
+                                         uint32_t gn, uint32_t group_m = kGroupM) {
+    const uint32_t lin = __builtin_amdgcn_readfirstlane((uint32_t)blockIdx.x);
+    if (lin >= gm_total * gn) return false;
+    const uint32_t gm_cap = __builtin_amdgcn_readfirstlane(group_m >= 1u ? group_m : kGroupM);
+    if (gm_total > gm_cap) {
+        const uint32_t per = gm_cap * gn;
+        const uint32_t first = (lin / per) * gm_cap, r = lin % per;
+        const uint32_t gm = min(gm_total - first, gm_cap);
         bm = first + r % gm;
         bn = r / gm;
+    } else {
+        bm = lin % gm_total;
+        bn = lin / gm_total;
     }
     bm = __builtin_amdgcn_readfirstlane(bm);
     bn = __builtin_amdgcn_readfirstlane(bn);
+    return true;
 }
+
+template <uint32_t V>
+struct PrefillHalf { static constexpr uint32_t value = V; };
 
 // The tile: gemm_8a8_prefill_body<I8 = true, RB = 32> with the weight scale 1 and KTQ's store (above), at the block
 // (bm, bn) (ktq_8a8_body: raster's). PWA=2 (default): 128x128 8-wave; PWA=1: 64x128 4-wave for narrow N.
+// Uses Radiance 2.13.0 GFX12 software pipelining: uniform SGPR base pointers + 32-bit offsets, half-1 LDS stores
+// overlapped under ks=3 WMMAs, half-0 LDS stores overlapped under the fold, activation scales preloaded ahead of the
+// fold, and peeled final scale block so the main loop runs unconditional VMEM prefetches with exact wait counts.
 template <uint32_t PWA = kPWA>
 __device__ __forceinline__ void ktq_8a8_body_at(const Tile& p, uint32_t bm, uint32_t bn) {
     constexpr uint32_t kPBM_ = PWA * kPTA * 16u;
     constexpr uint32_t kPWaves_ = kPWW * PWA;
     constexpr uint32_t P = lds_pitch<kPFK>();
+    constexpr uint32_t kSaBlk = 32u;
+    constexpr uint32_t kEpiJBatch = 2u;
     static_assert(kPBM_ * 2u == kPWaves_ * kWave, "two threads stage an activation row");
-    __shared__ __attribute__((aligned(16))) uint8_t s_a[2][kPBM_ * P];
-    __shared__ float s_as[2][kPBM_];
-    static_assert(kPWaves_ * kPTW * kWave * 8u * 4u <= sizeof(s_a), "the epilogue's exchange in the staging LDS");
+    __shared__ union {
+        struct {
+            __attribute__((aligned(16))) uint8_t s_a[2][kPBM_ * P];
+            float s_as[kSaBlk][kPBM_ + 1u];
+        } k;
+        __attribute__((aligned(16))) float epi[kEpiJBatch][PWA][kPWW][kPTW][2][kWave][4];
+    } sh;
+    static_assert(sizeof(sh.epi) <= sizeof(sh.k), "2-tile bank-free epilogue fits in K-loop staging LDS");
+
+    const uint32_t M = p.M, K = p.K;
+    const uint32_t m0 = bm * kPBM_, n0 = bn * kPBN, nabs = p.c0 + n0;
+    if (m0 >= M) return;
 
     const uint32_t tid = threadIdx.x, lane = tid % kWave;
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
     const uint32_t ww = wave % kPWW, wa = wave / kPWW;
-    const uint32_t M = p.M, K = p.K;
-    const uint32_t m0 = bm * kPBM_, n0 = bn * kPBN, nabs = p.c0 + n0;
     const uint32_t ksuper = K / kSuperK, nkb = K / kBlock;
     // the stacked gate_up's seam: a block's 128 rows lie on one side (N % 256), and read that side's activation
     const uint32_t mat = (p.mats == 2u && nabs >= p.N / 2u) ? 1u : 0u;
@@ -245,11 +287,33 @@ __device__ __forceinline__ void ktq_8a8_body_at(const Tile& p, uint32_t bm, uint
     const size_t a_ld = p.a_ld, sa_ld = p.sa_ld;
 
     const uint32_t sr = tid / 2u, sc = (tid % 2u) * 32u;
-    const uint8_t* const asrc = A + (size_t)min(m0 + sr, M - 1u) * a_ld + sc;
-    const float* const ssrc = Sa + (size_t)min(m0 + (tid < kPBM_ ? tid : 0u), M - 1u) * sa_ld;
+    const uint8_t* const a_blk = A + (size_t)m0 * a_ld;
+    const uint32_t a_off = (uint32_t)((min(m0 + sr, M - 1u) - m0) * a_ld) + sc;
     const uint32_t wt0 = n0 / 16u + ww * kPTW;
-    const uint8_t* const wsrc = p.W + (size_t)wt0 * ksuper * kTileBytes + lane * kLaneBytes;
+    const uint8_t* w_wave[kPTW];
+#pragma unroll
+    for (uint32_t i = 0; i < kPTW; ++i)
+        w_wave[i] = p.W + (size_t)(wt0 + i) * ksuper * kTileBytes;
+    const uint32_t w_lane_off = lane * kLaneBytes;
     const uint32_t arow = wa * kPTA * 16u;
+    const uint32_t st_off = sr * P + sc;
+    const uint32_t b_off = (arow + frag_c(lane)) * P + frag_k0(lane);
+
+    auto st_a = [&](uint8_t* __restrict__ lds, Stage8 r) {
+        const uint4 v = r.v, w = r.w;
+        uint8_t* const dst = lds + st_off;
+        *(uint2*)(dst +  0u) = make_uint2(v.x, v.y);
+        *(uint2*)(dst +  8u) = make_uint2(v.z, v.w);
+        *(uint2*)(dst + 16u) = make_uint2(w.x, w.y);
+        *(uint2*)(dst + 24u) = make_uint2(w.z, w.w);
+    };
+    auto ld_b = [&](const uint8_t* __restrict__ lds, uint32_t j, uint32_t ks) -> i2v {
+        const uint2 v = *(const uint2*)(lds + b_off + j * (16u * P) + ks * kK);
+        i2v f;
+        f[0] = (int)v.x;
+        f[1] = (int)v.y;
+        return f;
+    };
 
     f8v raw[kPTW][kPTA], out[kPTW][kPTA];
     float corr[kPTA];
@@ -263,45 +327,107 @@ __device__ __forceinline__ void ktq_8a8_body_at(const Tile& p, uint32_t bm, uint
 #pragma unroll
     for (uint32_t j = 0; j < kPTA; ++j) corr[j] = 0.0f;
 
-    Stage8 pa = stage8_load(asrc, true);
+    auto preload_sa = [&](uint32_t kb0) {
+        const uint32_t kb_i = kb0 + lane;
+        const bool live_k = kb_i < nkb;
+#pragma unroll 1
+        for (uint32_t r = wave; r < kPBM_; r += kPWaves_) {
+            const uint32_t rm = min(m0 + r, M - 1u);
+            sh.k.s_as[lane][r] = live_k ? Sa[(size_t)rm * sa_ld + kb_i] : 0.0f;
+        }
+    };
+
+    Stage8 pa = stage8_load(a_blk + a_off, true);
     Stage8 w0[kPTW], w1[kPTW];
 #pragma unroll
-    for (uint32_t i = 0; i < kPTW; ++i) w0[i] = stage8_load(wsrc + (size_t)i * ksuper * kTileBytes, true);
-    float scn = 0.0f;
-    if (tid < kPBM_) {
-        s_as[0][tid] = ssrc[0];
-        scn = ssrc[min(1u, nkb - 1u)];
-    }
+    for (uint32_t i = 0; i < kPTW; ++i) w0[i] = stage8_load(w_wave[i] + w_lane_off, true);
+    preload_sa(0u);
+    st_a(sh.k.s_a[0], pa);
+    float asv[kPTA];
 
-    auto tile = [&](uint32_t kb, uint32_t half, Stage8 (&cur)[kPTW], Stage8 (&nxt)[kPTW]) {
-        stage8_store<kPFK>(s_a[half], sr, sc, pa);
-        if (half == 1u && tid < kPBM_) s_as[(kb + 1u) % 2u][tid] = scn;
+    auto tile = [&](uint32_t kb, auto half_c, auto do_pf_c,
+                    Stage8 (&cur)[kPTW], Stage8 (&nxt)[kPTW]) {
+        constexpr uint32_t H = decltype(half_c)::value;
+        constexpr bool kPf = decltype(do_pf_c)::value;
+        constexpr bool kStageNext = (H == 0u);
         lds_barrier();
-        const uint32_t c1 = min(kb * kBlock + (half + 1u) * kPFK, K - kPFK);
-        pa = stage8_load(asrc + c1, true);
+        if constexpr (kPf) {
+            const uint32_t c1 = kb * kBlock + (H + 1u) * kPFK;
+            pa = stage8_load((a_blk + c1) + a_off, true);
 #pragma unroll
-        for (uint32_t i = 0; i < kPTW; ++i)
-            nxt[i] = stage8_load(wsrc + ((size_t)i * ksuper + c1 / kSuperK) * kTileBytes, true);
-        if (half == 1u && tid < kPBM_) scn = ssrc[min(kb + 2u, nkb - 1u)];
+            for (uint32_t i = 0; i < kPTW; ++i)
+                nxt[i] = stage8_load((w_wave[i] + (size_t)(c1 / kSuperK) * kTileBytes) + w_lane_off, true);
+        }
 #pragma unroll
-        for (uint32_t ks = 0; ks < kPFK / kK; ++ks) {
+        for (uint32_t ks = 0; ks < kPFK / kK - 1u; ++ks) {
             i2v bf[kPTA];
 #pragma unroll
-            for (uint32_t j = 0; j < kPTA; ++j) bf[j] = frag<kPFK>(s_a[half], arow + j * 16u, ks * kK, lane);
+            for (uint32_t j = 0; j < kPTA; ++j) bf[j] = ld_b(sh.k.s_a[H], j, ks);
 #pragma unroll
             for (uint32_t i = 0; i < kPTW; ++i) {
                 const i2v af = frag_of(cur[i], ks);
 #pragma unroll
                 for (uint32_t j = 0; j < kPTA; ++j)
-                    raw[i][j] = mma8(af, bf[j], (half == 0u && ks == 0u) ? __builtin_bit_cast(f8v, (i8v)(kRbBias))
-                                                                         : raw[i][j]);
+                    raw[i][j] = mma8(af, bf[j], (H == 0u && ks == 0u) ? __builtin_bit_cast(f8v, (i8v)(kRbBias))
+                                                                      : raw[i][j]);
             }
         }
+        {
+            constexpr uint32_t ks = kPFK / kK - 1u;
+            i2v bf[kPTA];
+#pragma unroll
+            for (uint32_t j = 0; j < kPTA; ++j) bf[j] = ld_b(sh.k.s_a[H], j, ks);
+            raw[0][0] = mma8(frag_of(cur[0], ks), bf[0], raw[0][0]);
+            if constexpr (kStageNext) {
+                st_a(sh.k.s_a[1], pa);
+            }
+#pragma unroll
+            for (uint32_t i = 0; i < kPTW; ++i) {
+                const i2v af = frag_of(cur[i], ks);
+#pragma unroll
+                for (uint32_t j = 0; j < kPTA; ++j)
+                    if (i != 0u || j != 0u) raw[i][j] = mma8(af, bf[j], raw[i][j]);
+            }
+        }
+        if constexpr (H == 1u) {
+#pragma unroll
+            for (uint32_t j = 0; j < kPTA; ++j)
+                asv[j] = sh.k.s_as[kb & (kSaBlk - 1u)][arow + j * 16u + frag_c(lane)];
+        }
+#ifdef __HIP_DEVICE_COMPILE__
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);              /* ks=0 DS */
+        if constexpr (kPf)
+            __builtin_amdgcn_sched_group_barrier(0x020, 2, 0);          /* pa VMEM */
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);              /* ks=1 DS */
+        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);              /* ks=0 WMMA */
+        if constexpr (kPf)
+            __builtin_amdgcn_sched_group_barrier(0x020, 2, 0);          /* nxt[0] VMEM */
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);              /* ks=2 DS */
+        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);              /* ks=1 WMMA */
+        if constexpr (kPf)
+            __builtin_amdgcn_sched_group_barrier(0x020, 2, 0);          /* nxt[1] VMEM */
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);              /* ks=3 DS */
+        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);              /* ks=2 WMMA */
+        if constexpr (kStageNext) {
+            __builtin_amdgcn_sched_group_barrier(0x008, 1, 0);          /* drain ks=3 DS */
+            __builtin_amdgcn_sched_group_barrier(0x200, 4, 0);          /* s_a */
+            __builtin_amdgcn_sched_group_barrier(0x008, 7, 0);          /* ks=3 WMMA tail */
+        } else {
+            __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);          /* asv DS */
+            __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);          /* ks=3 WMMA */
+        }
+        __builtin_amdgcn_sched_barrier(0);
+#endif
     };
 
-    for (uint32_t kb = 0; kb < nkb; ++kb) {
-        tile(kb, 0u, w0, w1);
-        tile(kb, 1u, w1, w0);
+    auto run_block = [&](uint32_t kb, auto has_next_c) {
+        constexpr bool kHasNext = decltype(has_next_c)::value;
+        if ((kb & (kSaBlk - 1u)) == 0u && kb > 0u) {
+            lds_barrier();
+            preload_sa(kb);
+        }
+        tile(kb, PrefillHalf<0u>{}, std::true_type{}, w0, w1);
+        tile(kb, PrefillHalf<1u>{}, has_next_c, w1, w0);
         if (kb % kRbFlush == 0u && kb) {   // the last kRbFlush blocks' bias, before this fold
 #pragma unroll
             for (uint32_t i = 0; i < kPTW; ++i)
@@ -313,85 +439,117 @@ __device__ __forceinline__ void ktq_8a8_body_at(const Tile& p, uint32_t bm, uint
             for (uint32_t j = 0; j < kPTA; ++j) corr[j] = 0.0f;
         }
 #pragma unroll
-        for (uint32_t j = 0; j < kPTA; ++j) {
-            const float as = s_as[kb % 2u][arow + j * 16u + frag_c(lane)];
-            corr[j] += as;
+        for (uint32_t j = 0; j < kPTA; ++j) corr[j] += asv[j];
 #pragma unroll
-            for (uint32_t i = 0; i < kPTW; ++i)
+        for (uint32_t i = 0; i < kPTW; ++i) {
+#pragma unroll
+            for (uint32_t j = 0; j < kPTA; ++j) {
+                const float as = asv[j];
 #pragma unroll
                 for (uint32_t t = 0; t < 8; ++t) out[i][j][t] = __builtin_fmaf(raw[i][j][t], as, out[i][j][t]);
+            }
+            if constexpr (kHasNext) {
+                if (i == 0u) st_a(sh.k.s_a[0], pa);
+            }
         }
-    }
+    };
+
+    for (uint32_t kb = 0; kb + 1u < nkb; ++kb) run_block(kb, std::true_type{});
+    run_block(nkb - 1u, std::false_type{});
 
     // ---- KTQ's store. Slot t of tile i of this wave is weight row n = n0 + 32 ww + 16 i + 8 h + t (h = lane >> 4)
     // of activation row m = m0 + arow + 16 j + (lane & 15): the bias out, then the natural-order Hadamard over the 7
-    // bits of n - n0 (stage on bit s: low + high, low - high), the 4 weight waves' bits through LDS.
+    // bits of n - n0 (stage on bit s: low + high, low - high), the 4 weight waves' bits through bank-free LDS.
     // Anchor epilogue lane derivations below the K loop so they do not compete with the K loop's 240-VGPR budget.
     uint32_t e_lane = lane;
     asm("" : "+v"(e_lane));
     const float sgn_h = (e_lane & 16u) ? -1.0f : 1.0f;
-    float* const xs = (float*)&s_a[0][0];   // [kPWA][kPWW][kPTW][32 lanes][8]
+    float sv_epi[kPTW][8];
+#pragma unroll
+    for (uint32_t i = 0; i < kPTW; ++i) {
+        const uint4 s = *(const uint4*)(p.svh + nabs + (ww * kPTW + i) * 16u + acc_row(e_lane, 0));
+        const uint32_t w[4] = { s.x, s.y, s.z, s.w };
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            sv_epi[i][2 * q] = (float)__builtin_bit_cast(_Float16, (uint16_t)(w[q] & 0xFFFFu));
+            sv_epi[i][2 * q + 1] = (float)__builtin_bit_cast(_Float16, (uint16_t)(w[q] >> 16));
+        }
+    }
     lds_barrier();                          // every wave is past its last staged-tile read
 #pragma unroll
-    for (uint32_t j = 0; j < kPTA; ++j) {   // one activation tile at a time, in place in its accumulators
+    for (uint32_t j0 = 0; j0 < kPTA; j0 += kEpiJBatch) {   // two activation tiles per barrier in dead K-loop LDS
 #pragma unroll
-        for (uint32_t i = 0; i < kPTW; ++i) {
-            f8v& v = out[i][j];
+        for (uint32_t jb = 0; jb < kEpiJBatch; ++jb) {
+            const uint32_t j = j0 + jb;
 #pragma unroll
-            for (uint32_t t = 0; t < 8; ++t) v[t] = __builtin_fmaf(-kRbBiasF, corr[j], v[t]);
+            for (uint32_t i = 0; i < kPTW; ++i) {
+                f8v& v = out[i][j];
 #pragma unroll
-            for (uint32_t s = 1; s < 8; s <<= 1)   // bits 0-2: the slot
+                for (uint32_t t = 0; t < 8; ++t) v[t] = __builtin_fmaf(-kRbBiasF, corr[j], v[t]);
 #pragma unroll
-                for (uint32_t t = 0; t < 8; ++t)
-                    if (!(t & s)) {
-                        const float a = v[t], b = v[t + s];
-                        v[t] = a + b;
-                        v[t + s] = a - b;
-                    }
+                for (uint32_t s = 1; s < 8; s <<= 1)   // bits 0-2: the slot
 #pragma unroll
-            for (uint32_t t = 0; t < 8; ++t) v[t] = __builtin_fmaf(v[t], sgn_h, x16(v[t]));   // bit 3: lane ^ 16
-        }
+                    for (uint32_t t = 0; t < 8; ++t)
+                        if (!(t & s)) {
+                            const float a = v[t], b = v[t + s];
+                            v[t] = a + b;
+                            v[t + s] = a - b;
+                        }
 #pragma unroll
-        for (uint32_t t = 0; t < 8; ++t) {   // bit 4: the wave's two tiles
-            const float a = out[0][j][t], b = out[1][j][t];
-            out[0][j][t] = a + b;
-            out[1][j][t] = a - b;
-        }
+                for (uint32_t t = 0; t < 8; ++t) v[t] = __builtin_fmaf(v[t], sgn_h, x16(v[t]));   // bit 3: lane ^ 16
+            }
 #pragma unroll
-        for (uint32_t i = 0; i < kPTW; ++i) {
-            float* const d = xs + (((wa * kPWW + ww) * kPTW + i) * kWave + e_lane) * 8u;
-            *(f4v*)d = (f4v){ out[i][j][0], out[i][j][1], out[i][j][2], out[i][j][3] };
-            *(f4v*)(d + 4) = (f4v){ out[i][j][4], out[i][j][5], out[i][j][6], out[i][j][7] };
+            for (uint32_t t = 0; t < 8; ++t) {   // bit 4: the wave's two tiles
+                const float a = out[0][j][t], b = out[1][j][t];
+                out[0][j][t] = a + b;
+                out[1][j][t] = a - b;
+            }
+#pragma unroll
+            for (uint32_t i = 0; i < kPTW; ++i) {
+                *(f4v*)&sh.epi[jb][wa][ww][i][0][e_lane][0] =
+                    (f4v){ out[i][j][0], out[i][j][1], out[i][j][2], out[i][j][3] };
+                *(f4v*)&sh.epi[jb][wa][ww][i][1][e_lane][0] =
+                    (f4v){ out[i][j][4], out[i][j][5], out[i][j][6], out[i][j][7] };
+            }
         }
         lds_barrier();
-        const uint32_t m = m0 + arow + j * 16u + frag_c(e_lane);
 #pragma unroll
-        for (uint32_t i = 0; i < kPTW; ++i) {
-            float r[8];
+        for (uint32_t jb = 0; jb < kEpiJBatch; ++jb) {
+            const uint32_t j = j0 + jb;
+            const uint32_t m = m0 + arow + j * 16u + frag_c(e_lane);
 #pragma unroll
-            for (uint32_t t = 0; t < 8; ++t) r[t] = 0.0f;
+            for (uint32_t i = 0; i < kPTW; ++i) {
+                float r[8];
 #pragma unroll
-            for (uint32_t w2 = 0; w2 < kPWW; ++w2) {   // bits 5-6: the four weight waves, summed in wave order
-                const float sg = (__builtin_popcount(ww & w2) & 1) ? -1.0f : 1.0f;
-                const float* const s = xs + (((wa * kPWW + w2) * kPTW + i) * kWave + e_lane) * 8u;
-                const f4v a = *(const f4v*)s, b = *(const f4v*)(s + 4);
+                for (uint32_t t = 0; t < 8; ++t) r[t] = 0.0f;
 #pragma unroll
-                for (uint32_t t = 0; t < 4; ++t) {
-                    r[t] = __builtin_fmaf(sg, a[t], r[t]);
-                    r[4 + t] = __builtin_fmaf(sg, b[t], r[4 + t]);
+                for (uint32_t w2 = 0; w2 < kPWW; ++w2) {   // bits 5-6: the four weight waves, summed in wave order
+                    const float sg = (__builtin_popcount(ww & w2) & 1) ? -1.0f : 1.0f;
+                    f4v a, b;
+                    if (w2 == ww) {
+                        a = (f4v){ out[i][j][0], out[i][j][1], out[i][j][2], out[i][j][3] };
+                        b = (f4v){ out[i][j][4], out[i][j][5], out[i][j][6], out[i][j][7] };
+                    } else {
+                        a = *(const f4v*)&sh.epi[jb][wa][w2][i][0][e_lane][0];
+                        b = *(const f4v*)&sh.epi[jb][wa][w2][i][1][e_lane][0];
+                    }
+#pragma unroll
+                    for (uint32_t t = 0; t < 4; ++t) {
+                        r[t] = __builtin_fmaf(sg, a[t], r[t]);
+                        r[4 + t] = __builtin_fmaf(sg, b[t], r[4 + t]);
+                    }
                 }
+                if (m < M) ktq_store_sv(p, m, nabs + (ww * kPTW + i) * 16u + acc_row(e_lane, 0), r, sv_epi[i]);
             }
-            if (m < M) ktq_store(p, m, nabs + (ww * kPTW + i) * 16u + acc_row(e_lane, 0), r);
         }
-        if (j + 1u < kPTA) lds_barrier();   // the exchange is rewritten for the next j
+        if (j0 + kEpiJBatch < kPTA) lds_barrier();   // the exchange is rewritten for the next pair
     }
 }
 
 template <uint32_t PWA = kPWA>
 __device__ __forceinline__ void ktq_8a8_body(const Tile& p) {
-    if (blockIdx.y >= p.gn) return;
     uint32_t bm, bn;
-    raster(bm, bn, p.gn);
+    if (!raster1d(bm, bn, p.gm, p.gn, p.group_m)) return;
     ktq_8a8_body_at<PWA>(p, bm, bn);
 }
 

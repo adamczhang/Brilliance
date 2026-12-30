@@ -28,6 +28,9 @@ namespace rad {
 /* Each tool parses its own flags; these are the few things they must agree on. */
 
 std::string rad_home();                              /* $RADIANCE_HOME, else the install prefix */
+// Delay package discovery until --kernels or the validated container identifies
+// the provider. The caller has already handled an explicit --home.
+std::string rad_home(const std::vector<std::string>& hierarchy, const RadFile* file = nullptr);
 std::vector<std::string> rad_hierarchy_from_env();   /* $RADIANCE_KERNELS */
 /* A kernel list as --kernels and $RADIANCE_KERNELS spell it: ',' or ':' separated, the same rule
  * the engine reads them by (util/kernel_list.h). */

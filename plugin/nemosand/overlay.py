@@ -69,7 +69,10 @@ replace('        RAD_ARCH_TRY(lay.mix_write.declare(','''        if (active && k
         RAD_ARCH_TRY(lay.mix_write.declare(''')
 replace('        RAD_ARCH_TRY(lay.ffn_write.declare(','''        if (active && k == 0) ffn_nr_p = nullptr;
         RAD_ARCH_TRY(lay.ffn_write.declare(''')
-replace('    RAD_ISSUE_N(c, m.embed, T,', '''    if (m.prepare) {
+# The prepare/window pair runs before the step's embed issue, after the early
+# returns (enc, draft_pass, inject.ok). NemoSand's residual injection is absent
+# from the TBO path, so TBO is disabled only when NemoSand is active.
+replace('    if (can_run_tbo(m, batch)) {', '''    if (m.prepare) {
         if (batch->n_seq < 1 || batch->n_seq > 8 || batch->spec_parent) {
             rad_step_fail(c, "nemosand: 1-8 linear sequences required");
             return;
@@ -99,7 +102,7 @@ replace('    RAD_ISSUE_N(c, m.embed, T,', '''    if (m.prepare) {
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq+1),
                     brows(m.past, batch->n_seq));
     }
-    RAD_ISSUE_N(c, m.embed, T,''')
+    if (!m.prepare && can_run_tbo(m, batch)) {''')
 replace('        /* Both reads of a shortcut block', '''        if (m.sand && &l == &m.layers[1]) {
             if (l.mix_read_fused_rows) {
                 rad_step_fail(c, "nemosand: expected unfused input");
@@ -113,7 +116,6 @@ replace('    { "mistrallarge5", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0 },\n    { "
         '    { "nemosand", "ktq", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })')
 replace('out->chain_pays = RAD_CHAIN_ALWAYS;', 'out->chain_pays = RAD_CHAIN_NONE;')
 # Keep the shipped text-only contract when generating from KTQ's Pixtral-capable source.
-replace('constexpr int kMtpLayers = 1;', '')
 replace('    RAD_ARCH_TRY(m.vision.declare(b, meta, ctx, nm, g.n_embd, (int)s.n_sub + kMtpLayers));',
         '    m.vision.on = false;')
 replace('''    if (PixtralNative::present(meta)) {
@@ -126,16 +128,24 @@ replace('''    if (batch->enc) {
             rad_step_fail(c, "mistrallarge5: an encoder pass, and no vision tower is declared");
             return;
         }
-        m.vision.step(c, batch);''', '''    if (batch->enc || batch->n_mm_rows) {
+        if (m.g.rank == 0) m.vision.step(c, batch);''', '''    if (batch->enc || batch->n_mm_rows) {
         rad_step_fail(c, "nemochonk_ktq: this plugin serves text only");''')
 replace('3-stream wide residual, Pixtral vision"', '3-stream wide residual"')
-replace('MTP %s%s%s; Pixtral %s"', 'MTP %s%s%s (text only)"')
+replace('; Pixtral %s"', ' (text only)"')
 replace('mtp_tag, m.vision.on ? "on" : "off");', 'mtp_tag);')
 # NemoSand answers the probe as it ships: no draft depth of its own, no KV streaming and whole all-reduce
 # slots. KTQ r0.7.7 began to claim the last two for NemoChonk; nobody has run NemoSand with them.
 replace('''    out->kv_stream_ok = 1;
     out->ar_slots_bounded = 1;
-    if (rad_meta_geti(meta, "mtp.n_layers", 0) == 1) {
+    if (dflash2_named(meta)) {
+        Shape s{};
+        int taps[Model::MAX_TAPS] = {};
+        if (read_shape(meta, s) != RAD_OK ||
+            dflash2_taps_valid(meta, (int64_t)s.blocks.size(), taps, Model::MAX_TAPS, nullptr)) {
+            out->draft_depth = (int)rad_meta_geti(meta, "draft.dflash_config.block_size", 16) - 1;
+            out->draft_depth_fixed = 1;
+        }
+    } else if (rad_meta_geti(meta, "mtp.n_layers", 0) == 1) {
         const int64_t hk = rad_meta_geti(meta, "gdp.qk_head_dim", 128);
         const int64_t hv = rad_meta_geti(meta, "gdp.v_head_dim", 64);
         const int64_t hh = rad_meta_geti(meta, "gdp.num_householder", 3);

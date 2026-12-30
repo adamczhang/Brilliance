@@ -5,7 +5,8 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-const [chrome, url, profile, scenario, workspace, downloads] = process.argv.slice(2);
+const [chrome, url, profile, workspace] = process.argv.slice(2);
+const scenario = "composer";
 const browser = spawn(chrome, [
   "--headless", "--disable-gpu", "--disable-gpu-compositing", "--disable-software-rasterizer",
   "--disable-crash-reporter", "--disable-background-networking", "--disable-component-update",
@@ -78,10 +79,6 @@ try {
 
   await page.send("Page.enable");
   await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
-  await page.send("Page.setInterceptFileChooserDialog", { enabled: true });
-  page.listen("Page.fileChooserOpened");
-  await control.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloads });
-
   // Pass values as JSON arguments. Only the page function runs in the renderer.
   const inPage = (fn, ...args) => evalPage("(" + fn.toString() + ")(..." + JSON.stringify(args) + ")");
   const get = path => inPage(async path => {
@@ -90,8 +87,6 @@ try {
     return response.json();
   }, path);
   const chat = () => get("/api/chat");
-  const history = async () => (await get("/api/goose/history")).sessions;
-  const detail = id => get("/api/goose/history/detail?id=" + encodeURIComponent(id));
   const check = (expression, label = expression) => wait(() => evalPage(expression), label);
   const opened = id => check($(id) + ".open", id + " opened");
   const closed = id => check("!" + $(id) + ".open", id + " closed");
@@ -139,290 +134,138 @@ try {
     }, selector, value);
   }
 
-  async function choose(button, picker, file) {
-    page.events.length = 0;
-    await click(button);
-    const { backendNodeId } = await wait(() => page.events.shift(), "chooser from " + button);
-    const { node } = await page.send("DOM.describeNode", { backendNodeId });
-    assert.equal(node.attributes[node.attributes.indexOf("id") + 1], picker);
-    await page.send("DOM.setFileInputFiles", { backendNodeId, files: [file] });
-  }
+  // The first status response and web fonts can reflow the navigation.
+  // Wait for the fixture's vision model before measuring the click target.
+  await check('document.readyState === "complete" && document.querySelector("#attach-files")?.hidden === false',
+    "vision model ready");
+  await evalPage("document.fonts.ready.then(() => true)");
+  await click('a.nav-item[href="#chat"]');
+  await check('!document.querySelector("#chat").hidden', "Chat opened");
+  assert.equal(await evalPage($("#chat-mode") + ".value"), "chat");
+  assert(await evalPage($("#agent-workspace") + ".hidden"));
+  assert(await evalPage($("#send") + ".disabled"));
 
-  async function send(text) {
-    const before = await chat();
-    await fill("#prompt", text);
-    await click("#send");
-    const after = await wait(async () => {
-      const data = await chat();
-      return data.session === before.session && !data.busy && !data.operating && data.state === "ready" &&
-        data.messages.length === before.messages.length + 2 && data;
-    }, "completed mock turn " + text);
-    assert.equal(after.messages.at(-2).text, text);
-    assert.equal(after.messages.at(-1).text, "Fixture answer");
-    await contains("#conversation", text);
-    await check("document.querySelectorAll('#conversation .message.goose').length === " +
-      (after.messages.length / 2) + " && !document.querySelector('#send').disabled");
-    return after;
-  }
-
-  async function workspaceCase() {
-    await click("#workspace-summary");
-    await click("#workspace-browse");
-    await opened("#picker");
-    await check("!document.querySelector('#use-picker-folder').disabled");
-    assert.equal(await evalPage($("#folder") + ".value"), workspace);
-    await contains("#folder-list", "Second folder");
-    await click("#use-picker-folder");
-    await closed("#picker");
-    const second = join(workspace, "Second folder");
-    const initial = (await chat()).session;
-    await fill("#prompt", "Discard only after confirmation");
-    await fill("#workspace-path", second);
-    await click("#workspace-apply");
-    await opened("#new-chat-dialog");
-    await click('#new-chat-dialog button[value="start"]');
-    await closed("#new-chat-dialog");
-    await wait(async () => {
-      const data = await chat();
-      return data.state === "ready" && data.session !== initial && data.workspace === second &&
-        (await get("/api/preferences")).workspaces.selected === second;
-    }, "new working folder in active session and preferences");
-    await contains("#workspace-summary", "Second folder");
-    await check("!" + $("#workspace-apply") + ".disabled && !" + $("#prompt") + ".value");
-  }
-
-  async function composerCase() {
-    await click("#chat-extensions-button");
-    await opened("#chat-extensions");
-    await contains("#chat-extension-inventory", "No extensions selected.");
-    await click('#chat-extensions form[method="dialog"] button');
-    await closed("#chat-extensions");
-    await check("document.activeElement.id === 'chat-extensions-button'");
-    await choose("#attach-files", "attachment-picker", join(workspace, "note.txt"));
-    await contains("#attachment-previews", "note.txt");
-    await send("Read the local fixture");
-    await contains("#conversation .message-attachments", "Attachment: note.txt");
-    await check($("#attachment-previews") + ".hidden && !" + $("#prompt") + ".value");
-  }
-
-  const settingsClose = '#goose-settings form[method="dialog"] button';
-  const settingsReady = async () => {
-    await opened("#goose-settings");
-    await check("!" + $("#goose-settings-fields") + ".hidden");
-    assert.equal(await evalPage($("#goose-provider") + ".value"), "fixture");
-  };
-
-  async function settingsCase() {
-    await click("#open-goose-settings");
-    await settingsReady();
-    const settings = () => get("/api/goose/settings?provider=fixture");
-    const saved = () => check($("#goose-settings-status") + ".textContent === 'Saved.'");
-    assert.equal(await evalPage($("#goose-auto-naming") + ".checked"), false);
-    await select("#goose-mode", "smart_approve");
-    await click("#goose-auto-naming");
-    await click('#goose-mode-form button[type="submit"]');
-    await saved();
-    const first = await settings();
-    assert.equal(first.mode, "smart_approve");
-    assert.equal(first.disable_naming, false);
-    await closed("#goose-provider-setup");
-    await click("#goose-provider-setup > summary");
-    await fill("#goose-default-model", "fixture-next");
-    await click('#goose-defaults-form button[type="submit"]');
-    await wait(async () => (await get("/api/goose/defaults")).model === "fixture-next", "new mock default");
-    await saved();
-    assert.equal((await chat()).model, "fixture");
-    await click("#goose-hints-settings > summary");
-    await fill("#goose-hints", "Fixture hint only");
-    await click('#goose-hints-form button[type="submit"]');
-    await wait(async () => (await settings()).hints === "Fixture hint only", "persisted hints");
-    await saved();
-    await click(settingsClose);
-    await closed("#goose-settings");
-    await click("#open-goose-settings");
-    await settingsReady();
-    assert.deepEqual(await evalPage("[document.querySelector('#goose-mode').value," +
-      "document.querySelector('#goose-default-model').value, document.querySelector('#goose-hints').value]"),
-      ["smart_approve", "fixture-next", "Fixture hint only"]);
-    await click(settingsClose);
-    await closed("#goose-settings");
-  }
-
-
-  async function historyCase() {
-    const text = "History round trip";
-    const original = (await send(text)).session;
-    const row = '#history-list [data-chat="' + original + '"]';
-    const openOriginal = async () => {
-      await click("#open-history");
-      await opened("#history");
-      await click(row);
-      await contains("#saved-messages", text);
-      await check($(row) + ".getAttribute('aria-pressed') === 'true'");
-    };
-
-    // New chat prompts only if a draft would be discarded.
-    await fill("#prompt", "Keep this until Start");
-    await click("#clear-chat");
-    await opened("#new-chat-dialog");
-    await click('#new-chat-dialog button[value="cancel"]');
-    await closed("#new-chat-dialog");
-    await check("document.activeElement.id === 'clear-chat'");
-    assert.equal((await chat()).session, original);
-    assert.equal(await evalPage($("#prompt") + ".value"), "Keep this until Start");
-    await click("#clear-chat");
-    await click('#new-chat-dialog button[value="start"]');
-    await closed("#new-chat-dialog");
-    await wait(async () => {
-      const value = await chat();
-      return value.session && value.session !== original && value.state === "ready" && !value.messages.length;
-    }, "fresh empty session");
-    await check("document.activeElement.id === 'prompt' && !" + $("#prompt") + ".value");
-    await openOriginal();
-    await click("#resume-chat");
-    await closed("#history");
-    await wait(async () => {
-      const value = await chat();
-      return value.session === original && value.state === "ready" && !value.context_reset;
-    }, "resumed original mock session");
-    await contains("#conversation", text);
-    await contains("#conversation", "Fixture answer");
-
-    await openOriginal();
-    const priorTitle = (await detail(original)).title;
-    await click("#rename-saved-chat");
-    await opened("#history-rename");
-    await fill("#history-rename-value", "Discard me");
-    await click("#history-rename-close");
-    await closed("#history-rename");
-    assert.equal((await detail(original)).title, priorTitle);
-    const name = "Renamed local chat";
-    await click("#rename-saved-chat");
-    await opened("#history-rename");
-    assert.equal(await evalPage($("#history-rename-value") + ".value"), priorTitle);
-    await fill("#history-rename-value", name);
-    await click("#history-rename-save");
-    await closed("#history-rename");
-    await contains("#saved-title", name);
-    await contains(row, name);
-    assert.equal((await detail(original)).title, name);
-
-    await click("#export-saved-chat");
-    await opened("#history-transfer");
-    await check($("#history-transfer-confirm") + ".hidden");
-    await click("#history-transfer-close");
-    await closed("#history-transfer");
-    await check($("#history") + ".open && !" + $("#history-detail") + ".hidden");
-    await click("#export-saved-chat");
-    await opened("#history-transfer");
-    await select("#history-export-format", "markdown");
-    await click("#history-transfer-review");
-    await contains("#history-transfer-preview", name);
-    await contains("#history-transfer-preview", text);
-    await contains("#history-transfer-confirm", "Save file");
-    await click("#history-transfer-confirm");
-    await closed("#history-transfer");
-    const file = join(downloads, "brilliance-transcript.md");
-    const body = await wait(() => readFile(file, "utf8").catch(() => ""), "completed Markdown download");
-    for (const expected of ["# " + name, text, "Fixture answer"]) assert(body.includes(expected), expected);
-
-    // Import that very download. Only the imported copy should require a provider.
-    const ids = new Set((await history()).map(item => item.id));
-    await choose("#history-transfer-actions button", "history-import-file", file);
-    await opened("#history-transfer");
-    await contains("#history-transfer-title", "Import transcript");
-    await click("#history-transfer-review");
-    await contains("#history-transfer-preview", text);
-    await contains("#history-transfer-confirm", "Import chat");
-    await click("#history-transfer-confirm");
-    await closed("#history-transfer");
-    await check("!" + $("#history-choose-provider") + ".hidden");
-    const selected = await evalPage($('#history-list [aria-pressed="true"]') + ".dataset.chat");
-    assert(!ids.has(selected));
-    const imported = await detail(selected);
-    assert.equal(imported.needs_provider, true);
-    assert.equal(imported.resumable, false);
-    assert.equal(imported.title, name);
-    assert.equal(imported.messages[0].text, text);
-    await click("#history-choose-provider");
-    await closed("#history");
-    await settingsReady();
-    await opened("#goose-provider-setup");
-    await click(settingsClose);
-    await closed("#goose-settings");
-    assert.equal((await chat()).session, original);
-    assert.equal((await detail(selected)).needs_provider, true);
-  }
-
-  async function conversationCase() {
-    const first = "Retain this turn";
-    const second = "Leave this on the source";
-    await send(first);
-    const source = (await send(second)).session;
-    const existing = new Set((await history()).map(item => item.id));
-    const inspect = async () => {
-      await click('#conversation .message.goose button[aria-label="Fork through this reply"]');
-      await opened("#conversation-review");
-      await contains("#conversation-review-prefix", first);
-      await contains("#conversation-review-prefix", "Fixture answer");
-      assert.equal(await evalPage($("#conversation-review-prefix") + ".children.length"), 2);
-      await contains("#conversation-confirm", "Create fork");
-    };
-    await inspect();
-    await click("#conversation-review-close");
-    await closed("#conversation-review");
-    assert.deepEqual(new Set((await history()).map(item => item.id)), existing);
-    await inspect();
-    await click("#conversation-confirm");
-    await contains("#conversation-review-status", "verified fork is saved in History");
-    await contains("#conversation-result", "Open fork");
-    const branches = (await history()).filter(item => !existing.has(item.id));
-    assert.equal(branches.length, 1);
-    const fork = await detail(branches[0].id);
-    assert.equal(fork.resumable, true);
-    assert.deepEqual(fork.messages.map(row => row.text), [first, "Fixture answer"]);
-    assert.deepEqual((await detail(source)).messages.map(row => row.text),
-      [first, "Fixture answer", second, "Fixture answer"]);
-    await click("#conversation-review-close");
-    await closed("#conversation-review");
-    assert.equal((await chat()).session, source);
-  }
-
-  async function recipesCase() {
-    await click('nav a[href="#recipes"]');
-    await check("!" + $("#recipes") + ".hidden");
-    await click("#recipes-import");
-    await opened("#recipes-import-dialog");
-    assert.equal(await evalPage($("#recipe-import-format") + ".value"), "yaml");
-    // Exact YAML specimen understood by the archive's Recipes ACP fixture.
-    await fill("#recipe-import-content", "title: Imported YAML\ndescription: Fixture document\ninstructions: Sort the list.\n");
-    await click('#recipe-import-form button[type="submit"]');
-    await closed("#recipes-import-dialog");
-    await opened("#recipes-editor");
-    await contains("#recipe-editor-title", "Review imported recipe");
-    assert.equal(await evalPage($("#recipe-title") + ".value"), "Imported YAML");
-    await opened("#recipe-extras");
-    await click("#recipes-editor [data-close]");
-    await closed("#recipes-editor");
-    assert.deepEqual((await get("/api/goose/recipes")).recipes, []);
-    await click("#recipes-new");
-    await opened("#recipes-editor");
-    await contains("#recipe-editor-title", "New recipe");
-    await closed("#recipe-extras");
-    for (const field of ["#recipe-title", "#recipe-description", "#recipe-instructions"]) {
-      assert.equal(await evalPage($(field) + ".value"), "", field);
+  // Only observed servers can fall back to another resident chat model.
+  assert.deepEqual(await inPage(() => {
+    function status(observe) {
+      const detail = { ready: true, observe, stage: "ready", active: { model: "generator", chat_model: "" },
+        chat_models: ["tiny"], attachment_models: { tiny: ["image"] } };
+      document.dispatchEvent(new CustomEvent("brilliance:status", { detail }));
+      return document.querySelector("#attach-files").hidden;
     }
-    await click("#recipes-editor [data-close]");
-    await closed("#recipes-editor");
-  }
+    return [status(false), status(true)];
+  }), [true, false]);
 
-  await check("document.readyState === 'complete' && document.querySelector('#prompt')?.disabled === false && " +
-    "!document.querySelector('#clear-chat').disabled && !!document.querySelector('.sandbox-model-button')",
-    "ready mock Sandbox");
-  const cases = { workspace: workspaceCase, composer: composerCase, settings: settingsCase,
-    history: historyCase, conversation: conversationCase, recipes: recipesCase };
-  await check($("#workspace-summary") + ".title === " + JSON.stringify(workspace), "initial session rendered");
-  await cases[scenario]();
+  // Paste and drop both go through the same local image validator.
+  async function attach(kind, type, truncated = false) {
+    await inPage((kind, type, truncated) => {
+      const data = new DataTransfer();
+      const bytes = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="),
+        ch => ch.charCodeAt(0));
+      data.items.add(new File([truncated ? bytes.slice(0, 8) : bytes], "test.png", { type }));
+      const event = kind === "paste" ? new ClipboardEvent(kind, { clipboardData: data }) :
+        new DragEvent(kind, { dataTransfer: data });
+      document.querySelector("#chat-form").dispatchEvent(event);
+    }, kind, type, truncated);
+  }
+  await attach("drop", "text/plain");
+  await contains("#attachment-status", "PNG");
+  assert(await evalPage($("#attachment-previews") + ".hidden"));
+  await attach("paste", "image/png");
+  await check('document.querySelector("#attachment-previews img")?.alt === "test.png"');
+  await click("#attachment-previews button");
+  assert(await evalPage($("#attachment-previews") + ".hidden"));
+  await fill("#prompt", "Describe this");
+  await attach("drop", "image/png", true);
+  await click("#send");
+  await contains("#chat-error", "Could not decode test.png");
+  assert.equal(await evalPage($("#prompt") + ".value"), "Describe this");
+  assert.equal((await chat()).messages.length, 0);
+  await click("#attachment-previews button");
+  await attach("drop", "image/png");
+  await click("#send");
+  await contains('#conversation [data-role="assistant"]', "Local <b>answer</b>");
+  assert.equal(await evalPage("document.querySelector('#conversation b') !== null"), false);
+  assert.deepEqual((await chat()).messages.map(message => message.role), ["user", "assistant"]);
+  assert(await evalPage($("#attachment-previews") + ".hidden"));
+  assert.equal(await evalPage("document.querySelector('#conversation [data-role=\"user\"] .attachment-badge')?.textContent"), "1 image");
+  assert.equal(await evalPage("document.querySelector('#chat-title small')?.textContent"), "µPi · generator");
+  assert.equal(await evalPage("document.querySelector('#conversation [data-role=\"assistant\"] header strong')?.textContent"), "µPi · generator");
+  assert.equal(await evalPage("document.querySelector('#composer-hint')?.textContent"), "Enter to send · Shift+Enter for new line");
+  assert(await evalPage($("#chat-mode") + ".disabled"));
+  await fill("#prompt", "Keep this draft");
+  await click("#cancel-chat");
+  await check("!" + $("#chat-mode") + ".disabled");
+  assert.equal((await chat()).running, false);
+  assert.equal(await evalPage($("#prompt") + ".value"), "Keep this draft");
+  assert.equal(await evalPage($("#conversation") + '.getAttribute("aria-live")'), "polite");
+
+  await click("#clear-chat");
+  await opened("#new-chat-dialog");
+  await click('#new-chat-dialog button[value="cancel"]');
+  await closed("#new-chat-dialog");
+  assert.equal((await chat()).messages.length, 2);
+  await click("#clear-chat");
+  await click('#new-chat-dialog button[value="start"]');
+  await check($("#conversation") + ".childElementCount === 0", "reset");
+  assert.deepEqual(await chat(), { messages: [], running: false, error: "" });
+  assert.equal(await evalPage($("#prompt") + ".value"), "");
+
+  await fill("#prompt", "Format this");
+  await click("#send");
+  await contains('#conversation [data-role="assistant"] .chat-body', "**Bold**");
+  await click("#cancel-chat");
+  await check("!" + $("#chat-mode") + ".disabled");
+  await contains('#conversation [data-role="assistant"] .chat-body strong', "Bold");
+  await contains('#conversation [data-role="assistant"] em', "italic");
+  await contains('#conversation [data-role="assistant"] pre code', "print(1)");
+  await contains('#conversation [data-role="assistant"] blockquote', "quoted");
+  await contains('#conversation [data-role="assistant"] table', "1");
+  assert.equal(await evalPage("document.querySelector('#conversation [data-role=\"assistant\"] hr') !== null"), true);
+  assert.equal(await evalPage("document.querySelectorAll('#conversation a[href]').length"), 0);
+  assert.equal(await evalPage("document.querySelector('#conversation [data-role=\"assistant\"] b') !== null"), false);
+  assert.equal(await evalPage("document.querySelector('#conversation [data-role=\"assistant\"] header button')?.textContent"), "Copy");
+  await click('#conversation [data-role="assistant"] header button');
+
+  await select("#chat-mode", "agent");
+  assert.equal(await evalPage($("#scope-warning") + ".hidden"), false);
+  assert(await evalPage($("#scope-warning") + '.textContent.includes("Agent mode")'));
+  await fill("#prompt", "Summarize this folder");
+  assert(await evalPage($("#send") + ".disabled"));
+  await inPage(ws => {
+    const input = document.querySelector("#workspace-path");
+    const data = new DataTransfer();
+    data.setData("text/plain", '"' + ws + '"');
+    input.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  }, workspace);
+  assert.equal(await evalPage($("#workspace-path") + ".value"), workspace);
+  await click("#send");
+  await opened("#new-chat-dialog");
+  assert.equal(await evalPage("document.querySelector('#new-chat-dialog button[value=\"start\"]')?.textContent"),
+    "Send in Agent mode with a new Working folder");
+  await click('#new-chat-dialog button[value="cancel"]');
+  await closed("#new-chat-dialog");
+  assert.equal(await evalPage($("#prompt") + ".value"), "Summarize this folder");
+  assert.deepEqual((await chat()).messages.map(m => m.role), ["user", "assistant"]);
+  await click("#send");
+  await opened("#new-chat-dialog");
+  await click('#new-chat-dialog button[value="start"]');
+  await closed("#new-chat-dialog");
+  await contains('#conversation [data-role="user"]', "Summarize this folder");
+  assert.equal(await evalPage($("#conversation") + '.getAttribute("aria-live")'), "off");
+  assert(await evalPage($("#chat-state") + '.textContent.includes("µPi is replying")'));
+  await click("#cancel-chat");
+  await check("!" + $("#chat-mode") + ".disabled");
+  assert.equal(await evalPage($("#conversation") + '.getAttribute("aria-live")'), "polite");
+  await wait(async () => (await get("/api/preferences")).workspaces.selected === workspace,
+    "workspace preference");
+  // A reload of a populated conversation must keep the scope confirmation guard.
+  await page.send("Page.reload", { ignoreCache: false });
+  await check('document.readyState === "complete" && !document.querySelector("#chat").hidden && ' +
+    'document.querySelector("#conversation article") !== null', "reloaded chat");
+  await select("#chat-mode", "chat");
+  assert.equal(await evalPage($("#scope-warning") + ".hidden"), false);
+  assert(await evalPage($("#scope-warning") + '.textContent.includes("Chat mode")'));
   console.log("COMPLETE", scenario);
 } catch (error) {
   if (page) {

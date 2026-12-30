@@ -140,7 +140,10 @@ def test_scoop_manifest(tmp):
     sm = load("scoop_manifest", "scoop_manifest.py")
     assets = os.path.join(tmp, "assets")
     os.makedirs(assets)
-    name = "Brilliance-2026.12.13-abcdef1-win64.zip"
+    name = "Brilliance-2026.12.13-abcdef1-win64-full.zip"
+    for suffix in ("", "-server"):
+        with open(os.path.join(assets, name.replace("-full.zip", suffix + ".zip")), "wb") as fh:
+            fh.write(b"other asset")
     with open(os.path.join(assets, name), "wb") as fh:
         fh.write(b"zip")
     digest = hashlib.sha256(b"zip").hexdigest()
@@ -154,6 +157,8 @@ def test_scoop_manifest(tmp):
     m = rx.search(url)
     check("scoop checkver reads version 2026.12.13 from the download URL",
           bool(m) and m.group("version") == "2026.12.13" and m.group("sha") == "abcdef1")
+    check("scoop checkver skips the bootstrap and Server",
+          all(not rx.search(url.replace("-full.zip", suffix + ".zip")) for suffix in ("", "-server")))
 
 
 def run_sv(*args):
@@ -168,7 +173,7 @@ def run_sv(*args):
 
 def test_set_version(tmp):
     root = os.path.join(tmp, "tree")
-    for rel in (sv.CMAKE, "README.md", "win/PREVIEW.md"):
+    for rel in (sv.CMAKE, "HISTORY.md", "README.md", "win/PREVIEW.md"):
         os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
         shutil.copyfile(os.path.join(ROOT, rel), os.path.join(root, rel))
     cmake = os.path.join(root, sv.CMAKE)
@@ -199,13 +204,21 @@ def test_set_version(tmp):
 
     # --check: the docs must name the version.
     rc, out = run_sv("--root", root, "--check")
-    check("--check fails while README and PREVIEW name another version", rc == 1 and "DIFF" in out)
-    for rel, old, new in (("README.md", r"^## What's new in \S+", "## What's new in 2031.02.03"),
-                          ("README.md", r"^This guide covers Brilliance \S+?\.(?=\s|$)", "This guide covers Brilliance 2031.02.03."),
+    check("--check detects all three stale documents", rc == 1 and out.count("DIFF") == 3, out)
+    for rel, old, new in (("README.md", r"^This guide covers Brilliance \S+?\.(?=\s|$)", "This guide covers Brilliance 2031.02.03."),
                           ("win/PREVIEW.md", r"^# Brilliance \S+ for Windows", "# Brilliance 2031.02.03 for Windows")):
         p = os.path.join(root, rel)
         text = open(p, encoding="utf-8", newline="").read()
         open(p, "w", encoding="utf-8", newline="").write(re.sub(old, new, text, count=1, flags=re.M))
+    history = os.path.join(root, "HISTORY.md")
+    with open(history, "a", encoding="utf-8", newline="\n") as f:
+        f.write("\n## What's new in 2031.02.03\n")
+    rc, out = run_sv("--root", root, "--check")
+    check("a later matching heading cannot hide a stale first HISTORY entry",
+          rc == 1 and out.count("DIFF") == 1 and "(HISTORY.md)" in out, out)
+    text = sv.read(root, "HISTORY.md")
+    with open(history, "w", encoding="utf-8", newline="") as f:
+        f.write(re.sub(r"^## What's new in \S+", "## What's new in 2031.02.03", text, count=1, flags=re.M))
     rc, out = run_sv("--root", root, "--check")
     check("--check passes once the docs agree", rc == 0 and out.count("ok ") >= 3)
     rc, out = run_sv("--root", root, "--check", "--today", "--date", "2031-02-04")

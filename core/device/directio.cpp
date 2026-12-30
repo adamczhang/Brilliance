@@ -24,11 +24,13 @@ constexpr int64_t kBounceBytes = 1 << 20;
 
 int64_t align_down(int64_t v, int64_t a) { return v / a * a; }
 
-void note_read_progress(uint64_t bytes) {
-    dio_progress.fetch_add(bytes, std::memory_order_relaxed);
-    const int owner = rad::engine_owner();
-    if (owner > 0)
-        dio_progress_owner[(unsigned)owner % kDioOwnerSlots].fetch_add(bytes, std::memory_order_relaxed);
+void credit_progress(int64_t bytes) {
+    if (bytes <= 0) return;
+    dio_progress.fetch_add((uint64_t)bytes, std::memory_order_relaxed);
+    const int o = rad::engine_owner();
+    if (o > 0)
+        dio_progress_owner[(unsigned)o % kDioOwnerSlots].fetch_add((uint64_t)bytes,
+                                                                   std::memory_order_relaxed);
 }
 
 #if defined(_WIN32)
@@ -45,7 +47,7 @@ static int64_t pread_block(const os::File& f, void* dst, int64_t bytes, int64_t 
 }
 int pread_exact(const os::File& f, void* dst, int64_t bytes, int64_t off) {
     if (f.read_exact(dst, bytes, off) != 0) return RAD_E_IO;
-    note_read_progress((uint64_t)bytes);
+    credit_progress(bytes);
     return RAD_OK;
 }
 int pwrite_exact(const os::File& f, const void* src, int64_t bytes, int64_t off) {
@@ -71,7 +73,7 @@ int64_t pread_some(int fd, void* dst, int64_t bytes, int64_t off) {
 /* One pread of an aligned extent, retried only for EINTR. A short transfer is returned as-is:
  * the caller knows how many bytes it actually needs, and a second pread from an unaligned offset
  * past EOF would be rejected by O_DIRECT. */
-static int64_t pread_block(int fd, void* dst, int64_t bytes, int64_t off) {
+int64_t pread_block(int fd, void* dst, int64_t bytes, int64_t off) {
     for (;;) {
         const ssize_t r = ::pread(fd, dst, (size_t)bytes, (off_t)off);
         if (r < 0 && errno == EINTR) continue;
@@ -85,7 +87,7 @@ int pread_exact(int fd, void* dst, int64_t bytes, int64_t off) {
     const int64_t got = pread_some(fd, dst, bytes, off);
     if (got < 0) return (int)got;
     if (got != bytes) return RAD_E_IO;
-    note_read_progress((uint64_t)bytes);
+    credit_progress(bytes);
     return RAD_OK;
 }
 
@@ -377,6 +379,7 @@ int DirectFile::read_at(void* dst, int64_t off, int64_t bytes) {
         if (got < 0) return (int)got;
         /* A short read is fine only if it still covers the requested slice. */
         if (got < e - base) return RAD_E_IO;
+        credit_progress(got);
         std::memcpy((uint8_t*)dst + (s - off), bounce_ + (s - base), (size_t)(e - s));
     }
     return RAD_OK;
@@ -387,12 +390,22 @@ int DirectFile::read_covering(void* dst, int64_t off, int64_t bytes, int64_t nee
     if (!dst || off < 0 || bytes < 0 || need < 0 || need > bytes) return RAD_E_INVAL;
     const int64_t A = alignment();
     if (off > INT64_MAX - A || bytes > INT64_MAX - off - A) return RAD_E_INVAL;
+    if (need == 0) return RAD_OK;
     const bool aligned = (off % A) == 0 && (bytes % A) == 0 &&
                          ((uintptr_t)dst % (uintptr_t)A) == 0;
     if (!aligned) return read_at(dst, off, need);
-    const int64_t got = pread_block(io(), dst, bytes, off);   /* Brilliance: io(), the handle on Windows */
-    if (got < 0) return (int)got;
-    return got >= need ? RAD_OK : RAD_E_IO;
+    int64_t done = 0;
+    while (done < need) {
+        const int64_t got = pread_block(io(), (uint8_t*)dst + done, bytes - done, off + done);
+        if (got < 0) return (int)got;
+        if (got == 0) break;
+        done += got;
+        credit_progress(got);
+        /* O_DIRECT only returns a non-block-aligned count at EOF; a follow-up pread at an
+         * unaligned offset would be rejected with EINVAL. */
+        if (direct_ && (done % A) != 0) break;
+    }
+    return done >= need ? RAD_OK : RAD_E_IO;
 }
 
 /* ------------------------------------------------------------------ write */

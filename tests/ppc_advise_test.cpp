@@ -168,10 +168,26 @@ TEST(advise_ernie_ppc_profile) {
     bool saw_job = false, saw_not_planned = false;
     for (const std::string& l : o.lines) {
         if (has(l, "the job pins 64.00 GiB of the 100.00 GiB job limit")) saw_job = true;
-        if (has(l, "not planned (refused before the planner)")) saw_not_planned = true;
+        if (has(l, "no completed placement figures")) saw_not_planned = true;
     }
     CHECK(saw_job);
     CHECK(saw_not_planned);
+}
+
+TEST(advise_refusal_during_placement_keeps_reason_and_omits_incomplete_figures) {
+    AdviseIn in = red("p.yaml");
+    in.have_one = true;
+    in.one.refusal = "expert placement failed";
+    in.one.ranks.emplace_back();
+    in.one.ranks.back().rank = 1;
+    bool saw_failure = false, saw_rank = false;
+    for (const auto& line : advise_profile(in).lines) {
+        if (has(line, "expert placement failed")) saw_failure = true;
+        if (has(line, "rank 1: no completed placement figures")) saw_rank = true;
+        CHECK(!has(line, "rank 1: experts VRAM"));
+    }
+    CHECK(saw_failure);
+    CHECK(saw_rank);
 }
 
 /* A PPC plan that still leaves experts in the RAM store: PPC, with a larger pool suggested. */
@@ -253,7 +269,7 @@ TEST(advise_compare_staging_and_file_reads) {
 /* A suggested pool past the job limit: not process per card. */
 TEST(advise_suggestion_past_the_limit) {
     AdviseIn in = red("big.yaml");
-    CHECK(has(advise_profile(in).lines.front(), "assuming only the chosen cards are visible, as serve.ps1 and the supervisor arrange"));
+    CHECK(has(advise_profile(in).lines.front(), "assuming only the chosen cards are visible, as the launcher and the supervisor arrange"));
     in.job_limit = 40 * G;
     in.have_one = true;
     in.one = ernie_one();

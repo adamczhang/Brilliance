@@ -50,6 +50,60 @@ models:
     ngram-placement: disk
     # memory: from the profile
     gpu-headroom-mib: 160
+  flashnext-1card-disk:              # profiles/flashnext-1card-disk.yaml (its model: qwen3.8-next-flash), 1 card
+    model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
+    tp: 1
+    max-num-seqs: 4
+    max-model-len: 200000
+    placement: expert_tiered
+    host-pool-mib: 16384
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    kv-cache-dtype: i8
+    prefix-cache-mib: 1024
+    num-speculative-tokens: 3
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 4096
+    ngram-placement: disk
+    # memory: from the profile
+    gpu-headroom-mib: 160
+  flashnext-1card-stream:              # profiles/flashnext-1card-stream.yaml (its model: qwen3.8-next-flash), 1 card
+    model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
+    tp: 1
+    max-num-seqs: 4
+    max-model-len: 200000
+    placement: expert_tiered
+    host-pool-mib: 16384
+    weights-disk-tier: true
+    expert-ram-mib: 32768
+    kv-cache-dtype: i8
+    prefix-cache-mib: 1024
+    num-speculative-tokens: 3
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 4096
+    ngram-placement: disk
+    # memory: from the profile
+    gpu-headroom-mib: 160
+  flashnext-1card-stream-fixed:              # profiles/flashnext-1card-stream-fixed.yaml (its model: qwen3.8-next-flash), 1 card
+    model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
+    tp: 1
+    max-num-seqs: 4
+    max-model-len: 200000
+    placement: expert_tiered
+    host-pool-mib: 16384
+    weights-disk-tier: true
+    expert-ram-mib: 32768
+    deterministic: true
+    kv-cache-dtype: i8
+    prefix-cache-mib: 1024
+    num-speculative-tokens: 3
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 4096
+    ngram-placement: disk
+    # memory: from the profile
+    gpu-headroom-mib: 160
   flux3-klein-1card:              # profiles/flux3-klein-1card.yaml (its model: flux-3-klein), 1 card
     model: D:/models/hf/StillDeadcode/radiance-flux-3-klein-iq8r/flux-3-klein-iq8r.rad
     tp: 1
@@ -97,9 +151,105 @@ models:
     chat-template-kwargs: {"reasoning_effort": "none"}
     # memory: from the profile
     gpu-memory-mib: 14336
+  inkling2-mini-iqr-v4-1card-16g-disk:              # profiles/inkling2-mini-iqr-v4-1card-16g-disk.yaml (its model: inkling2-mini), 1 card
+    model: D:/models/hf/StillDeadcode/inkling-2-mini-iq4r-v4/inkling-2-mini-iq4r-v4.rad
+    tp: 1
+    max-num-seqs: 2
+    placement: expert_tiered
+    host-pool-mib: 2048
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    max-model-len: 32768
+    kv-cache-dtype: i8
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    draft-hybrid: off
+    checkpoint-draft-window: true
+    chat-template-kwargs: {"reasoning_effort": "none"}
+    # memory: from the profile
+    gpu-memory-mib: 14336
+  inkling2-mini-iqr-v4-1card-16g-disk-fixed:              # profiles/inkling2-mini-iqr-v4-1card-16g-disk-fixed.yaml (its model: inkling2-mini), 1 card
+    model: D:/models/hf/StillDeadcode/inkling-2-mini-iq4r-v4/inkling-2-mini-iq4r-v4.rad
+    tp: 1
+    max-num-seqs: 2
+    placement: expert_tiered
+    host-pool-mib: 2048
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: true
+    max-model-len: 32768
+    kv-cache-dtype: i8
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    draft-hybrid: off
+    checkpoint-draft-window: true
+    chat-template-kwargs: {"reasoning_effort": "none"}
+    # memory: from the profile
+    gpu-memory-mib: 14336
+  inkling2-mini-iqr-v4-1card-16g-pinned-fixed:              # profiles/inkling2-mini-iqr-v4-1card-16g-pinned-fixed.yaml (its model: inkling2-mini), 1 card
+    model: D:/models/hf/StillDeadcode/inkling-2-mini-iq4r-v4/inkling-2-mini-iq4r-v4.rad
+    tp: 1
+    max-num-seqs: 2
+    placement: expert_tiered
+    host-pool-mib: 6144
+    weights-disk-tier: false
+    expert-ram-mib: 0
+    deterministic: true
+    max-model-len: 32768
+    kv-cache-dtype: i8
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    draft-hybrid: off
+    checkpoint-draft-window: true
+    chat-template-kwargs: {"reasoning_effort": "none"}
+    # memory: from the profile
+    gpu-memory-mib: 14336
+  inkling2-mini-iqr-v4-1card-16g-stream:              # profiles/inkling2-mini-iqr-v4-1card-16g-stream.yaml (its model: inkling2-mini), 1 card
+    model: D:/models/hf/StillDeadcode/inkling-2-mini-iq4r-v4/inkling-2-mini-iq4r-v4.rad
+    tp: 1
+    max-num-seqs: 2
+    placement: expert_tiered
+    host-pool-mib: 2048
+    weights-disk-tier: true
+    expert-ram-mib: 6144
+    max-model-len: 32768
+    kv-cache-dtype: i8
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    draft-hybrid: off
+    checkpoint-draft-window: true
+    chat-template-kwargs: {"reasoning_effort": "none"}
+    # memory: from the profile
+    gpu-memory-mib: 14336
+  inkling2-mini-iqr-v4-1card-16g-stream-fixed:              # profiles/inkling2-mini-iqr-v4-1card-16g-stream-fixed.yaml (its model: inkling2-mini), 1 card
+    model: D:/models/hf/StillDeadcode/inkling-2-mini-iq4r-v4/inkling-2-mini-iq4r-v4.rad
+    tp: 1
+    max-num-seqs: 2
+    placement: expert_tiered
+    host-pool-mib: 2048
+    weights-disk-tier: true
+    expert-ram-mib: 6144
+    deterministic: true
+    max-model-len: 32768
+    kv-cache-dtype: i8
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    draft-hybrid: off
+    checkpoint-draft-window: true
+    chat-template-kwargs: {"reasoning_effort": "none"}
+    # memory: from the profile
+    gpu-memory-mib: 14336
   krea2-turbo-1card:              # profiles/krea2-turbo-1card.yaml (its model: krea-2), 1 card
     model: D:/models/hf/StillDeadcode/krea-2-turbo-radiance-iq8r/krea-2-turbo-iq8r.rad
     tp: 1
+  llama-3.1-nemotron-safety-guard-8b-v3-1card:              # profiles/llama-3.1-nemotron-safety-guard-8b-v3-1card.yaml (its model: guard), 1 card
+    model: D:/models/hf/nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3
+    tp: 1
+    max-num-seqs: 1
+    max-model-len: 8192
   ltx-2.5-1card:              # profiles/ltx-2.5-1card.yaml (its model: ltx-2.5), 1 card
     model: D:/models/hf/StillDeadcode/radiance-ltx-2.5-distilled-iq8r/ltx-2.5-distilled-iq8r.rad
     tp: 1
@@ -119,6 +269,23 @@ models:
     tp: 1
     max-num-seqs: 4
     max-model-len: 32768
+  muse-glimmer-1.5-30b-qad-iq4r-1card:              # profiles/muse-glimmer-1.5-30b-qad-iq4r-1card.yaml (its model: muse-glimmer-1.5), 1 card
+    model: D:/models/hf/magiccodingman/Muse-Glimmer-1.5-30B-INT4-QAD-IQR-V4/Muse-Glimmer-1.5-30B-INT4-QAD-IQ4R-V4-DFlash2-Vision.rad
+    tp: 1
+    max-num-seqs: 1
+    max-model-len: 32768
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: 7
+    prefix-cache-mib: 4096
+    checkpoint-slots: 8
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64
+    reasoning-effort: high
+    reasoning-effort-map: max=xhigh
+    default-max-tokens: 16384
+    max-tokens-cap: 16384
   muse-glimmer-1.5-30b-u5-1card:              # profiles/muse-glimmer-1.5-30b-u5-1card.yaml (its model: muse-glimmer-1.5), 1 card
     model: D:/models/hf/Tangenius/Muse-Glimmer-1.5-30B-U5-DFlash2-Radiance/muse15-u5.rad
     tp: 1
@@ -137,6 +304,34 @@ models:
     reasoning-effort-map: max=xhigh
     default-max-tokens: 16384
     max-tokens-cap: 16384
+  nemotron-3.5-bolt-e4b-exl3-6.0bpw-1card:              # profiles/nemotron-3.5-bolt-e4b-exl3-6.0bpw-1card.yaml (its model: nemotron-3.5-bolt-e4b-exl3-6.0bpw), 1 card
+    model: D:/models/hf/keptn/nemotron-3.5-bolt-e4b-exl3/nemotron-3.5-bolt-e4b-exl3-6.0bpw.rad
+    tp: 1
+    max-model-len: 65536
+    max-num-seqs: 4
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 7
+    draft-window: fixed
+    mm-max-patches: 2520
+    vision-tower-placement: ram
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64
+    chat-template-kwargs: {"enable_thinking": false}
+  nemotron-3.5-embed-1b-bf16-1card:              # profiles/nemotron-3.5-embed-1b-bf16-1card.yaml (its model: nemotron-3.5-embed-1b-bf16), 1 card
+    model: D:/models/hf/nuvoid/radiance-nemotron-3.5-embed-1b-bf16/nemotron-3.5-embed-1b-bf16.rad
+    tp: 1
+    max-model-len: 8192
+    max-num-seqs: 4
+    max-num-batched-tokens: 8192
+    num-speculative-tokens: 0
+  nemotron-3.5-embed-8b-ktq-v1-m488-1card:              # profiles/nemotron-3.5-embed-8b-ktq-v1-m488-1card.yaml (its model: nemotron-3.5-embed-8b-ktq-v1-m488), 1 card
+    model: D:/models/hf/ktquant/nemotron-3.5-embed-8b-ktq/nemotron-3.5-embed-8b-ktq-v1-m488.rad
+    tp: 1
+    max-model-len: 8192
+    max-num-seqs: 4
+    max-num-batched-tokens: 8192
+    num-speculative-tokens: 0
   nemotron-bolt-e4b-a4-1card:              # profiles/nemotron-bolt-e4b-a4-1card.yaml (its model: nemotron-3.5-bolt-e4b-a4), 1 card
     model: D:/models/hf/keptn/nemotron-3.5-bolt-e4b-a4/nemotron-3.5-bolt-e4b-a4.rad
     tp: 1
@@ -254,6 +449,112 @@ models:
     presence-penalty: 1.5
     # memory: from the profile
     gpu-memory-mib: 14336
+  ornith-1.5-35b-1card-16g-disk:              # profiles/ornith-1.5-35b-1card-16g-disk.yaml (its model: ornith-1.5-35b-a3b), 1 card
+    model: D:/models/hf/keptn/ornith-1.5-35b-a3b-w4a8/ornith-1.5-35b-a3b-w4a8.rad
+    tp: 1
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    placement: expert_tiered
+    checkpoint-slots: 4
+    max-model-len: 65536
+    max-num-seqs: 2
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: 3
+    draft-window: fixed
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    presence-penalty: 1.5
+    # memory: from the profile
+    gpu-memory-mib: 14336
+  ornith-1.5-35b-1card-16g-disk-fixed:              # profiles/ornith-1.5-35b-1card-16g-disk-fixed.yaml (its model: ornith-1.5-35b-a3b), 1 card
+    model: D:/models/hf/keptn/ornith-1.5-35b-a3b-w4a8/ornith-1.5-35b-a3b-w4a8.rad
+    tp: 1
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: true
+    placement: expert_tiered
+    checkpoint-slots: 4
+    max-model-len: 65536
+    max-num-seqs: 2
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: 3
+    draft-window: fixed
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    presence-penalty: 1.5
+    # memory: from the profile
+    gpu-memory-mib: 14336
+  ornith-1.5-35b-1card-16g-pinned-fixed:              # profiles/ornith-1.5-35b-1card-16g-pinned-fixed.yaml (its model: ornith-1.5-35b-a3b), 1 card
+    model: D:/models/hf/keptn/ornith-1.5-35b-a3b-w4a8/ornith-1.5-35b-a3b-w4a8.rad
+    tp: 1
+    host-pool-mib: 9728
+    weights-disk-tier: false
+    expert-ram-mib: 0
+    deterministic: true
+    placement: expert_tiered
+    checkpoint-slots: 4
+    max-model-len: 65536
+    max-num-seqs: 2
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: 3
+    draft-window: fixed
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    presence-penalty: 1.5
+    # memory: from the profile
+    gpu-memory-mib: 14336
+  ornith-1.5-35b-1card-16g-stream:              # profiles/ornith-1.5-35b-1card-16g-stream.yaml (its model: ornith-1.5-35b-a3b), 1 card
+    model: D:/models/hf/keptn/ornith-1.5-35b-a3b-w4a8/ornith-1.5-35b-a3b-w4a8.rad
+    tp: 1
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 8192
+    placement: expert_tiered
+    checkpoint-slots: 4
+    max-model-len: 65536
+    max-num-seqs: 2
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: 3
+    draft-window: fixed
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    presence-penalty: 1.5
+    # memory: from the profile
+    gpu-memory-mib: 14336
+  ornith-1.5-35b-1card-16g-stream-fixed:              # profiles/ornith-1.5-35b-1card-16g-stream-fixed.yaml (its model: ornith-1.5-35b-a3b), 1 card
+    model: D:/models/hf/keptn/ornith-1.5-35b-a3b-w4a8/ornith-1.5-35b-a3b-w4a8.rad
+    tp: 1
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 8192
+    deterministic: true
+    placement: expert_tiered
+    checkpoint-slots: 4
+    max-model-len: 65536
+    max-num-seqs: 2
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: 3
+    draft-window: fixed
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    presence-penalty: 1.5
+    # memory: from the profile
+    gpu-memory-mib: 14336
   ornith-1.5-35b-1card-depth3:              # profiles/ornith-1.5-35b-1card-depth3.yaml (its model: ornith-1.5-35b-a3b), 1 card
     model: D:/models/hf/keptn/ornith-1.5-35b-a3b-w4a8/ornith-1.5-35b-a3b-w4a8.rad
     tp: 1
@@ -304,6 +605,11 @@ models:
     model: D:/models/hf/StillDeadcode/radiance-qwen-image-2.1-iq8r/qwen-image-2.1-iq8r.rad
     tp: 1
     max-model-len: 8192
+  qwen2.5-0.5b-instruct-1card:              # profiles/qwen2.5-0.5b-instruct-1card.yaml (its model: q25), 1 card
+    model: D:/models/hf/Qwen/Qwen2.5-0.5B-Instruct
+    tp: 1
+    max-num-seqs: 1
+    max-model-len: 8192
   qwen27-iq8r-1card:              # profiles/qwen27-iq8r-1card.yaml (its model: qwen3.8-27b), 1 card
     model: D:/models/hf/StillDeadcode/qwen3.8-27b-iqr-v4/qwen3.8-27b-iq8r-v4.rad
     tp: 1
@@ -335,6 +641,254 @@ models:
     checkpoint-draft-window: true
     vision-tower-placement: ram
     ngram-placement: disk
+    # Read the 19.07 GiB table into reclaimable file cache at startup to avoid stalls on first use.
+    # Skip the read unless available host RAM covers the table and the 6 GiB floor.
+    ngram-warm: true
+    # memory: from the profile
+    gpu-memory-mib: 14336
+  qwen4-35b-1card-16g-brad:              # profiles/qwen4-35b-1card-16g-brad.yaml (its model: qwen4-35b-a3b), 1 card
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 2
+    max-model-len: 65536
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 12288
+    prefix-cache-mib: 0
+    checkpoint-slots: 4
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    vision-tower-placement: ram
+    ngram-placement: disk
+    # memory: from the profile
+    gpu-memory-mib: 15360
+  qwen4-35b-1card-16g-brad-disk:              # profiles/qwen4-35b-1card-16g-brad-disk.yaml (its model: qwen4-35b-a3b), 1 card
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 2
+    max-model-len: 65536
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    prefix-cache-mib: 0
+    checkpoint-slots: 4
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    vision-tower-placement: ram
+    ngram-placement: disk
+    # memory: from the profile
+    gpu-memory-mib: 15360
+  qwen4-35b-1card-16g-brad-disk-fixed:              # profiles/qwen4-35b-1card-16g-brad-disk-fixed.yaml (its model: qwen4-35b-a3b), 1 card
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 2
+    max-model-len: 65536
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: true
+    prefix-cache-mib: 0
+    checkpoint-slots: 4
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    vision-tower-placement: ram
+    ngram-placement: disk
+    # memory: from the profile
+    gpu-memory-mib: 15360
+  qwen4-35b-1card-16g-brad-pinned-fixed:              # profiles/qwen4-35b-1card-16g-brad-pinned-fixed.yaml (its model: qwen4-35b-a3b), 1 card
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 2
+    max-model-len: 65536
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 12288
+    weights-disk-tier: false
+    expert-ram-mib: 0
+    deterministic: true
+    prefix-cache-mib: 0
+    checkpoint-slots: 4
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    vision-tower-placement: ram
+    ngram-placement: disk
+    # memory: from the profile
+    gpu-memory-mib: 15360
+  qwen4-35b-1card-16g-brad-stream:              # profiles/qwen4-35b-1card-16g-brad-stream.yaml (its model: qwen4-35b-a3b), 1 card
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 2
+    max-model-len: 65536
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 8192
+    prefix-cache-mib: 0
+    checkpoint-slots: 4
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    vision-tower-placement: ram
+    ngram-placement: disk
+    # memory: from the profile
+    gpu-memory-mib: 15360
+  qwen4-35b-1card-16g-brad-stream-fixed:              # profiles/qwen4-35b-1card-16g-brad-stream-fixed.yaml (its model: qwen4-35b-a3b), 1 card
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 2
+    max-model-len: 65536
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 8192
+    deterministic: true
+    prefix-cache-mib: 0
+    checkpoint-slots: 4
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    vision-tower-placement: ram
+    ngram-placement: disk
+    # memory: from the profile
+    gpu-memory-mib: 15360
+  qwen4-35b-1card-16g-disk:              # profiles/qwen4-35b-1card-16g-disk.yaml (its model: qwen4-35b-a3b), 1 card
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 2
+    max-model-len: 65536
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    prefix-cache-mib: 0
+    checkpoint-slots: 4
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    vision-tower-placement: ram
+    ngram-placement: disk
+    # Read the 19.07 GiB table into reclaimable file cache at startup to avoid stalls on first use.
+    # Skip the read unless available host RAM covers the table and the 6 GiB floor.
+    ngram-warm: true
+    # memory: from the profile
+    gpu-memory-mib: 14336
+  qwen4-35b-1card-16g-disk-fixed:              # profiles/qwen4-35b-1card-16g-disk-fixed.yaml (its model: qwen4-35b-a3b), 1 card
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 2
+    max-model-len: 65536
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: true
+    prefix-cache-mib: 0
+    checkpoint-slots: 4
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    vision-tower-placement: ram
+    ngram-placement: disk
+    # Read the 19.07 GiB table into reclaimable file cache at startup to avoid stalls on first use.
+    # Skip the read unless available host RAM covers the table and the 6 GiB floor.
+    ngram-warm: true
+    # memory: from the profile
+    gpu-memory-mib: 14336
+  qwen4-35b-1card-16g-pinned-fixed:              # profiles/qwen4-35b-1card-16g-pinned-fixed.yaml (its model: qwen4-35b-a3b), 1 card
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 2
+    max-model-len: 65536
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 8960
+    weights-disk-tier: false
+    expert-ram-mib: 0
+    deterministic: true
+    prefix-cache-mib: 0
+    checkpoint-slots: 4
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    vision-tower-placement: ram
+    ngram-placement: disk
+    # Read the 19.07 GiB table into reclaimable file cache at startup to avoid stalls on first use.
+    # Skip the read unless available host RAM covers the table and the 6 GiB floor.
+    ngram-warm: true
+    # memory: from the profile
+    gpu-memory-mib: 14336
+  qwen4-35b-1card-16g-stream:              # profiles/qwen4-35b-1card-16g-stream.yaml (its model: qwen4-35b-a3b), 1 card
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 2
+    max-model-len: 65536
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 8192
+    prefix-cache-mib: 0
+    checkpoint-slots: 4
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    vision-tower-placement: ram
+    ngram-placement: disk
+    # Read the 19.07 GiB table into reclaimable file cache at startup to avoid stalls on first use.
+    # Skip the read unless available host RAM covers the table and the 6 GiB floor.
+    ngram-warm: true
+    # memory: from the profile
+    gpu-memory-mib: 14336
+  qwen4-35b-1card-16g-stream-fixed:              # profiles/qwen4-35b-1card-16g-stream-fixed.yaml (its model: qwen4-35b-a3b), 1 card
+    model: D:/models/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 2
+    max-model-len: 65536
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 8192
+    deterministic: true
+    prefix-cache-mib: 0
+    checkpoint-slots: 4
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    vision-tower-placement: ram
+    ngram-placement: disk
+    # Read the 19.07 GiB table into reclaimable file cache at startup to avoid stalls on first use.
+    # Skip the read unless available host RAM covers the table and the 6 GiB floor.
+    ngram-warm: true
     # memory: from the profile
     gpu-memory-mib: 14336
   qwen4-35b-1card-df2:              # profiles/qwen4-35b-1card-df2.yaml (its model: qwen4-35b-a3b), 1 card
@@ -350,6 +904,9 @@ models:
     draft-hybrid: on
     checkpoint-draft-window: true
     ngram-placement: disk
+    # Read the 19.07 GiB table into reclaimable file cache at startup to avoid stalls on first use.
+    # Skip the read unless available host RAM covers the table and the 6 GiB floor.
+    ngram-warm: true
     # memory: from the profile
     gpu-headroom-mib: 768
   qwen4-35b-1card-df2-fixed:              # profiles/qwen4-35b-1card-df2-fixed.yaml (its model: qwen4-35b-a3b), 1 card
@@ -362,6 +919,21 @@ models:
     checkpoint-slots: 32
     num-speculative-tokens: 7
     draft-window: fixed
+    draft-hybrid: on
+    checkpoint-draft-window: true
+    ngram-placement: disk
+    # memory: from the profile
+    gpu-headroom-mib: 768
+  qwen4-35b-1card-df2-iq2r-1215:              # profiles/qwen4-35b-1card-df2-iq2r-1215.yaml (its model: qwen4-35b-a3b), 1 card
+    model: D:/models/hf/StillDeadcode/qwen4-35b-a3b-iqr-v4/qwen4-35b-a3b-iq2r-v4-df2-1215.rad
+    tp: 1
+    max-num-seqs: 4
+    max-model-len: 200000
+    kv-cache-dtype: i8
+    prefix-cache-mib: 2048
+    checkpoint-slots: 32
+    num-speculative-tokens: auto
+    draft-window: adaptive
     draft-hybrid: on
     checkpoint-draft-window: true
     ngram-placement: disk
@@ -503,11 +1075,224 @@ models:
     weight-prefetch: off
     # memory: from the profile
     gpu-headroom-mib: 160
+  flashnext-2card-512k-disk:              # profiles/flashnext-2card-512k-disk.yaml (its model: qwen3.8-next-flash), 2 cards
+    model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
+    tp: 2
+    placement: expert_tiered
+    host-pool-mib: 8192
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    rope-scaling: yarn:2
+    max-num-seqs: 2
+    max-model-len: 524288
+    kv-cache-dtype: i8
+    prefix-cache-mib: 8192
+    checkpoint-slots: 8
+    vision-tower-placement: ram
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.85
+    draft-depth-load: on
+    max-num-batched-tokens: 6144
+    prefill-span: 3
+    ngram-warm: false
+    weight-prefetch: off
+    # memory: from the profile
+    gpu-headroom-mib: 160
+  flashnext-2card-512k-stream:              # profiles/flashnext-2card-512k-stream.yaml (its model: qwen3.8-next-flash), 2 cards
+    model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
+    tp: 2
+    placement: expert_tiered
+    host-pool-mib: 8192
+    weights-disk-tier: true
+    expert-ram-mib: 16384
+    rope-scaling: yarn:2
+    max-num-seqs: 2
+    max-model-len: 524288
+    kv-cache-dtype: i8
+    prefix-cache-mib: 8192
+    checkpoint-slots: 8
+    vision-tower-placement: ram
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.85
+    draft-depth-load: on
+    max-num-batched-tokens: 6144
+    prefill-span: 3
+    ngram-warm: false
+    weight-prefetch: off
+    # memory: from the profile
+    gpu-headroom-mib: 160
   flashnext-2card-depth3:              # profiles/flashnext-2card-depth3.yaml (its model: qwen3.8-next-flash), 2 cards
     model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
     tp: 2
     placement: expert_tiered
     host-pool-mib: 16384
+    max-num-seqs: 8
+    max-model-len: 262144
+    kv-cache-dtype: i8
+    prefix-cache-mib: 4096
+    checkpoint-slots: 8
+    vision-tower-placement: ram
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.85
+    draft-depth-load: on
+    max-num-batched-tokens: 6144
+    prefill-span: 3
+    ngram-warm: false
+    weight-prefetch: off
+    # memory: from the profile
+    gpu-headroom-mib: 160
+  flashnext-2card-depth3-stream:              # profiles/flashnext-2card-depth3-stream.yaml (its model: qwen3.8-next-flash), 2 cards
+    model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
+    tp: 2
+    placement: expert_tiered
+    host-pool-mib: 6144
+    weights-disk-tier: true
+    expert-ram-mib: 16384
+    max-num-seqs: 8
+    max-model-len: 262144
+    kv-cache-dtype: i8
+    prefix-cache-mib: 4096
+    checkpoint-slots: 8
+    vision-tower-placement: ram
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.85
+    draft-depth-load: on
+    max-num-batched-tokens: 6144
+    prefill-span: 3
+    ngram-warm: false
+    weight-prefetch: off
+    # memory: from the profile
+    gpu-headroom-mib: 160
+  flashnext-2card-disk:              # profiles/flashnext-2card-disk.yaml (its model: qwen3.8-next-flash), 2 cards
+    model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
+    tp: 2
+    placement: expert_tiered
+    host-pool-mib: 6144
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    max-num-seqs: 8
+    max-model-len: 262144
+    kv-cache-dtype: i8
+    prefix-cache-mib: 4096
+    checkpoint-slots: 8
+    vision-tower-placement: ram
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.85
+    draft-depth-load: on
+    max-num-batched-tokens: 6144
+    prefill-span: 3
+    ngram-warm: false
+    weight-prefetch: off
+    # memory: from the profile
+    gpu-headroom-mib: 160
+  flashnext-2card-disk-fixed:              # profiles/flashnext-2card-disk-fixed.yaml (its model: qwen3.8-next-flash), 2 cards
+    model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
+    tp: 2
+    placement: expert_tiered
+    host-pool-mib: 6144
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: true
+    max-num-seqs: 8
+    max-model-len: 262144
+    kv-cache-dtype: i8
+    prefix-cache-mib: 4096
+    checkpoint-slots: 8
+    vision-tower-placement: ram
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.85
+    draft-depth-load: on
+    max-num-batched-tokens: 6144
+    prefill-span: 3
+    ngram-warm: false
+    weight-prefetch: off
+    # memory: from the profile
+    gpu-headroom-mib: 160
+  flashnext-2card-pinned-fixed:              # profiles/flashnext-2card-pinned-fixed.yaml (its model: qwen3.8-next-flash), 2 cards
+    model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
+    tp: 2
+    placement: expert_tiered
+    host-pool-mib: 16384
+    weights-disk-tier: false
+    expert-ram-mib: 0
+    deterministic: true
+    max-num-seqs: 8
+    max-model-len: 262144
+    kv-cache-dtype: i8
+    prefix-cache-mib: 4096
+    checkpoint-slots: 8
+    vision-tower-placement: ram
+    # No draft-depth-max. With a limit of 2 one request was 5.9% slower (182.7 against 193.6 tok/s) and
+    # eight at once no faster (618.8 against 613.4, repeats 6% apart): Radiance 2.13, 2026-12-23, greedy,
+    # one load, both orders.
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.85
+    draft-depth-load: on
+    max-num-batched-tokens: 6144
+    prefill-span: 3
+    ngram-warm: false
+    weight-prefetch: off
+    # memory: from the profile
+    gpu-headroom-mib: 160
+  flashnext-2card-stream:              # profiles/flashnext-2card-stream.yaml (its model: qwen3.8-next-flash), 2 cards
+    model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
+    tp: 2
+    placement: expert_tiered
+    host-pool-mib: 6144
+    weights-disk-tier: true
+    expert-ram-mib: 16384
+    max-num-seqs: 8
+    max-model-len: 262144
+    kv-cache-dtype: i8
+    prefix-cache-mib: 4096
+    checkpoint-slots: 8
+    vision-tower-placement: ram
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.85
+    draft-depth-load: on
+    max-num-batched-tokens: 6144
+    prefill-span: 3
+    ngram-warm: false
+    weight-prefetch: off
+    # memory: from the profile
+    gpu-headroom-mib: 160
+  flashnext-2card-stream-fixed:              # profiles/flashnext-2card-stream-fixed.yaml (its model: qwen3.8-next-flash), 2 cards
+    model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
+    tp: 2
+    placement: expert_tiered
+    host-pool-mib: 6144
+    weights-disk-tier: true
+    expert-ram-mib: 16384
+    deterministic: true
     max-num-seqs: 8
     max-model-len: 262144
     kv-cache-dtype: i8
@@ -541,6 +1326,25 @@ models:
     ngram-placement: disk
     mm-max-patches: 0
     deterministic: false
+    expert-profile: hy4-expert-profile.json
+  hy4-2card-disk:              # profiles/hy4-2card-disk.yaml (its model: hy4-flash), 2 cards
+    model: D:/models/hf/keptn/hy4-flash-iqr-v4/hy4-flash-iqr-v4-u3.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    max-model-len: 8192
+    max-num-seqs: 1
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 0
+    ngram-placement: disk
+    mm-max-patches: 0
     expert-profile: hy4-expert-profile.json
   hy4-2card-m300:              # profiles/hy4-2card-m300.yaml (its model: hy4-flash), 2 cards
     model: D:/models/hf/keptn/hy4-flash-exl3/hy4-flash-exl3-v3-m300.rad
@@ -620,6 +1424,61 @@ models:
     ngram-placement: disk
     mm-max-patches: 0
     deterministic: false
+  hy4-2card-m300-batch2048-legacy-stream:              # profiles/hy4-2card-m300-batch2048-legacy-stream.yaml (its model: hy4-flash), 2 cards
+    model: D:/models/hf/keptn/hy4-flash-exl3/hy4-flash-exl3-v3-m300.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 16384
+    expert-profile: hy4-expert-profile.json
+    max-model-len: 32768
+    max-num-seqs: 2
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 5
+    draft-window: fixed
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-load: on
+    draft-depth-load-from: 1
+    draft-suffix: on
+    ngram-placement: disk
+    mm-max-patches: 0
+    deterministic: false
+  hy4-2card-m300-batch2048-stream:              # profiles/hy4-2card-m300-batch2048-stream.yaml (its model: hy4-flash), 2 cards
+    model: D:/models/hf/keptn/hy4-flash-exl3/hy4-flash-exl3-v3-m300.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 16384
+    expert-profile: hy4-expert-profile.json
+    max-model-len: 32768
+    max-num-seqs: 2
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 5
+    draft-window: fixed
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-load: on
+    draft-depth-load-from: 1
+    draft-suffix: on
+    ngram-placement: disk
+    # Warm the disk table in reclaimable cache when enough host memory is free.
+    ngram-warm: true
+    vision-tower-placement: ram
+    mm-max-patches: 4096
+    deterministic: false
   hy4-2card-m300-batch2048-verify3:              # profiles/hy4-2card-m300-batch2048-verify3.yaml (its model: hy4-flash), 2 cards
     model: D:/models/hf/keptn/hy4-flash-exl3/hy4-flash-exl3-v3-m300.rad
     tp: 2
@@ -647,6 +1506,123 @@ models:
     vision-tower-placement: ram
     mm-max-patches: 4096
     deterministic: false
+  hy4-2card-m300-batch2048-verify3-stream:              # profiles/hy4-2card-m300-batch2048-verify3-stream.yaml (its model: hy4-flash), 2 cards
+    model: D:/models/hf/keptn/hy4-flash-exl3/hy4-flash-exl3-v3-m300.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 16384
+    expert-profile: hy4-expert-profile.json
+    max-model-len: 32768
+    max-num-seqs: 2
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 5
+    draft-window: fixed
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-lawless: 3
+    draft-depth-load: on
+    draft-depth-load-from: 1
+    draft-suffix: on
+    ngram-placement: disk
+    ngram-warm: true
+    vision-tower-placement: ram
+    mm-max-patches: 4096
+    deterministic: false
+  hy4-2card-m300-disk:              # profiles/hy4-2card-m300-disk.yaml (its model: hy4-flash), 2 cards
+    model: D:/models/hf/keptn/hy4-flash-exl3/hy4-flash-exl3-v3-m300.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    expert-profile: hy4-expert-profile.json
+    max-model-len: 32768
+    max-num-seqs: 2
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 4096
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 5
+    draft-window: fixed
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-load: on
+    draft-depth-load-from: 1
+    draft-suffix: on
+    ngram-placement: disk
+    # Warm the disk table in reclaimable cache when enough host memory is free.
+    ngram-warm: true
+    vision-tower-placement: ram
+    mm-max-patches: 4096
+  hy4-2card-m300-stream:              # profiles/hy4-2card-m300-stream.yaml (its model: hy4-flash), 2 cards
+    model: D:/models/hf/keptn/hy4-flash-exl3/hy4-flash-exl3-v3-m300.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 16384
+    expert-profile: hy4-expert-profile.json
+    max-model-len: 32768
+    max-num-seqs: 2
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 4096
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 5
+    draft-window: fixed
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-load: on
+    draft-depth-load-from: 1
+    draft-suffix: on
+    ngram-placement: disk
+    # Warm the disk table in reclaimable cache when enough host memory is free.
+    ngram-warm: true
+    vision-tower-placement: ram
+    mm-max-patches: 4096
+    deterministic: false
+  hy4-2card-m300-stream-fixed:              # profiles/hy4-2card-m300-stream-fixed.yaml (its model: hy4-flash), 2 cards
+    model: D:/models/hf/keptn/hy4-flash-exl3/hy4-flash-exl3-v3-m300.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 16384
+    deterministic: true
+    expert-profile: hy4-expert-profile.json
+    max-model-len: 32768
+    max-num-seqs: 2
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 4096
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 5
+    draft-window: fixed
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-load: on
+    draft-depth-load-from: 1
+    draft-suffix: on
+    ngram-placement: disk
+    # Warm the disk table in reclaimable cache when enough host memory is free.
+    ngram-warm: true
+    vision-tower-placement: ram
+    mm-max-patches: 4096
   hy4-2card-m300-verify3:              # profiles/hy4-2card-m300-verify3.yaml (its model: hy4-flash), 2 cards
     model: D:/models/hf/keptn/hy4-flash-exl3/hy4-flash-exl3-v3-m300.rad
     tp: 2
@@ -674,6 +1650,53 @@ models:
     vision-tower-placement: ram
     mm-max-patches: 4096
     deterministic: false
+  hy4-2card-m300-verify3-stream:              # profiles/hy4-2card-m300-verify3-stream.yaml (its model: hy4-flash), 2 cards
+    model: D:/models/hf/keptn/hy4-flash-exl3/hy4-flash-exl3-v3-m300.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 16384
+    expert-profile: hy4-expert-profile.json
+    max-model-len: 32768
+    max-num-seqs: 2
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 4096
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 5
+    draft-window: fixed
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-lawless: 3
+    draft-depth-load: on
+    draft-depth-load-from: 1
+    draft-suffix: on
+    ngram-placement: disk
+    ngram-warm: true
+    vision-tower-placement: ram
+    mm-max-patches: 4096
+    deterministic: false
+  hy4-2card-stream:              # profiles/hy4-2card-stream.yaml (its model: hy4-flash), 2 cards
+    model: D:/models/hf/keptn/hy4-flash-iqr-v4/hy4-flash-iqr-v4-u3.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 16384
+    max-model-len: 8192
+    max-num-seqs: 1
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 0
+    ngram-placement: disk
+    mm-max-patches: 0
+    deterministic: false
+    expert-profile: hy4-expert-profile.json
   hy41-ktq-2card:              # profiles/hy41-ktq-2card.yaml (its model: hy41-flash-ktq), 2 cards
     model: D:/models/hf/Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance/hy41-flash-ktq-m350.rad
     tp: 2
@@ -682,6 +1705,122 @@ models:
     expert-profile: hy41-ktq-decode.json
     placement: expert_tiered
     host-pool-mib: 24576
+    embedding-placement: ram
+    max-model-len: 65536
+    max-num-seqs: 8
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 1984
+    kv-cache-dtype: i8
+    num-speculative-tokens: 4
+    draft-window: adaptive
+    draft-coupling: on
+    draft-verify: traversal
+    vision-tower-placement: ram
+    mm-max-patches: 4096
+  hy41-ktq-2card-disk:              # profiles/hy41-ktq-2card-disk.yaml (its model: hy41-flash-ktq), 2 cards
+    model: D:/models/hf/Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance/hy41-flash-ktq-m350.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    expert-profile: hy41-ktq-decode.json
+    placement: expert_tiered
+    host-pool-mib: 8192
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    embedding-placement: ram
+    max-model-len: 65536
+    max-num-seqs: 8
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 1984
+    kv-cache-dtype: i8
+    num-speculative-tokens: 4
+    draft-window: adaptive
+    draft-coupling: on
+    draft-verify: traversal
+    vision-tower-placement: ram
+    mm-max-patches: 4096
+  hy41-ktq-2card-disk-fixed:              # profiles/hy41-ktq-2card-disk-fixed.yaml (its model: hy41-flash-ktq), 2 cards
+    model: D:/models/hf/Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance/hy41-flash-ktq-m350.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    expert-profile: hy41-ktq-decode.json
+    placement: expert_tiered
+    host-pool-mib: 8192
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: true
+    embedding-placement: ram
+    max-model-len: 65536
+    max-num-seqs: 8
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 1984
+    kv-cache-dtype: i8
+    num-speculative-tokens: 4
+    draft-window: adaptive
+    draft-coupling: on
+    draft-verify: traversal
+    vision-tower-placement: ram
+    mm-max-patches: 4096
+  hy41-ktq-2card-pinned-fixed:              # profiles/hy41-ktq-2card-pinned-fixed.yaml (its model: hy41-flash-ktq), 2 cards
+    model: D:/models/hf/Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance/hy41-flash-ktq-m350.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    expert-profile: hy41-ktq-decode.json
+    placement: expert_tiered
+    host-pool-mib: 24576
+    weights-disk-tier: false
+    expert-ram-mib: 0
+    deterministic: true
+    embedding-placement: ram
+    max-model-len: 65536
+    max-num-seqs: 8
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 1984
+    kv-cache-dtype: i8
+    num-speculative-tokens: 4
+    draft-window: adaptive
+    draft-coupling: on
+    draft-verify: traversal
+    vision-tower-placement: ram
+    mm-max-patches: 4096
+  hy41-ktq-2card-stream:              # profiles/hy41-ktq-2card-stream.yaml (its model: hy41-flash-ktq), 2 cards
+    model: D:/models/hf/Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance/hy41-flash-ktq-m350.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    expert-profile: hy41-ktq-decode.json
+    placement: expert_tiered
+    host-pool-mib: 8192
+    weights-disk-tier: true
+    expert-ram-mib: 24576
+    embedding-placement: ram
+    max-model-len: 65536
+    max-num-seqs: 8
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 1984
+    kv-cache-dtype: i8
+    num-speculative-tokens: 4
+    draft-window: adaptive
+    draft-coupling: on
+    draft-verify: traversal
+    vision-tower-placement: ram
+    mm-max-patches: 4096
+  hy41-ktq-2card-stream-fixed:              # profiles/hy41-ktq-2card-stream-fixed.yaml (its model: hy41-flash-ktq), 2 cards
+    model: D:/models/hf/Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance/hy41-flash-ktq-m350.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    expert-profile: hy41-ktq-decode.json
+    placement: expert_tiered
+    host-pool-mib: 8192
+    weights-disk-tier: true
+    expert-ram-mib: 24576
+    deterministic: true
     embedding-placement: ram
     max-model-len: 65536
     max-num-seqs: 8
@@ -774,8 +1913,114 @@ models:
     deterministic: false
     # memory: from the profile
     gpu-headroom-mib: 1536
+  ling-sante-w4a8-2card-depth2-stream:              # profiles/ling-sante-w4a8-2card-depth2-stream.yaml (its model: ling-3.0-flash-sante), 2 cards
+    model: D:/models/hf/keptn/ling-3.0-flash-sante-w4a8/ling-3.0-flash-sante-w4a8.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 16384
+    max-model-len: 65536
+    max-num-seqs: 1
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 2
+    draft-window: fixed
+    mm-max-patches: 0
+    temp: 1.0
+    top-p: 0.95
+    chat-template-kwargs: {"enable_thinking":false}
+    deterministic: false
+    # memory: from the profile
+    gpu-headroom-mib: 1536
+  ling-sante-w4a8-2card-disk:              # profiles/ling-sante-w4a8-2card-disk.yaml (its model: ling-3.0-flash-sante), 2 cards
+    model: D:/models/hf/keptn/ling-3.0-flash-sante-w4a8/ling-3.0-flash-sante-w4a8.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    max-model-len: 65536
+    max-num-seqs: 1
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 2
+    draft-window: fixed
+    mm-max-patches: 0
+    temp: 1.0
+    top-p: 0.95
+    chat-template-kwargs: {"enable_thinking":false}
+    # memory: from the profile
+    gpu-headroom-mib: 1536
+  ling-sante-w4a8-2card-stream:              # profiles/ling-sante-w4a8-2card-stream.yaml (its model: ling-3.0-flash-sante), 2 cards
+    model: D:/models/hf/keptn/ling-3.0-flash-sante-w4a8/ling-3.0-flash-sante-w4a8.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 16384
+    max-model-len: 65536
+    max-num-seqs: 1
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 2
+    draft-window: fixed
+    mm-max-patches: 0
+    temp: 1.0
+    top-p: 0.95
+    chat-template-kwargs: {"enable_thinking":false}
+    deterministic: false
+    # memory: from the profile
+    gpu-headroom-mib: 1536
+  ling-sante-w4a8-2card-stream-fixed:              # profiles/ling-sante-w4a8-2card-stream-fixed.yaml (its model: ling-3.0-flash-sante), 2 cards
+    model: D:/models/hf/keptn/ling-3.0-flash-sante-w4a8/ling-3.0-flash-sante-w4a8.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 16384
+    deterministic: true
+    max-model-len: 65536
+    max-num-seqs: 1
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 2
+    draft-window: fixed
+    mm-max-patches: 0
+    temp: 1.0
+    top-p: 0.95
+    chat-template-kwargs: {"enable_thinking":false}
+    # memory: from the profile
+    gpu-headroom-mib: 1536
   muse-glimmer-1.5-30b-2card:              # profiles/muse-glimmer-1.5-30b-2card.yaml (its model: muse-glimmer-1.5), 2 cards
     model: D:/models/hf/Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance/Muse-Glimmer-1.5-30B-IQ8R.rad
+    tp: 2
+    max-num-seqs: 8
+    max-model-len: 262144
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: 15
+    prefix-cache-mib: 4096
+    checkpoint-slots: 32
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64
+    reasoning-effort: high
+    reasoning-effort-map: max=xhigh
+    default-max-tokens: 16384
+    max-tokens-cap: 16384
+  muse-glimmer-1.5-30b-iq4r-2card:              # profiles/muse-glimmer-1.5-30b-iq4r-2card.yaml (its model: muse-glimmer-1.5), 2 cards
+    model: D:/models/hf/Danielkgr/Muse-Glimmer-1.5-30B-IQ4R-Radiance/Muse-Glimmer-1.5-30B-IQ4R.rad
     tp: 2
     max-num-seqs: 8
     max-model-len: 262144
@@ -820,6 +2065,81 @@ models:
     reasoning-effort-budgets: {"low":{"max-tokens":128}}
     # memory: from the profile
     gpu-headroom-mib: 1536
+  nemochonk-nano-2card-disk:              # profiles/nemochonk-nano-2card-disk.yaml (its model: nemochonk-nano), 2 cards
+    model: D:/models/hf/1337Hero/nemochonk-nano-native-radiance/nemochonk-nano-iq8r.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    max-model-len: 32768
+    max-num-seqs: 1
+    max-num-batched-tokens: 512
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 2
+    draft-window: fixed
+    # Native Pixtral limit, 110 x 110 patches of 14 pixels. Keep room for experts.
+    mm-max-patches: 12100
+    vision-tower-placement: ram
+    temp: 0.7
+    top-p: 0.95
+    reasoning-effort: low
+    reasoning-effort-budgets: {"low":{"max-tokens":128}}
+    # memory: from the profile
+    gpu-memory-mib: 20480
+  nemochonk-nano-2card-stream:              # profiles/nemochonk-nano-2card-stream.yaml (its model: nemochonk-nano), 2 cards
+    model: D:/models/hf/1337Hero/nemochonk-nano-native-radiance/nemochonk-nano-iq8r.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 24576
+    max-model-len: 32768
+    max-num-seqs: 1
+    max-num-batched-tokens: 512
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 2
+    draft-window: fixed
+    # Native Pixtral limit, 110 x 110 patches of 14 pixels. Keep room for experts.
+    mm-max-patches: 12100
+    vision-tower-placement: ram
+    temp: 0.7
+    top-p: 0.95
+    reasoning-effort: low
+    reasoning-effort-budgets: {"low":{"max-tokens":128}}
+    # memory: from the profile
+    gpu-memory-mib: 20480
+  nemochonk-nano-2card-stream-fixed:              # profiles/nemochonk-nano-2card-stream-fixed.yaml (its model: nemochonk-nano), 2 cards
+    model: D:/models/hf/1337Hero/nemochonk-nano-native-radiance/nemochonk-nano-iq8r.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 24576
+    deterministic: true
+    max-model-len: 32768
+    max-num-seqs: 1
+    max-num-batched-tokens: 512
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 2
+    draft-window: fixed
+    # Native Pixtral limit, 110 x 110 patches of 14 pixels. Keep room for experts.
+    mm-max-patches: 12100
+    vision-tower-placement: ram
+    temp: 0.7
+    top-p: 0.95
+    reasoning-effort: low
+    reasoning-effort-budgets: {"low":{"max-tokens":128}}
+    # memory: from the profile
+    gpu-memory-mib: 20480
   nemotron-bolt-74b-2card:              # profiles/nemotron-bolt-74b-2card.yaml (its model: nemotron-3.5-bolt-74b-a9b-w4a8), 2 cards
     model: D:/models/hf/keptn/nemotron-3.5-bolt-74b-a9b-w4a8/nemotron-3.5-bolt-74b-a9b-w4a8.rad
     tp: 2
@@ -841,6 +2161,16 @@ models:
     num-speculative-tokens: 7
     draft-window: fixed
     max-num-batched-tokens: 8192
+    temp: 1.0
+    top-p: 0.95
+    chat-template-kwargs: {"enable_thinking": false}
+  nemotron-cascade-3-30b-iq6r-2card:              # profiles/nemotron-cascade-3-30b-iq6r-2card.yaml (its model: nemotron-cascade-3-30b-a3b), 2 cards
+    model: D:/models/hf/kr4ckhe4d/Nemotron-Labs-Cascade-3-30B-A3B-Radiance-IQ6R/cascade3-iq6r.rad
+    tp: 2
+    max-model-len: 262144
+    max-num-seqs: 4
+    kv-cache-dtype: bf16
+    prefix-cache-mib: 4096
     temp: 1.0
     top-p: 0.95
     chat-template-kwargs: {"enable_thinking": false}
@@ -1244,6 +2574,29 @@ models:
     reasoning-effort-budgets: {"low":{"max-tokens":128}}
     # memory: from the profile
     gpu-headroom-mib: 1536
+  nemochonk-flash-4card-disk:              # profiles/nemochonk-flash-4card-disk.yaml (its model: nemochonk-flash), 4 cards
+    model: D:/models/hf/EuLocal-Ai/NemoChonk-Flash-422B-A24B-IQ8R-Radiance/nemochonk-flash-422b-a24b-preview-iq8r.rad
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 12288
+    weights-disk-tier: true
+    weights-file-relayout: true
+    expert-ram-mib: 0
+    deterministic: false
+    max-model-len: 16384
+    max-num-seqs: 1
+    max-num-batched-tokens: 256
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 0
+    mm-max-patches: 0
+    temp: 0.7
+    top-p: 0.95
+    reasoning-effort: low
+    reasoning-effort-budgets: {"low":{"max-tokens":128}}
+    # memory: from the profile
+    gpu-headroom-mib: 1536
   nemochonk-flash-4card-mtp:              # profiles/nemochonk-flash-4card-mtp.yaml (its model: nemochonk-flash), 4 cards
     model: D:/models/hf/EuLocal-Ai/NemoChonk-Flash-422B-A24B-IQ8R-Radiance/nemochonk-flash-422b-a24b-preview-iq8r.rad
     tp: 4
@@ -1266,6 +2619,16 @@ models:
     reasoning-effort-budgets: {"low":{"max-tokens":128}}
     # memory: from the profile
     gpu-headroom-mib: 1536
+  nemotron-cascade-3-30b-iq6r-4card:              # profiles/nemotron-cascade-3-30b-iq6r-4card.yaml (its model: nemotron-cascade-3-30b-a3b), 4 cards
+    model: D:/models/hf/kr4ckhe4d/Nemotron-Labs-Cascade-3-30B-A3B-Radiance-IQ6R/cascade3-iq6r.rad
+    tp: 4
+    max-model-len: 262144
+    max-num-seqs: 4
+    kv-cache-dtype: bf16
+    prefix-cache-mib: 4096
+    temp: 1.0
+    top-p: 0.95
+    chat-template-kwargs: {"enable_thinking": false}
   ornith-1.5-122b-4card:              # profiles/ornith-1.5-122b-4card.yaml (its model: ornith-1.5-122b), 4 cards
     model: D:/models/hf/keptn/ornith-1.5-122b-w4a8-dflash2/ornith-1.5-122b-w4a8-dflash2.rad
     tp: 4

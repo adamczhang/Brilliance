@@ -166,24 +166,45 @@ def regression(root, host, fixture):
              changes={"BRILLIANCE_PPC_LAST_RESORT": value, "FIXTURE_LAST_RESORT": value + "/"})
     # A model named by its repository is fetched once, before a rank starts. A stand-in counts the calls;
     # nothing here reaches a network.
-    libexec = package / "libexec" / "brilliance"
-    libexec.mkdir(parents=True)
-    (libexec / "hfget.ps1").write_text(
-        "param([string]$Repo, [string]$Dest, [string]$Rev, [string]$ResolvedTo)\n"
-        "[IO.File]::AppendAllText($env:FIXTURE_COUNT, \"$Repo`n\")\n"
-        "if ($env:FIXTURE_FETCH_EXIT) { exit [int]$env:FIXTURE_FETCH_EXIT }\n"
-        "[void][IO.Directory]::CreateDirectory($Dest)\n"
-        "[IO.File]::WriteAllText(\"$Dest/m.rad\", '')\n"
-        "exit 0\n", encoding="ascii")
+    import _winapi
+    engine = package / "engine"
+    engine.mkdir()
+    (engine / "manage.py").write_text(r"""
+import os
+from pathlib import Path
+import sys
+
+command, repo, dest, option, note = sys.argv[1:]
+assert sys.flags.isolated and sys.dont_write_bytecode
+assert command == "hfget" and option == "-ResolvedTo" and Path(note).is_absolute()
+with Path(os.environ["FIXTURE_COUNT"]).open("a", encoding="ascii") as f:
+    f.write(repo + "\n")
+if os.environ.get("FIXTURE_FETCH_EXIT"):
+    sys.exit(int(os.environ["FIXTURE_FETCH_EXIT"]))
+Path(dest).mkdir(parents=True, exist_ok=True)
+(Path(dest) / "m.rad").touch()
+Path(note).write_text(dest, encoding="utf-8")
+""", encoding="ascii")
     cache, count = root / "hf cache", root / "fetches"
     named = yaml.replace("placeholder.rad", "owner/name").replace(
         "server:", f'server:\n  download-dir: "{cache.as_posix()}"')
-    case("repository", 0, config=named, seen=children,
-         changes={"FIXTURE_COUNT": str(count),
-                  "FIXTURE_FETCHED": f"demo\towner/name\t{cache.as_posix()}/owner/name/m.rad\n"})
-    require(count.read_text(encoding="ascii") == "owner/name\n", "the repository was not fetched exactly once")
-    case("repository not fetched", 1, config=named, seen=("probe", "whole"), message="no rank was started",
-         changes={"FIXTURE_COUNT": str(count), "FIXTURE_FETCH_EXIT": "1"})
+    interpreter = Path(sys.executable).parent
+    case("repository missing private Python", 1, config=named, seen=("probe", "whole"),
+         message="fetcher is incomplete", changes={"FIXTURE_COUNT": str(count),
+                                                   "PATH": str(interpreter) + os.pathsep + env.get("PATH", "")})
+    require(not count.exists(), "the incomplete package used Python from PATH")
+    runtime = package / "runtime" / "python"
+    _winapi.CreateJunction(str(interpreter), str(runtime))
+    try:
+        case("repository", 0, config=named, seen=children,
+             changes={"FIXTURE_COUNT": str(count),
+                      "FIXTURE_FETCHED": f"demo\towner/name\t{cache.as_posix()}/owner/name/m.rad\n"})
+        require(count.read_text(encoding="ascii") == "owner/name\n", "the repository was not fetched exactly once")
+        case("repository not fetched", 1, config=named, seen=("probe", "whole"), message="no rank was started",
+             changes={"FIXTURE_COUNT": str(count), "FIXTURE_FETCH_EXIT": "1"})
+        require(count.read_text(encoding="ascii") == "owner/name\n" * 2, "the failing fetch did not run once")
+    finally:
+        runtime.rmdir()  # Remove only the fixture junction.
     for label, controls, expected in [
         ("defaults", {}, f"{team}/PASSIVE//"),
         ("team", {"OMP_NUM_THREADS": "3"}, "3/PASSIVE//"),

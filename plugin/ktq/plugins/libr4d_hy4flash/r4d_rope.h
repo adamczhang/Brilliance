@@ -33,7 +33,7 @@ __device__ __forceinline__ int rope_comp(int mode, uint32_t i, const int* sec, i
 }
 /* The angle for pair i from a position source: `at(c)` is component c's position over rscale
  * (pos[c * plane + m] / div), asked for component 0 and, with a component pitch, for the one
- * rope_comp picks. rope_turn reads it from `pos`; rope_turn_at from a RopePos read earlier (K-29). */
+ * rope_comp picks. rope_turn reads it from `pos`; rope_turn_at from a RopePos read earlier. */
 template <class At>
 __device__ __forceinline__ void rope_turn_by(At at, uint32_t i, int den, uint32_t nfreq,
                                              float theta, int mode, const int* sec, int n_sec,
@@ -60,7 +60,7 @@ __device__ __forceinline__ void rope_turn_by(At at, uint32_t i, int den, uint32_
     if (yarn.factor != 0.0f) { *c *= yarn.magnitude; *s *= yarn.magnitude; }
 }
 
-/* The step's rotary position for one token, read once (K-29): p[0] is pos[m] and, with a component
+/* The step's rotary position for one token, read once: p[0] is pos[m] and, with a component
  * pitch, p[c] is pos[c * plane + m] for the mode's components (rope_comp's, at most `n_comp`).
  * rope_turn_at takes it instead of reading `pos` itself, so that a chained block can read it in
  * front of its wait (r4d_chain.h) and the wait covers the round trip. Both values are rope_turn's
@@ -85,4 +85,13 @@ __device__ __forceinline__ void rope_turn_at(const RopePos& rp, uint32_t i, int 
                                              float* c, float* s) {
     rope_turn_by([&](int comp) { return rp.p[comp]; }, i, den, nfreq, theta, mode, sec, n_sec,
                  plane, yarn, l3, c, s);
+}
+
+__device__ __forceinline__ void rope_turn(const int32_t* __restrict__ pos, uint32_t m, uint32_t i,
+                                          int den, uint32_t nfreq, float theta, float rscale,
+                                          int mode, const int* sec, int n_sec, uint32_t plane,
+                                          RadYarn yarn, RadLlama3 l3, float* c, float* s) {
+    const float div = rscale != 0.0f ? rscale : 1.0f;
+    rope_turn_by([&](int comp) { return (float)pos[(size_t)comp * plane + m] / div; }, i, den,
+                 nfreq, theta, mode, sec, n_sec, plane, yarn, l3, c, s);
 }

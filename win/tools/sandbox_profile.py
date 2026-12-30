@@ -20,7 +20,7 @@ home, which replaces the stock qwen4exp_fp8 for every model of the process.
 Profiles whose kernels: list names libr4d_ernie55 (ERNIE-5.5, plugin/ernie55), libr4d_qwen4, opencast
 or libr4d_mesh get none: each library lives in a plugin home of its own, which serve.ps1 adds only for
 them, so the Sandbox's other models never load it. Profiles needing libraries that loader.cpp skips on
-an empty hierarchy (libr4d_nemochonk, libr4d_museglimmer, pearce_r4d, q4g_kernels) get none either: the
+an empty hierarchy (libr4d_nemochonk, libr4d_museglimmer, pearce_r4d) get none either: the
 Sandbox has no server.kernels list (a server key, not a model key), never runs model_plugins.py and
 never loads those libraries. Muse Glimmer KTQ presets omit kernels: and get libr4d_museglimmer from
 model_plugins.py when served alone, so they have no entry; presets whose libraries unconfigured
@@ -50,7 +50,7 @@ ENTRY_MEMORY_KEYS = ("gpu-headroom-mib", "gpu-memory-mib", "host-headroom-mib", 
 # DLLs core/plugin/loader.cpp skips on an empty hierarchy, and libraries in plugin homes of their own
 # that the Sandbox's stock process never prepends. A Sandbox entry cannot set kernels: (it is in
 # core/fleet/config.cpp's kServerKeys, and bodies only carry model keys).
-EMPTY_HIERARCHY_SKIPS = frozenset({"pearce_r4d", "libr4d_nemochonk", "libr4d_museglimmer", "q4g_kernels"})
+EMPTY_HIERARCHY_SKIPS = frozenset({"pearce_r4d", "libr4d_nemochonk", "libr4d_museglimmer"})
 SEPARATE_HOME_KERNELS = frozenset({"libr4d_ernie55", "libr4d_qwen4", "opencast", "libr4d_mesh"})
 
 HEADER = """\
@@ -82,7 +82,8 @@ HEADER = """\
 
 def blocks(path):
     """The profile's model entry (its name and body lines) and its memory/scheduler keys."""
-    lines = open(path, encoding="utf-8").read().splitlines()
+    with open(path, encoding="utf-8") as source:
+        lines = source.read().splitlines()
     top, section, name, body = {}, None, None, []
     for ln in lines:
         if not ln.strip() or ln.lstrip().startswith("#") and section != "models":

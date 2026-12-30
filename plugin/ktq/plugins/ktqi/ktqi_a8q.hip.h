@@ -36,8 +36,17 @@ static __device__ __forceinline__ float wave_max(float m) {   // every lane gets
 static __device__ __forceinline__ unsigned quant4(v2u v, float inv) {
   v2h a, b;
   halves4(v, &a, &b);
-  const int q0 = ktqi_a8_q((float)a[0], inv), q1 = ktqi_a8_q((float)a[1], inv);
-  const int q2 = ktqi_a8_q((float)b[0], inv), q3 = ktqi_a8_q((float)b[1], inv);
-  return (unsigned)(q0 & 0xFF) | (unsigned)(q1 & 0xFF) << 8 | (unsigned)(q2 & 0xFF) << 16 | (unsigned)(q3 & 0xFF) << 24;
+  auto qbyte = [&](float x) -> unsigned {
+    float q = x * inv;
+    q = q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q);
+    return __float_as_uint(q + 12582912.0f);
+  };
+  const unsigned q0 = qbyte((float)a[0]);
+  const unsigned q1 = qbyte((float)a[1]);
+  const unsigned q2 = qbyte((float)b[0]);
+  const unsigned q3 = qbyte((float)b[1]);
+  const unsigned p01 = __builtin_amdgcn_perm(q1, q0, 0x0C0C0400u);
+  const unsigned p23 = __builtin_amdgcn_perm(q3, q2, 0x04000C0Cu);
+  return p01 | p23;
 }
 

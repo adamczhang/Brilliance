@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance tests/arch_fakes.h, extended for KTQ OOT tests.
 /* arch_fakes.h -- the recording builder, the run-phase fakes, the step lint and the fixtures the
- * architecture tests share (arch_test.cpp, glm5next_test.cpp).
+ * architecture tests share (ktq_arch_m1_test.cpp).
  *
  * No GPU, no model file, no core. With two-phase construction (spec sec. 3) the whole model is known
  * between declare and plan, so a unit test can check what a plugin declares. The fake builder
@@ -14,7 +14,7 @@
  * and a plugin that only works against one builder has an undeclared dependency.
  *
  * It defines the declare- and run-phase C ABI, so exactly one translation unit of a test binary
- * includes it, and that binary does not link rad_core (tests/CMakeLists.txt, RAD_TESTS_NO_CORE). */
+ * includes it, and that binary does not link rad_core (CMakeLists.txt, ktq_test_headers). */
 #ifndef RAD_ARCH_FAKES_H
 #define RAD_ARCH_FAKES_H
 
@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -99,6 +100,7 @@ struct RadBuilder {
     rad_weight score_table = 0;
     std::vector<RecWeight> weights;
     std::vector<RecBuf>    bufs;
+    std::deque<std::string> str_pool;   /* owns copied C-strings in recorded decls (source/planes/derive) */
     std::set<std::string>  seen_bufs;   /* buffer names declared so far; a repeat is a duplicate */
     std::vector<RecOp>     ops;
     std::vector<RecMap>    maps;
@@ -215,7 +217,16 @@ struct RadCtx {
 
 /* -------------------------------------------------------------------- the declare-side ABI */
 extern "C" rad_weight rad_decl_weight(RadBuilder* b, const char* name, const RadWeightDecl* d) {
-    b->weights.push_back({name, *d});
+    RadWeightDecl copy = *d;
+    if (copy.source) {
+        b->str_pool.emplace_back(copy.source);
+        copy.source = b->str_pool.back().c_str();
+    }
+    if (copy.planes) {
+        b->str_pool.emplace_back(copy.planes);
+        copy.planes = b->str_pool.back().c_str();
+    }
+    b->weights.push_back({name, copy});
     return (rad_weight)b->weights.size();
 }
 
@@ -245,7 +256,12 @@ extern "C" rad_buf rad_decl_buffer(RadBuilder* b, const char* name, const RadBuf
         return RAD_NULL_HANDLE;
     }
     if (name) b->seen_bufs.insert(name);
-    b->bufs.push_back({name, *d});
+    RadBufDecl copy = *d;
+    if (copy.derive) {
+        b->str_pool.emplace_back(copy.derive);
+        copy.derive = b->str_pool.back().c_str();
+    }
+    b->bufs.push_back({name, copy});
     return (rad_buf)b->bufs.size();
 }
 
@@ -457,7 +473,7 @@ extern "C" int rad_buf_concurrent(RadBuilder* b, rad_buf buf) {
     b->concurrent.push_back(buf);
     return RAD_OK;
 }
-/* Recorded: the second lane's window (qwen35_fp8, gemma3), applied by liveness() as the real builder
+/* Recorded: the second lane's window (qwen35_ktq), applied by liveness() as the real builder
  * applies it. Ops are handed out from 1 in declaration order, so the next op's index is size + 1. */
 extern "C" int rad_lane1_window_begin(RadBuilder* b) {
     if (!b || b->lane1_w0 >= 0) return RAD_E_STATE;
@@ -502,10 +518,11 @@ extern "C" int rad_weight_row_order(RadBuilder* b, rad_weight w, const int32_t* 
     if (!b || w == 0 || w > b->weights.size() || !order) return RAD_E_INVAL;
     RecWeight& rw = b->weights[w - 1];
     if (rw.d.shard != RAD_SHARD_NONE || rw.d.rank < 1 || n != rw.d.shape[0]) return RAD_E_SHAPE;
-    std::vector<uint8_t> seen((size_t)n, 0);
+    std::vector<int32_t> sorted(order, order + n);
+    std::sort(sorted.begin(), sorted.end());
     for (int64_t i = 0; i < n; ++i) {
-        if (order[i] < 0 || order[i] >= n || seen[(size_t)order[i]]) return RAD_E_INVAL;
-        seen[(size_t)order[i]] = 1;
+        if (sorted[(size_t)i] < 0) return RAD_E_INVAL;
+        if (i > 0 && sorted[(size_t)i] == sorted[(size_t)(i - 1)]) return RAD_E_INVAL;
     }
     rw.row_order.assign(order, order + n);
     return RAD_OK;
@@ -736,7 +753,7 @@ static rad_buf fake_buf_of(const void* p, size_t n_bufs) {
     const uintptr_t h = (u & (kFakeBufTag - 1)) >> kFakePtrShift;
     return h >= 1 && h <= n_bufs ? (rad_buf)h : 0;
 }
-/* Pinned host memory a plugin fills itself (qwen4exp_fp8's piece bounds, the calibration tap's
+/* Pinned host memory a plugin fills itself (qwen4_ktq's piece bounds, the calibration tap's
  * staging), as host memory; nothing else is handed out. */
 extern "C" void* rad_dev_alloc(int64_t bytes, int kind) {
     return kind == RAD_MEM_HOST_PINNED && bytes > 0 ? std::calloc(1, (size_t)bytes) : nullptr;

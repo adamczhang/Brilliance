@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Brilliance: user\settings.json and serve.ps1 -Setup (win\libexec\settings.ps1) -- -Setup -NoPrompt
+  Brilliance: user\settings.json and -Setup (engine/settings.py) -- -Setup -NoPrompt
   writing a valid file, -Setup answered in a console, -Setup -Show with each value's source, the
   precedence everywhere (a switch, then the environment, then settings.json, then the default) for
   the cards, the listener, the key and the model folder, a key file whose key is never printed or
@@ -11,7 +11,7 @@
 .DESCRIPTION
   ctest runs it (win\tests\CMakeLists.txt); no build, no card, no network:
     powershell -File win\tests\settings_test.ps1
-  The package is a fixture: the checkout's serve.ps1 and libexec scripts, a radiance.cmd stub that
+  The package is a fixture: the checkout's Python management CLI, a radiance.cmd stub that
   answers --check with the listener it was given, and the card table BRILLIANCE_SERVE_TEST_DEVICES
   (the iGPU on bus 33, cards on buses 6, 3 and 9). BRILLIANCE_SERVE_TEST_NO_START stands in for a
   start. Writes under RAD_TEST_TMPDIR (else the system temp folder). Exit 0 when every check holds.
@@ -20,7 +20,7 @@ $ErrorActionPreference = 'Stop'
 if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   throw 'Run the settings fixture without elevation so its local update feed applies'
 }
-$win = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'serve_fixture.ps1')
 $script:failed = 0
 $script:checks = 0
 function Check([bool]$ok, [string]$what) {
@@ -37,7 +37,8 @@ if (-not $base) { $base = [IO.Path]::GetTempPath() }
 $tmp = Join-Path $base ("brl-settings-test-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory $tmp | Out-Null
 $names = 'BRILLIANCE_HF_CACHE', 'HIP_VISIBLE_DEVICES', 'BRILLIANCE_SERVE_TEST_DEVICES', 'BRILLIANCE_NO_UPDATE_CHECK', 'LOCALAPPDATA',
-         'BRILLIANCE_SERVE_TEST_INTERACTIVE', 'BRILLIANCE_SERVE_TEST_NO_START', 'MY_TEST_KEY', 'XDG_CACHE_HOME', 'BRILLIANCE_UPDATE_API'
+         'BRILLIANCE_SERVE_TEST_INTERACTIVE', 'BRILLIANCE_SERVE_TEST_NO_START', 'MY_TEST_KEY', 'XDG_CACHE_HOME', 'BRILLIANCE_UPDATE_API',
+         'BRILLIANCE_FIRST_START', 'BRILLIANCE_FIRST_START_STATE'
 $saved = @{}
 foreach ($k in $names) { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
 foreach ($k in $names) { [Environment]::SetEnvironmentVariable($k, $null) }
@@ -46,7 +47,7 @@ $env:BRILLIANCE_SERVE_TEST_DEVICES = '0:33:1,1:6:0,2:3:0,3:9:0'
 $env:BRILLIANCE_UPDATE_API = 'http://127.0.0.1:9/none'
 $env:LOCALAPPDATA = Join-Path $tmp 'localappdata'
 
-# The package: what serve.ps1 needs to reach a -WhatIf, and -Setup's suggestions.
+# The package: what the launcher needs to reach a -WhatIf, and -Setup's suggestions.
 $P = Join-Path $tmp 'pkg here'
 WriteText "$P\profiles\alpha.yaml" "server:`n  host: 127.0.0.1`n  port: 8000`nmodels:`n  alpha:`n    model: C:/nonexistent/alpha.rad`n"
 WriteText "$P\profiles\duo.yaml" "server:`n  host: 127.0.0.1`n  port: 8000`nmodels:`n  duo:`n    model: C:/nonexistent/duo.rad`n    tp: 2`n"
@@ -58,7 +59,7 @@ exit /b 0
 '@ -replace '\r?\n', "`r`n")
 WriteText "$P\bin\radiance.exe" 'stub'
 WriteText "$P\share\radiance\kernels\k.txt" 'k'
-WriteText "$P\MANIFEST.json" '{"brilliance":"0.4.2","files":{}}'
+WriteText "$P\MANIFEST.json" '{"brilliance":"0.4.2","source_commit":"abc","files":{}}'
 WriteText "$P\libexec\brilliance\recommended.json" (@'
 {"first_test": {"profile": "minicpm5-2b-1card", "download_gib": 3.04},
  "recommended": [{"family": "F", "profile": "flashnext-2card", "tp": 2, "download_gib": 113.32, "total_tok_s": 755},
@@ -66,18 +67,18 @@ WriteText "$P\libexec\brilliance\recommended.json" (@'
                  {"family": "Q", "profile": "qwen4-35b-1card-df2", "tp": 1, "download_gib": 39.85, "total_tok_s": 1311}],
  "suggested": {"1": "qwen4-35b-1card-df2", "2": "flashnext-2card"}}
 '@)
-Copy-Item (Join-Path $win 'serve.ps1') "$P\serve.ps1"
-[void][IO.Directory]::CreateDirectory("$P\libexec\brilliance")
-foreach ($f in 'settings.ps1', 'update.ps1', 'activation.ps1') { Copy-Item (Join-Path $win "libexec\$f") "$P\libexec\brilliance\$f" }
-Copy-Item (Join-Path $win 'cmake\package.tsv') "$P\libexec\brilliance"
-$serve = "$P\serve.ps1"
+Install-ServeFixture $P
+$python = "$P\runtime\python\python.exe"
+$serve = "$P\engine\manage.py"
 $exe = "$P\bin\radiance.cmd"
 $sf = "$P\user\settings.json"
 
 function Run([string[]]$a, [string]$in = $null) {
   $ErrorActionPreference = 'Continue'
-  if ($null -ne $in) { $o = $in | & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $serve @a 2>&1 | ForEach-Object { "$_" } }
-  else { $o = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $serve @a 2>&1 | ForEach-Object { "$_" } }
+  # A BOM in the redirected answers becomes part of the first drive name.
+  $OutputEncoding = [Text.UTF8Encoding]::new($false)
+  # Even a manual run has redirected input. Only the interactive test cases should ask.
+  $o = "$in" | & $python -I -B $serve serve @a 2>&1 | ForEach-Object { "$_" }
   $rc = $LASTEXITCODE
   $ErrorActionPreference = 'Stop'
   return [pscustomobject]@{ Out = ($o -join "`n"); Rc = $rc }
@@ -116,8 +117,8 @@ try {
          $j.update_channel -eq 'prerelease' -and $j.update_check -eq $false) "settings.json holds the values:`n$([IO.File]::ReadAllText($sf))"
   Check ((@($j.cards.order) -join ',') -eq '3,9' -and (@($j.cards.'1') -join ',') -eq '3' -and (@($j.cards.'2') -join ',') -eq '3,9') "cards by count: $($j.cards | ConvertTo-Json -Compress)"
   Check ((Test-Path $md) -and (Has $r.Out 'writable')) 'the model folder is made and checked'
-  Check ((Has $r.Out 'a quick first test: .\serve.ps1 minicpm5-2b-1card -Fetch (3.04 GiB to download)') -and
-         (Has $r.Out 'recommended for 2 cards: .\serve.ps1 flashnext-2card -Fetch (113.32 GiB to download)') -and (Has $r.Out 'hy4-2card-m300 (120.89 GiB')) "the next commands:`n$($r.Out)"
+  Check ((Has $r.Out 'a quick first test: ".\Brilliance Server.cmd" minicpm5-2b-1card -Fetch (3.04 GiB to download)') -and
+         (Has $r.Out 'recommended for 2 cards: ".\Brilliance Server.cmd" flashnext-2card -Fetch (113.32 GiB to download)') -and (Has $r.Out 'hy4-2card-m300 (120.89 GiB')) "the next commands:`n$($r.Out)"
   Check (-not (Has $r.Out 'listening on 0.0.0.0 with no API key')) 'a key is set, so no open-network note'
   $r = Run @('-Setup', '-NoPrompt', '-Bus', '5')
   Check ($r.Rc -ne 0 -and (Has $r.Out 'no discrete card on PCI bus 5')) "-Setup refuses a bus with no card:`n$($r.Out)"
@@ -168,7 +169,13 @@ try {
     $r = Run $switchArgs
     Check ($r.Rc -ne 0 -and (Has $r.Out 'no HIP device on PCI bus 3')) "stale saved bus refused $($r.Out)"
     $r = Run ($switchArgs + @('-Bus', '6'))
-    Check ($r.Rc -eq 0) "explicit bus overrides stale saved bus $($r.Out)"
+    Check ($r.Rc -eq 0 -and (Has $r.Out 'brilliance-switch-check: v1')) "explicit bus overrides stale saved bus $($r.Out)"
+    WriteText "$P\profiles\missing.yaml" "models:`n  alpha:`n    model: C:/nonexistent/alpha.rad`n    draft-model: C:/nonexistent/draft.rad`n"
+    $missing = @('missing', '-Check', '-SwitchCheck', '-Exe', $exe, '-NoPrompt', '-ApiKey', 'off', '-Bus', '6')
+    $r = Run $missing
+    Check ($r.Rc -eq 4 -and -not (Has $r.Out 'brilliance-switch-check: v1')) "missing switch companion returns a distinct status $($r.Out)"
+    $r = Run ($missing + @('-Draft', 'off'))
+    Check ($r.Rc -eq 0 -and (Has $r.Out 'brilliance-switch-check: v1')) "intentional draft override permits switching $($r.Out)"
     $env:HIP_VISIBLE_DEVICES = '1'
     $r = Run $switchArgs
     Check ($r.Rc -eq 0) "caller mask wins over saved cards $($r.Out)"
@@ -200,23 +207,39 @@ try {
     $env:HIP_VISIBLE_DEVICES = $null
   }
 
-  # The helper emits a PID without starting a process. This fixture has no patch resolver, so
-  # the file is known but no patch may be inferred from the preset or command line.
-  WriteText "$P\tools\serve-bg.ps1" 'Write-Output 4242; exit 0'
+  # Replace only the process creation in this disposable copy. No server can start.
+  $env:BRILLIANCE_FIRST_START_STATE = Join-Path $tmp 'first-start.json'
+  $env:BRILLIANCE_FIRST_START = 'stale'
+  [IO.File]::AppendAllText("$P\engine\processes.py", @'
+
+
+def background(exe, config, log, env, append=True):
+    if exe.name != "radiance.cmd":
+        raise RuntimeError("Background did not use the selected executable")
+    if env.get("BRILLIANCE_FIRST_START") != "1":
+        raise RuntimeError("Desktop first-start flag missing")
+    return 4242
+'@, $utf8)
   $localFile = Join-Path $tmp 'local choice.rad'
   $launchLog = Join-Path $tmp 'server.log'
   WriteText $localFile 'fixture'
   $r = Run @('alpha', '-Model', $localFile, '-Exe', $exe, '-Background', '-Log', $launchLog,
              '-NoPrompt', '-ApiKey', 'off', '-DesktopGeneration', '7')
+  $decision = $null
+  if (Test-Path $env:BRILLIANCE_FIRST_START_STATE) { $decision = ReadJson $env:BRILLIANCE_FIRST_START_STATE }
+  Check ($decision.first_start -eq $true -and $decision.copy -eq '0.4.2+abc') "Desktop first-start decision $($r.Out)"
+  $env:BRILLIANCE_FIRST_START_STATE = $null
+  $env:BRILLIANCE_FIRST_START = $null
   $identity = $null
   if (Test-Path -LiteralPath "$launchLog.identity.json") { $identity = ReadJson "$launchLog.identity.json" }
   Check ($r.Rc -eq 0 -and $r.Out -match '(?m)^4242\s*$' -and $identity.pid -eq 4242 -and
-         $identity.generation -eq 7 -and $identity.model_path -eq $localFile -and $identity.plugin -eq '') "Desktop PID and identity $($r.Out)"
+         $identity.generation -eq 7 -and $identity.model_path -eq $localFile -and $identity.plugin -eq 'auto' -and $identity.provider -eq 'radiance') "Desktop PID and identity $($r.Out)"
 
   # ============================================================== -Install takes them
   $env:MY_TEST_KEY = 'test-key-value'   # -Install copies env:NAME's value into the service's key file
   $r = Run @('alpha', '-Exe', $exe, '-Install', '-WhatIf', '-Name', 'Brilliance-settings-test-none')
-  Check ((Has $r.Out 'the service takes these') -and (Has $r.Out "'HIP_VISIBLE_DEVICES=2'") -and (Has $r.Out "'BRILLIANCE_SERVER_PORT=8123'") -and (Has $r.Out "'BRILLIANCE_HF_CACHE=$md'")) "-Install -WhatIf puts the settings in the service's environment:`n$($r.Out)"
+  $entries = @($r.Out -split "`n" | Where-Object { $_ -match 'Set registry Environment \(REG_MULTI_SZ\)' } | ForEach-Object { ($_ -replace '^.*REG_MULTI_SZ\) for [^:]+: ', '') -split ', ' })
+  Check ((Has $r.Out 'the service takes these') -and ($entries -contains 'HIP_VISIBLE_DEVICES=2') -and ($entries -contains 'BRILLIANCE_SERVER_PORT=8123') -and ($entries -contains "BRILLIANCE_HF_CACHE=$md")) "-Install -WhatIf puts the settings in the service's environment:`n$($r.Out)"
 
   # ============================================================== a key file
   $kf = Join-Path $tmp 'key.txt'
@@ -285,19 +308,19 @@ try {
   Remove-Item $sf
   $env:BRILLIANCE_SERVE_TEST_NO_START = '1'
   $r = Run @('alpha', '-Exe', $exe) "`n"
-  Check ((Has $r.Out 'Run serve.ps1 -Setup to save your model folder and cards; press Enter to continue with defaults') -and (Test-Path $sf) -and
+  Check ((Has $r.Out 'Run ".\Brilliance Server.cmd" -Setup to save your model folder and cards. Press Enter to continue with defaults') -and (Test-Path $sf) -and
          (ReadJson $sf).schema -eq 1) "a first start in a console offers -Setup, and Enter goes on:`n$($r.Out)"
   $r = Run @('alpha', '-Exe', $exe) "`n"
-  Check (-not (Has $r.Out 'Run serve.ps1 -Setup')) "it is not asked again:`n$($r.Out)"
+  Check (-not (Has $r.Out 'Run ".\Brilliance Server.cmd" -Setup')) "it is not asked again:`n$($r.Out)"
   Remove-Item $sf
   $r = Run @('alpha', '-Exe', $exe, '-Background') "`n"
-  Check (-not (Has $r.Out 'Run serve.ps1 -Setup') -and -not (Test-Path $sf)) "-Background is never asked:`n$($r.Out)"
+  Check (-not (Has $r.Out 'Run ".\Brilliance Server.cmd" -Setup') -and -not (Test-Path $sf)) "-Background is never asked:`n$($r.Out)"
   $env:BRILLIANCE_SERVE_TEST_INTERACTIVE = $null
   $r = Run @('alpha', '-Exe', $exe)
-  Check (-not (Has $r.Out 'Run serve.ps1 -Setup') -and -not (Test-Path $sf)) "no console: never asked:`n$($r.Out)"
+  Check (-not (Has $r.Out 'Run ".\Brilliance Server.cmd" -Setup') -and -not (Test-Path $sf)) "no console: never asked:`n$($r.Out)"
   $env:BRILLIANCE_SERVE_TEST_INTERACTIVE = '1'
   $r = Run @('alpha', '-Exe', $exe, '-Install', '-WhatIf', '-Name', 'Brilliance-settings-test-none') "`n"
-  Check (-not (Has $r.Out 'Run serve.ps1 -Setup')) "-Install is never asked:`n$($r.Out)"
+  Check (-not (Has $r.Out 'Run ".\Brilliance Server.cmd" -Setup')) "-Install is never asked:`n$($r.Out)"
   $env:BRILLIANCE_SERVE_TEST_INTERACTIVE = $null
   $env:BRILLIANCE_SERVE_TEST_NO_START = $null
 } finally {

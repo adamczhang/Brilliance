@@ -5,7 +5,7 @@ param(
   [int]$EnginePort = 18338,
   [int]$Observe,
   [string]$Engine,
-  [string]$Goose,
+  [string]$Upi,
   [string[]]$ModelDir = @(),
   [switch]$NoBrowser
 )
@@ -14,31 +14,29 @@ $ErrorActionPreference = 'Stop'
 $package = $PSScriptRoot
 if ((Split-Path -Leaf $PSScriptRoot) -eq 'tools') {
   $package = Split-Path -Parent $PSScriptRoot
-  # After an update, root\tools is a junction to current\tools.
-  $current = Join-Path $package 'current'
-  if (Test-Path -LiteralPath (Join-Path $current 'dashboard\dashboard.py') -PathType Leaf) { $package = $current }
 }
-$bundledPython = Join-Path $package 'runtime\python\python.exe'
-$python = Get-Command $bundledPython -ErrorAction SilentlyContinue
-$pythonFlags, $fallbackFlags = @('-E', '-s'), @('-3')
-if (-not $python) {
-  $python = Get-Command py.exe -ErrorAction SilentlyContinue
-  $pythonFlags = $fallbackFlags
+foreach ($version in 'current','current.old') {
+  if (Test-Path -LiteralPath "$package\$version\dashboard\dashboard.py" -PathType Leaf) {
+    $package = Join-Path $package $version
+    break
+  }
 }
-if (-not $python) {
-  $python = Get-Command python.exe -ErrorAction SilentlyContinue
-  $pythonFlags = @()
+$python = Join-Path $package 'runtime\python\python.exe'
+if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
+  if (-not (Test-Path -LiteralPath "$package\cmake\RadWindows.cmake") -or
+      (Test-Path -LiteralPath "$package\MANIFEST.json")) {
+    throw 'Brilliance needs its bundled Python. Run Updater.exe -Recovery -Repair.'
+  }
+  $python = Join-Path $package '..\.toolchain\python\python.exe'
+  if (-not (Test-Path -LiteralPath $python)) { $python = (Get-Command python.exe -CommandType Application -ErrorAction Stop).Source }
 }
-if (-not $python) { throw 'Install Python 3.10 or newer to run Brilliance Dashboard.' }
-& $python.Source @pythonFlags -c "import sys; sys.exit(sys.version_info < (3, 10))"
-if ($LASTEXITCODE -ne 0) { throw 'Install Python 3.10 or newer to run Brilliance Dashboard.' }
 
 $argsForDashboard = @('-B', (Join-Path $package 'dashboard\dashboard.py'), '--port', "$Port")
 if ($Observe) { $argsForDashboard += @('--observe', "$Observe") }
 else { $argsForDashboard += @('--engine-port', "$EnginePort") }
 if ($Engine) { $argsForDashboard += @('--exe', $Engine) }
-if ($Goose) { $argsForDashboard += @('--goose', $Goose) }
+if ($Upi) { $argsForDashboard += @('--upi', $Upi) }
 foreach ($folder in $ModelDir) { $argsForDashboard += @('--model-dir', $folder) }
 if (-not $NoBrowser) { $argsForDashboard += '--open' }
-& $python.Source @pythonFlags @argsForDashboard
+& $python -E -s @argsForDashboard
 exit $LASTEXITCODE

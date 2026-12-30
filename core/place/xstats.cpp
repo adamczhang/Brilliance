@@ -11,13 +11,13 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <fcntl.h>
 #include <set>
-#include <unistd.h>
 
 namespace rad {
 
-static const char* xs_kind_name(int kind) {
+namespace {
+
+const char* xs_kind_name(int kind) {
     switch (kind) {
         case kXsPrefill: return "prefill";
         case kXsDecode:  return "decode";
@@ -26,6 +26,13 @@ static const char* xs_kind_name(int kind) {
         default:         return "?";
     }
 }
+
+/* A trunk pass's kind from its batch shape (RadBatch::n_seq_decode). */
+int xs_trunk_kind(int64_t n_seq, int64_t n_seq_decode) {
+    return n_seq_decode <= 0 ? kXsPrefill : n_seq_decode >= n_seq ? kXsDecode : kXsMixed;
+}
+
+}  /* namespace */
 
 /* ------------------------------------------------------------------ the map */
 
@@ -291,17 +298,18 @@ std::string xs_part_path(const std::string& path, int rank) {
     return path + ".rank" + std::to_string(rank) + ".part";
 }
 
-bool ExpertStats::read_part(int rank) {
-    FILE* f = std::fopen(xs_part_path(path_, rank).c_str(), "rb");
+bool ExpertStats::read_part(int rank, const std::string& part) {
+    FILE* f = std::fopen((part.empty() ? xs_part_path(path_, rank) : part).c_str(), "rb");
     if (!f) return false;
     uint64_t h[4] = {};
     std::vector<uint64_t> v;
     /* Bounded by what this map's tally can be, whatever the header says. */
     const size_t most = tallies_[(size_t)rank]->save().size();
-    const bool ok = std::fread(h, sizeof h[0], 4, f) == 4 && h[0] == kPartMagic && h[2] == most;
+    bool ok = std::fread(h, sizeof h[0], 4, f) == 4 && h[0] == kPartMagic && h[2] == most;
+    if (ok && !part.empty() && h[1] != 1) ok = false;   /* history parts must be final */
     if (ok) {
         v.resize(most);
-        if (std::fread(v.data(), sizeof v[0], most, f) != most) v.clear();
+        if (std::fread(v.data(), sizeof v[0], most, f) != most || std::fgetc(f) != EOF) v.clear();
     }
     std::fclose(f);
     if (v.empty() || words_hash(v.data(), v.size()) != h[3]) return false;
@@ -312,16 +320,8 @@ bool ExpertStats::read_part(int rank) {
 
 namespace {
 
-void put_u64s(std::string& o, const std::vector<uint64_t>& v) {
-    o += '[';
-    for (size_t i = 0; i < v.size(); ++i) {
-        if (i) o += ',';
-        o += std::to_string(v[i]);
-    }
-    o += ']';
-}
-
-void put_i32s(std::string& o, const std::vector<int32_t>& v) {
+template <typename T>
+void put_ints(std::string& o, const std::vector<T>& v) {
     o += '[';
     for (size_t i = 0; i < v.size(); ++i) {
         if (i) o += ',';
@@ -345,8 +345,6 @@ void put_kinds(std::string& o, F f) {
     o += '}';
 }
 
-}  /* namespace */
-
 std::string xs_json(const XsSnapshot& s) {
     std::string o;
     o.reserve(4096 + (size_t)s.n_layer * (size_t)std::max(s.n_expert, 1) * kXsKinds * 4);
@@ -365,9 +363,9 @@ std::string xs_json(const XsSnapshot& s) {
     o += "  \"n_trunk_layers\": " + std::to_string(s.n_trunk) + ",\n";
     o += "  \"n_experts\": " + std::to_string(s.n_expert) + ",\n";
     o += "  \"layer_experts\": ";
-    put_i32s(o, s.layer_experts);
+    put_ints(o, s.layer_experts);
     o += ",\n  \"top_k\": ";
-    put_i32s(o, s.top_k);
+    put_ints(o, s.top_k);
     o += ",\n  \"map\": [";
     for (size_t l = 0; l < s.how.size(); ++l) o += (l ? "," : "") + jstr(s.how[l]);
     o += "],\n  \"kinds\": [";
@@ -387,20 +385,20 @@ std::string xs_json(const XsSnapshot& s) {
         o += ",\n  \"";
         o += name;
         o += "\": ";
-        put_kinds(o, [&](std::string& x, int k) { put_u64s(x, v[k]); });
+        put_kinds(o, [&](std::string& x, int k) { put_ints(x, v[k]); });
     };
     per_layer("histograms", s.histograms);
     per_layer("passes", s.passes);
     per_layer("observed_tokens", s.obs_tokens);
     per_layer("selections", s.selections);
     o += ",\n  \"ranks\": {\"credited\": ";
-    put_u64s(o, s.rank_credited);
+    put_ints(o, s.rank_credited);
     o += ", \"unmapped\": ";
-    put_u64s(o, s.rank_unmapped);
+    put_ints(o, s.rank_unmapped);
     o += ", \"unclassified\": ";
-    put_u64s(o, s.rank_unclassified);
+    put_ints(o, s.rank_unclassified);
     o += ", \"dropped\": ";
-    put_u64s(o, s.rank_dropped);
+    put_ints(o, s.rank_dropped);
     o += "},\n  \"counts\": {";
     for (int k = 0; k < kXsKinds; ++k) {
         o += k ? ",\n    " : "\n    ";
@@ -408,13 +406,15 @@ std::string xs_json(const XsSnapshot& s) {
         o += ": [";
         for (size_t l = 0; l < s.counts[k].size(); ++l) {
             o += l ? ",\n      " : "\n      ";
-            put_u64s(o, s.counts[k][l]);
+            put_ints(o, s.counts[k][l]);
         }
         o += "\n    ]";
     }
     o += "\n  }\n}\n";
     return o;
 }
+
+}  /* namespace */
 
 int xs_write_atomic(const std::string& path, const std::string& text) {
     const int rc = write_file_atomic(path, text, 0666);
@@ -427,7 +427,7 @@ int xs_write_atomic(const std::string& path, const std::string& text) {
 
 int ExpertStats::init(const std::string& path, const XsMap& map, XsSnapshot info,
                       double interval_s, int only) {
-    if (path.empty() || map.n_rank <= 0 || only >= map.n_rank) return RAD_E_INVAL;
+    if (map.n_rank <= 0 || only >= map.n_rank) return RAD_E_INVAL;
     path_ = path;
     only_ = only;
     map_ = map;
@@ -453,6 +453,8 @@ int ExpertStats::init(const std::string& path, const XsMap& map, XsSnapshot info
     issued_rank_ = -1;
     for (size_t r = 0; r < R; ++r)
         if (counts_on_[r]) { issued_rank_ = (int32_t)r; break; }
+    /* Memory-only: no file at boot, no periodic writer, no writes at close. */
+    if (path_.empty()) return RAD_OK;
     /* The file appears at boot, so a path that cannot be written fails here, not 30 s in. */
     return write(false);
 }
@@ -489,6 +491,7 @@ XsSnapshot ExpertStats::snapshot() {
 
 int ExpertStats::write(bool final_) {
     std::lock_guard<std::mutex> lk(file_mu_);
+    if (path_.empty()) return RAD_OK;
     if (only_ > 0) {
         if (!counts(only_)) return RAD_OK;
         std::vector<uint64_t> v = tallies_[(size_t)only_]->save();
@@ -544,7 +547,7 @@ std::vector<int> ExpertStats::collect(const std::function<bool(int)>& left, int 
 }
 
 void ExpertStats::start() {
-    if (writer_.joinable()) return;
+    if (path_.empty() || writer_.joinable()) return;
     {
         std::lock_guard<std::mutex> lk(wmu_);
         wstop_ = false;
@@ -570,6 +573,28 @@ void ExpertStats::stop() {
 }
 
 ExpertStats::~ExpertStats() { stop(); }
+
+/* Memory-only parts reuse the rank-part format above: {magic, final, words, hash} and only
+ * numbers (no model text or path). The caller names each part for its job and rank, and removes
+ * this job's parts after the merge; read_part requires the final flag and an exact hash match. */
+int ExpertStats::save_history_part(int rank, const std::string& part_path, bool final_) {
+    if (part_path.empty() || rank < 0 || (size_t)rank >= tallies_.size()) return RAD_E_INVAL;
+    std::lock_guard<std::mutex> lk(file_mu_);
+    if (!counts_on_[(size_t)rank]) return RAD_OK;
+    std::vector<uint64_t> v = tallies_[(size_t)rank]->save();
+    const uint64_t h[4] = { kPartMagic, final_ ? 1ull : 0ull, v.size(),
+                            words_hash(v.data(), v.size()) };
+    v.insert(v.begin(), h, h + 4);
+    return write_file_atomic(part_path, v.data(), v.size() * sizeof v[0], 0600);
+}
+
+bool ExpertStats::load_history_part(int rank, const std::string& part_path) {
+    if (part_path.empty() || rank < 0 || (size_t)rank >= tallies_.size()) return false;
+    std::lock_guard<std::mutex> lk(file_mu_);
+    if (!read_part(rank, part_path)) return false;
+    counts_on_[(size_t)rank] = 1;
+    return true;
+}
 
 /* ------------------------------------------------------------------ --expert-profile */
 
@@ -630,25 +655,34 @@ int xs_profile_parse(const std::string& path, const std::string& text,
                 path.c_str());
         return RAD_E_INVAL;
     }
-    if (n_trunk && j.contains("n_trunk_layers") && j["n_trunk_layers"].is_number_integer()) {
-        /* int64, range-checked: read through int32, a value that wraps past 2^32 can land on
-         * exactly the layer count the "this profile is another model" refusal compares
-         * against -- the check the file would be escaping. */
-        const int64_t t = j["n_trunk_layers"].get<int64_t>();
-        if (t < 0 || t > INT32_MAX) {
-            RAD_ERR("--expert-profile: %s carries n_trunk_layers %lld, outside 0..%d",
-                    path.c_str(), (long long)t, (int)INT32_MAX);
-            return RAD_E_INVAL;
+    int64_t trunk = -1;
+    if (j.contains("n_trunk_layers") && j["n_trunk_layers"].is_number_integer()) {
+        /* int64/uint64, range-checked: read through int32, a value that wraps past 2^32 can land
+         * on the layer count a mismatch check compares against. Validate unconditionally even when
+         * n_trunk is null because draft-layer lookup below uses the parsed trunk bound. */
+        if (j["n_trunk_layers"].is_number_unsigned()) {
+            const uint64_t ut = j["n_trunk_layers"].get<uint64_t>();
+            if (ut > (uint64_t)INT32_MAX) {
+                RAD_ERR("--expert-profile: %s carries n_trunk_layers %llu, outside 0..%d",
+                        path.c_str(), (unsigned long long)ut, (int)INT32_MAX);
+                return RAD_E_INVAL;
+            }
+            trunk = (int64_t)ut;
+        } else {
+            const int64_t t = j["n_trunk_layers"].get<int64_t>();
+            if (t < 0 || t > INT32_MAX) {
+                RAD_ERR("--expert-profile: %s carries n_trunk_layers %lld, outside 0..%d",
+                        path.c_str(), (long long)t, (int)INT32_MAX);
+                return RAD_E_INVAL;
+            }
+            trunk = t;
         }
-        *n_trunk = (int32_t)t;
+        if (n_trunk) *n_trunk = (int32_t)trunk;
     }
     const auto& rows = j["counts"]["decode"];
     /* A draft head's layers (past the trunk's) run in draft passes only, so their decode counts
      * are zero and would leave them ranked by the container's prefill-heavy profile, cold, while
      * every drafting step routes through them. Such a layer ranks by its draft-pass counts. */
-    const int64_t trunk = j.contains("n_trunk_layers") && j["n_trunk_layers"].is_number_integer()
-                              ? j["n_trunk_layers"].get<int64_t>()
-                              : -1;
     const Json* draft = j["counts"].contains("draft") && j["counts"]["draft"].is_array()
                             ? &j["counts"]["draft"]
                             : nullptr;
@@ -667,7 +701,16 @@ int xs_profile_parse(const std::string& path, const std::string& text,
                 return false;
             }
         uint64_t sum = 0;
-        for (const auto& c : row) sum += c.get<uint64_t>();
+        for (const auto& c : row) {
+            const uint64_t v = c.get<uint64_t>();
+            if (v > UINT64_MAX - sum) {
+                RAD_ERR("--expert-profile: %s overflows uint64 count sum at %s layer %zu",
+                        path.c_str(), kind, l);
+                *rc = RAD_E_INVAL;
+                return false;
+            }
+            sum += v;
+        }
         if (sum == 0) return false;
         for (size_t e = 0; e < row.size(); ++e) {
             const uint64_t n = row[e].get<uint64_t>();

@@ -6,245 +6,39 @@
   <meta name="color-scheme" content="dark light">
   <title>Brilliance Desktop</title>
   <link rel="stylesheet" href="/dashboard.css">
-  <link rel="stylesheet" href="/goose_models.css">
-  <link rel="stylesheet" href="/goose_recipes.css">
-  <link rel="stylesheet" href="/goose_recipe_runs.css">
-  <link rel="stylesheet" href="/goose_schedules.css">
-  <link rel="stylesheet" href="/goose_history.css">
   <script type="module" src="/dashboard.js"></script>
-  <script type="module" src="/goose.js"></script>
-  <link rel="stylesheet" href="/goose_context.css">
-  <link rel="stylesheet" href="/goose_composer.css">
-  <link rel="stylesheet" href="/goose_tools.css">
-  <link rel="stylesheet" href="/goose_conversation.css">
-  <script type="module" src="/goose_recipes.js"></script>
-  <script type="module" src="/goose_recipe_runs.js"></script>
-  <script type="module" src="/goose_schedules.js"></script>
-  <link rel="stylesheet" href="/goose_settings_forms.css">
-  <script type="module" src="/updates.js"></script>
+  <script type="module" src="/desktop_engine.js"></script>
   <script type="module" src="/benchmarks.js"></script>
-  <link rel="stylesheet" href="/discover.css">
-  <script type="module" src="/discover.js"></script>
   <script type="module" src="/glossary.js"></script>
+  <link rel="stylesheet" href="/chat.css">
+  <script type="module" src="/chat.js"></script>
 </head>
 <body>
-  <aside class="rail">
-    <a class="brand" href="#chat" aria-label="Brilliance Desktop">
-      <span class="mark" aria-hidden="true">B</span>
-      <span><span class="brand-word">Brilliance<span aria-hidden="true">!</span></span> <small>Desktop</small></span>
-    </a>
+  <header class="app-bar">
+    <a class="brand" href="#models" aria-label="Brilliance Desktop"><span class="brand-word">Brilliance<span aria-hidden="true">!</span></span> Desktop</a>
     <nav aria-label="Workspaces">
-      <a class="nav-item" href="#chat" title="Sandbox" aria-current="page"><span class="nav-icon chat-icon" aria-hidden="true"></span>Sandbox<span id="sandbox-attention" class="attention-dot" hidden></span></a>
-      <a class="nav-item" href="#recipes" title="Recipes"><span class="nav-icon recipes-icon" aria-hidden="true"></span>Recipes</a>
-      <a class="nav-item" href="#models" title="Local Models"><span class="nav-icon models-icon" aria-hidden="true"></span>Local Models</a>
-      <a class="nav-item" href="#benchmarks" title="BetterBench"><span class="nav-icon bench-icon" aria-hidden="true"></span>BetterBench</a>
-      <a class="nav-item" href="#updates" title="Updates"><span class="nav-icon update-icon" aria-hidden="true"></span>Updates<span class="attention-dot" id="update-attention" hidden></span></a>
-      <button class="nav-item" id="open-welcome" type="button" title="Welcome"><span class="nav-icon welcome-icon" aria-hidden="true"></span>Welcome</button>
-      <button class="nav-item" id="open-help" type="button" title="Help"><span class="nav-icon help-icon" aria-hidden="true">?</span>Help</button>
-      <button class="nav-item" id="open-settings" type="button" title="Settings"><span class="nav-icon settings-icon" aria-hidden="true"></span>Settings</button>
+      <a class="nav-item" href="#models" aria-current="page">Models</a>
+      <a class="nav-item" href="#chat">Chat</a>
+      <a class="nav-item" href="#benchmarks">BetterBench</a>
     </nav>
-    <a class="server-status" href="#running-model">
+    <div class="actions">
+      <button class="quiet" id="open-settings" type="button">Settings</button>
+      <button class="quiet" id="open-help" type="button">Help</button>
+    </div>
+  </header>
+  <section class="server-status" aria-label="Brilliance Server">
+    <div class="server-line">
       <span class="status-dot" id="connection-dot" aria-hidden="true"></span>
-      <span><strong>Model</strong><span id="connection" role="status">Connecting</span></span>
-    </a>
-  </aside>
-
-  <dialog id="welcome" aria-labelledby="welcome-title">
-    <div class="welcome-heading">
-      <h1 id="welcome-title" tabindex="-1">Welcome to <span class="brand-word">Brilliance<span aria-hidden="true">!</span></span></h1>
-      <button id="welcome-close" class="secondary" type="button" aria-label="Close Welcome">&times;</button>
-    </div>
-    <div class="welcome-cards">
-      <section>
-        <h2><span class="brand-word">Brilliance<span aria-hidden="true">!</span></span> Desktop App</h2>
-        <p>Chat locally on your Radeon card. Goose powers Chat and Agent mode.</p>
-        <button id="welcome-start" class="primary" type="button">Get started</button>
-      </section>
-      <details id="welcome-developer">
-        <summary>Developer setup</summary>
-        <div class="welcome-tools">
-          <section>
-            <h2>Agent-driven</h2>
-            <textarea id="welcome-prompt" aria-label="Prompt to paste into your agent" rows="5" readonly></textarea>
-            <button id="welcome-copy" class="secondary" type="button" disabled>Copy prompt</button>
-            <p id="welcome-copy-status" role="status"></p>
-          </section>
-          <section>
-            <h2><span class="brand-word">Brilliance<span aria-hidden="true">!</span></span> Server</h2>
-            <p>Start the production API in Command Prompt for clients on this PC or the LAN.</p>
-            <code class="welcome-command">"Brilliance Server.cmd" &lt;profile&gt;</code>
-            <p class="hint">&lt;profile&gt; names a ready-made model setup, such as <code>minicpm5-2b-1card</code>.</p>
-            <span id="welcome-copy-command"></span>
-            <button class="secondary" type="button" data-welcome-doc="server" aria-controls="welcome-document" aria-expanded="false">Open server guide</button>
-          </section>
-        </div>
-      </details>
-    </div>
-    <div class="welcome-actions">
-      <label><input id="welcome-hide" type="checkbox" disabled> Don't show this again</label>
-      <button id="welcome-readme" class="quiet" data-welcome-doc="readme" aria-controls="welcome-document" aria-expanded="false" aria-label="Read the README" type="button"><span class="welcome-help-mark">?</span>: README</button>
-    </div>
-    <section id="welcome-document" hidden aria-labelledby="welcome-document-title">
-      <h2 id="welcome-document-title" tabindex="-1">README.txt</h2>
-      <div id="welcome-text" class="formatted"></div>
-    </section>
-    <p id="welcome-error" role="status"></p>
-  </dialog>
-
-  <main class="workspace">
-    <section class="view chat-view" id="chat" aria-labelledby="chat-title">
-      <header class="view-header sandbox-header">
-        <h1 id="chat-title" tabindex="-1">Sandbox</h1>
-        <div class="header-actions">
-          <div class="sandbox-selection">
-            <div data-sandbox-mount="models" hidden></div>
-            <label class="sr-only" for="chat-model">Goose model</label>
-            <select id="chat-model" disabled><option value="">No model loaded</option></select>
-            <label class="sr-only" for="chat-mode">Chat mode</label>
-            <select id="chat-mode" aria-describedby="chat-mode-help" title="Agent enables tools, subagents and extensions and adds about 2,400 prompt tokens per turn. Switching modes takes effect on the next message and rereads the conversation once.">
-              <option value="chat">Chat</option>
-              <option value="agent">Agent</option>
-            </select>
-            <span id="chat-mode-help" class="sr-only">Chat is a plain chat. Switch to Agent for tools, subagents and extensions, at about 2,400 more prompt tokens a turn. Switching an open chat applies from your next message, and the model re-reads the conversation once. New chats start in Chat. Review tool approval in Goose settings.</span>
-          </div>
-          <div class="sandbox-actions">
-            <button id="open-history" class="secondary" type="button">History</button>
-            <button id="clear-chat" class="secondary" type="button" aria-haspopup="dialog" disabled>New chat</button>
-            <button id="open-goose-settings" class="secondary" type="button" aria-haspopup="dialog" title="Tool approval, providers and model defaults">Goose settings</button>
-          </div>
-        </div>
-        <p class="hint sandbox-agent-note" aria-hidden="true">Agent enables tools, subagents and extensions (~2,400 extra prompt tokens per turn). Review tool approval in Goose settings.</p>
-        <div id="sandbox-history-actions" hidden></div>
-      </header>
-      <div data-sandbox-mount="recent" aria-label="Recent chats" hidden></div>
-      <div class="chat-main">
-        <details class="chat-workspace">
-          <summary id="workspace-summary">Working folder</summary>
-          <form id="workspace-form" class="input-row">
-            <label class="sr-only" for="workspace-path">Goose working folder</label>
-            <input id="workspace-path" placeholder="Use a dashboard session folder" maxlength="1024" spellcheck="false">
-            <button id="workspace-browse" type="button" class="secondary">Browse</button>
-            <button id="workspace-apply" type="submit" class="secondary">Use folder</button>
-          </form>
-          <p id="workspace-status" class="hint" role="status">Goose uses a dashboard session folder by default.</p>
-        </details>
-        <div id="sandbox-find" role="search" aria-label="Find in chat" hidden>
-          <label for="sandbox-find-query" class="sr-only">Find in chat</label>
-          <input id="sandbox-find-query" type="search" maxlength="200" placeholder="Find in chat" autocomplete="off">
-          <span id="sandbox-find-status" class="hint" role="status"></span>
-        </div>
-        <div class="conversation" role="log" aria-label="Conversation">
-          <p id="older-messages" class="hint" hidden>Earlier messages are available in History.</p>
-          <div id="conversation" class="thread">
-            <div class="empty" id="chat-empty">
-              <span class="mark" aria-hidden="true">B</span>
-              <h2 id="chat-empty-title">Load a model to start chatting</h2>
-              <p id="goose-setup" class="hint" hidden>
-                Goose ACP is the local assistant that chats with your model and asks before using tools.
-                <a href="https://github.com/aaif-goose/goose/releases/tag/v1.62.0" target="_blank" rel="noreferrer">Get Goose ACP</a>,
-                extract <code>goose-acp-x86_64-pc-windows-msvc.zip</code>, then restart with
-                <code>-Goose "C:\path\to\goose-acp.exe"</code>.
-              </p>
-              <section id="first-run" class="first-run" aria-labelledby="first-run-title" hidden>
-                <h3 id="first-run-title"></h3>
-                <p id="first-run-facts" class="hint"></p>
-                <div class="first-run-actions">
-                  <button type="button" class="primary" id="first-run-start">Download and start</button>
-                  <button type="button" class="secondary" id="first-run-starter" hidden></button>
-                </div>
-              </section>
-              <section id="quick-load" class="first-run" aria-labelledby="quick-load-title" hidden>
-                <h3 id="quick-load-title"></h3>
-                <p id="quick-load-facts" class="hint"></p>
-                <div class="first-run-actions">
-                  <button type="button" class="primary" id="quick-load-start">Load and chat</button>
-                </div>
-              </section>
-              <div class="first-run-actions">
-                <a class="primary button-link" href="#models" id="chat-open-models">Go to Local Models</a>
-                <button type="button" class="secondary" id="chat-open-file" hidden>Open .rad…</button>
-              </div>
-            </div>
-          </div>
-        </div>
-        <div class="chat-dock">
-          <p id="chat-limits" class="hint" hidden></p>
-          <p id="chat-engine-status" class="hint" role="status" hidden></p>
-          <div data-sandbox-mount="tools" hidden></div>
-          <div id="tool-permissions" aria-label="Pending tool requests"></div>
-          <details id="tool-activity" hidden><summary>Tool activity</summary><div id="tool-list" class="tool-list"></div></details>
-          <div data-sandbox-mount="context" hidden></div>
-          <div data-sandbox-mount="composer" hidden></div>
-          <div id="conversation-draft" aria-label="Replacement draft" hidden></div>
-          <div id="recipe-run-context" hidden></div>
-          <form id="chat-form" class="composer">
-            <div class="composer-field">
-              <label class="sr-only" for="prompt">Message</label>
-              <textarea id="prompt" rows="2" placeholder="Message Goose · / commands · @ files" maxlength="64000" disabled></textarea>
-              <ul id="attachment-previews" class="attachment-previews" aria-label="Attachments to send" hidden></ul>
-              <p id="stop-context-note" class="hint" hidden>Stopping starts the next turn with fresh context. Earlier messages stay in the transcript.</p>
-              <div class="composer-footer">
-                <input type="file" id="attachment-picker" aria-label="Choose attachments" multiple hidden>
-                <button type="button" id="attach-files" class="secondary" aria-describedby="attachment-status" disabled>Attach files</button>
-                <button type="button" id="chat-extensions-button" class="secondary" aria-haspopup="dialog" disabled>Extensions</button>
-                <div class="composer-actions">
-                  <button type="button" id="cancel-chat" class="secondary" hidden>Stop reply</button>
-                  <button id="send" type="submit" class="primary" disabled>Send</button>
-                </div>
-              </div>
-            </div>
-            <p id="attachment-status" class="hint" role="status" hidden></p>
-            <p id="chat-state" class="hint chat-state" role="status">Load a model to enable chat.</p>
-            <p id="chat-policy-error" class="hint error" role="alert" hidden></p>
-            <p id="chat-error" class="hint" role="status"></p>
-          </form>
-        </div>
+      <div class="identity" role="status">
+        <strong id="server-name">Brilliance Server</strong>
+        <span id="connection">Connecting…</span>
       </div>
-    </section>
-
-    <section class="view" id="recipes" aria-labelledby="recipes-title" hidden>
-      <header class="view-header">
-        <h1 id="recipes-title">Recipes</h1>
-        <div class="header-actions">
-          <button type="button" class="secondary" id="recipes-import">Import</button>
-          <button type="button" class="primary" id="recipes-new">New recipe</button>
-        </div>
-      </header>
-      <div class="view-body recipes-body">
-        <label class="recipes-search"><span class="sr-only">Search recipes</span><input type="search" id="recipes-search" maxlength="128" placeholder="Search recipes"></label>
-        <p class="hint" id="recipes-status" role="status"></p>
-        <ul class="recipes-list" id="recipes-list" aria-label="Saved recipes"></ul>
-        <div data-recipes-mount="schedules" hidden></div>
-      </div>
-    </section>
-
-    <section class="view models-view" id="models" aria-labelledby="models-title" hidden>
-      <header class="view-header">
-        <h1 id="models-title">Local Models</h1>
-        <div class="header-actions">
-          <button type="button" class="secondary" id="native-file" hidden>Open .rad…</button>
-          <button type="button" class="secondary" id="scan-settings-open">Scan folders…</button>
-        </div>
-      </header>
-      <section class="running-server" id="running-model" aria-labelledby="running-title" tabindex="-1">
-        <div>
-          <h2 id="running-title">Running now</h2>
-          <p id="running-identity">Checking server…</p>
-          <p id="running-limits" class="hint" role="status" hidden></p>
-        </div>
-        <div class="running-actions">
-          <button class="secondary" type="button" id="open-chat" hidden>Chat with the model</button>
-          <button class="secondary" type="button" id="stop" hidden>Stop</button>
-        </div>
-        <details id="monitor-access" hidden>
-          <summary>Server details</summary>
-          <p class="hint" hidden><span id="running-placement" hidden></span> <span id="held-term" data-glossary="held" hidden></span></p>
-          <p class="hint" id="running-budget"></p>
-          <button class="secondary" type="button" id="open-monitor" title="Opens Fleet in your browser" hidden>Server dashboard ↗</button>
-          <p class="hint"><code id="monitor-address"></code></p>
-          <p class="hint" id="monitor-instructions"></p>
-          <button class="secondary" type="button" id="copy-monitor-key" hidden>Copy this server’s API key</button>
-        </details>
+      <span class="hint" id="server-metrics"></span>
+      <a href="#running-model" id="server-details">Server details</a>
+      <a href="#chat" id="open-chat" class="button-link" hidden>Chat</a>
+      <button class="secondary" type="button" id="stop" hidden>Stop</button>
+    </div>
+        <p class="error" id="offline-message" role="alert" hidden></p>
         <p class="hint" id="running-message" role="status" hidden></p>
         <div class="load-progress" id="load-progress" hidden>
           <p id="load-stage"></p>
@@ -257,18 +51,29 @@
           <p class="hint" id="download-rate"></p>
           <button class="secondary" type="button" id="cancel-download">Cancel download</button>
         </div>
-      </section>
+  </section>
+  <main class="workspace">
+    <section class="view models-view" id="models" aria-labelledby="models-title">
+      <header class="view-header">
+        <h1 id="models-title" tabindex="-1">Models</h1>
+        <div class="actions">
+          <button type="button" class="secondary" id="scan-settings-open">Scan folders…</button>
+          <button type="button" class="secondary" id="native-file" disabled>Open .rad…</button>
+        </div>
+      </header>
       <div class="model-workbench">
-        <div class="catalog">
+        <section class="catalog" aria-label="Model library">
           <div class="catalog-controls">
-            <label class="sr-only" for="model-search">Search profiles</label>
-            <input id="model-search" type="search" placeholder="Search profiles" autocomplete="off">
-            <div class="filter-group" role="group" aria-label="Filter profiles">
-              <button type="button" data-filter="local" aria-pressed="false">My models</button>
-              <button type="button" data-filter="recommended" aria-pressed="true">Recommended</button>
-              <button type="button" data-filter="all" aria-pressed="false" aria-label="All profiles">All</button>
+            <div class="filter-group" role="group" aria-label="Model source">
+              <button type="button" data-filter="local" aria-pressed="true">Installed</button>
+              <button type="button" data-filter="verified" aria-pressed="false">Verified models</button>
             </div>
-            <label class="fit-toggle" id="fit-toggle"><input type="checkbox" id="show-unfit"> Show models that need more hardware</label>
+            <label class="sr-only" for="model-search">Search models</label>
+            <input id="model-search" type="search" placeholder="Search models (Ctrl+F)" autocomplete="off">
+            <div class="input-row" id="verified-filters" hidden>
+              <select id="verified-cards" aria-label="Tested GPU count"></select>
+              <select id="verified-check" aria-label="Tested capability"></select>
+            </div>
             <div id="scan-activity" class="scan-activity" hidden>
               <p id="scan-scope" class="hint" hidden></p>
               <p id="scan-progress" class="hint" role="status"></p>
@@ -277,31 +82,60 @@
           </div>
           <p id="catalog-status" class="hint" role="status" hidden></p>
           <div class="catalog-list" id="model-list" aria-label="Models and profiles"></div>
-          <button id="discover-link" type="button" class="quiet">Discover on Hugging Face</button>
-          <a class="catalog-link" href="https://github.com/adamczhang/Brilliance#recommended-models" target="_blank" rel="noreferrer">Official model list ↗</a>
-        </div>
-
+        </section>
         <div class="model-detail">
           <button class="quiet" id="models-back" type="button">‹ Back to models</button>
           <section class="model-selection" aria-labelledby="profile-title">
+            <p id="selection-kind" class="eyebrow"></p>
             <div class="detail-heading">
               <h2 id="profile-title" tabindex="-1">Select a model</h2>
+              <p class="hint" id="profile-filename" hidden></p>
               <p class="hint" id="profile-summary"></p>
+              <p id="selection-fit" class="fit-badge" hidden></p>
+              <p class="hint" id="model-provider" role="status" hidden></p>
               <p class="hint" id="profile-note" hidden></p>
             </div>
             <p class="hint" id="launch-message" role="status"></p>
+            <div id="selection-actions" hidden>
+              <p id="changes" class="hint" role="status" hidden></p>
+              <p id="load-blocked" class="hint"></p>
+              <div class="actions load-actions">
+                <button class="primary" id="start" form="launch" type="submit" aria-describedby="load-blocked changes" disabled>Load model</button>
+                <button class="primary" id="review-download" type="button" hidden>Review download…</button>
+                <button class="quiet" id="discard-settings" type="button" hidden>Discard changes</button>
+                <button class="quiet" id="reset-preset" type="button" hidden>Reset to preset</button>
+              </div>
+            </div>
+            <div id="verified-details" hidden></div>
             <details class="configuration-row" id="preset-picker" hidden>
               <summary>Preset <span id="preset-summary"></span></summary>
               <div id="preset-options"></div>
             </details>
-            <form id="launch" hidden>
-              <div id="discover-choice" hidden>
-                <p><strong>Community container, not tested with Brilliance.</strong> <span id="discover-choice-text"></span></p>
-                <button type="button" class="secondary" id="discover-clear">Use this profile’s own model</button>
+            <p class="hint" id="preset-facts"></p>
+            <section id="expert-options" aria-label="Preset expert settings" hidden>
+              <p id="expert-locked" class="hint" hidden>These settings are fixed for the verified configuration. Open a local file to choose other available presets.</p>
+              <div class="tuning">
+                <label>Expert offloading
+                  <select id="expert-offload" aria-describedby="expert-locked expert-help"></select>
+                </label>
+                <label>Dynamic expert caching
+                  <select id="expert-cache" aria-describedby="expert-locked expert-help"></select>
+                </label>
               </div>
+              <details>
+                <summary>How expert memory works</summary>
+                <div id="expert-help" class="hint">
+                  <p>Experts are parts of a model used as needed. Each choice selects an available preset for the next load. Open a local file to change a verified setup.</p>
+                  <p>VRAM keeps experts on the GPU. Offloading saves VRAM. The GPU can read pinned (locked) system RAM over PCIe. Streaming uses less locked memory by copying experts from ordinary RAM through small pinned staging buffers. When the preset allows file fallback, the engine can read missing experts from the model file. Copies and file reads can slow generation.</p>
+                  <p>Dynamic caching can promote frequently used experts into VRAM and evict less used ones to free space. Fixed (deterministic) placement keeps the initial layout and disables these moves and memory loans. It can still stream experts.</p>
+                  <p>These are preset settings. Check the running server’s startup log for placement and observed transfers.</p>
+                </div>
+              </details>
+            </section>
+            <form id="launch" hidden>
               <div class="load-options" role="group" aria-label="Load options">
                 <details id="patch-picker" hidden>
-                  <summary>Patch <span id="patch-summary"></span></summary>
+                  <summary>Advanced patch <span id="patch-summary"></span></summary>
                   <label class="sr-only" for="plugin">Model patch</label>
                   <select id="plugin" aria-describedby="patch-status" disabled></select>
                   <p id="patch-status" class="hint" role="status"></p>
@@ -322,7 +156,6 @@
                   <summary>Context <span id="context-summary"></span></summary>
                   <label>Context tokens <span data-glossary="context"></span> <input id="context" type="number" min="1" max="1048576" placeholder="Profile default"></label>
                 </details>
-                <p id="context-hint" class="hint" hidden>Sandbox uses about 6K tokens in Chat or 9K in Agent mode before your first message. 16,384 or more leaves room to chat.</p>
                 <details id="file-picker">
                   <summary>Model file <span id="file-summary"></span></summary>
                   <p class="hint file-info" id="model-info" aria-live="polite"></p>
@@ -372,25 +205,18 @@
                     <dl class="endpoint-details" id="estimate-components"></dl>
                     <p id="estimate-tiers-title" class="estimate-subhead" hidden>Expert placement</p>
                     <dl class="endpoint-details" id="estimate-tiers"></dl>
+                    <p id="estimate-streaming" class="hint" hidden></p>
                     <p id="estimate-unknown" class="hint"></p>
                     <p class="hint">KV capacity is a budget. Model-held memory is reported after loading. <span data-glossary="kv"></span></p>
                   </details>
                 </details>
               </div>
-              <p id="changes" class="hint" role="status" hidden></p>
-              <p id="load-blocked" class="hint"></p>
-              <div id="pipeline-command" class="pipeline-command" hidden><code id="pipeline-command-text"></code></div>
-              <div class="actions load-actions">
-                <button class="primary" id="start" type="submit" aria-describedby="load-blocked changes" disabled>Load model</button>
-                <button class="primary" id="review-download" type="button" hidden>Review download…</button>
-                <button class="quiet" id="discard-settings" type="button" hidden>Discard changes</button>
-                <button class="quiet" id="reset-preset" type="button" hidden>Reset to preset</button>
-              </div>
               <details id="profile-details" class="profile-details">
                 <summary>Details</summary>
                 <p class="hint" id="profile-name"></p>
+                <p class="hint" id="preset-credit"></p>
+                <p class="hint" id="profile-extensions" hidden></p>
                 <p class="hint terms">Profile <span data-glossary="profile"></span> Quant names <span data-glossary="quant"></span></p>
-                <div id="source-links" class="source-links"></div>
               </details>
             </form>
             <button type="button" class="secondary" id="recover-previous" hidden>Review previous setup</button>
@@ -398,115 +224,105 @@
               <summary>Last unsuccessful load</summary>
               <p id="last-attempt-info" class="hint"></p>
             </details>
-            <section id="client-api" class="model-section" aria-labelledby="client-api-title" hidden>
-                <h3 id="client-api-title">Local OpenAI-compatible API</h3>
-                <dl class="endpoint-details">
-                  <dt>Base URL</dt><dd><code id="client-base-url"></code> <span id="copy-base-url"></span></dd>
-                  <dt>Model ID</dt><dd><code id="client-model-id"></code> <span id="copy-model-id"></span></dd>
-                </dl>
-                <p class="hint">Configure your API client with your bearer key.</p>
-            </section>
-            <p id="connected-version" class="hint" hidden></p>
-            <details id="log-section" hidden><summary>Startup log</summary><pre id="log"></pre></details>
-            <section id="observed-resources" class="model-section" aria-labelledby="observed-resources-title" hidden>
-              <h3 id="observed-resources-title">Server resources</h3>
-              <div id="resources" class="resources"></div>
-              <p class="hint" id="gpu-note"></p>
-            </section>
           </section>
-          <details class="discover" id="discover" hidden>
-            <summary>Discover on Hugging Face <small class="hint">.rad models</small></summary>
-            <div class="discover-body">
-              <p class="hint">Popular Hugging Face repos with a <code>.rad</code> model file. Opening this section asks Hugging Face; nothing downloads until you review it. Fit badges are hints.</p>
-              <div class="discover-controls">
-                <div class="filter-group" role="group" aria-label="Discover lists">
-                  <button type="button" data-discover-list="downloads" aria-pressed="true">Most downloaded</button>
-                  <button type="button" data-discover-list="likes" aria-pressed="false">Most liked</button>
-                </div>
-                <button type="button" class="secondary" id="discover-refresh">Refresh</button>
-              </div>
-              <p class="hint" id="discover-updated"></p>
-              <p class="hint" id="discover-status" role="status" aria-live="polite"></p>
-              <ol class="discover-list" id="discover-list" aria-label="Most downloaded"></ol>
-            </div>
-          </details>
         </div>
+      </div>
+    </section>
+
+    <section class="view chat-view" id="chat" aria-labelledby="chat-title" hidden>
+      <header class="view-header">
+        <h1 id="chat-title" tabindex="-1">Chat <small>µPi</small></h1>
+        <button id="clear-chat" class="secondary" type="button" disabled>New chat</button>
+      </header>
+      <div class="chat-scroll">
+        <div id="chat-empty">
+          <h2 id="chat-empty-title">Load a model to start chatting</h2>
+          <a href="#models" id="chat-open-models">Choose a model</a>
+        </div>
+        <div id="conversation" role="log" aria-label="Conversation"></div>
+      </div>
+      <div class="chat-dock">
+        <p class="hint" id="chat-limits" hidden></p>
+        <p class="hint" id="chat-engine-status" hidden></p>
+        <p class="hint" id="chat-state" role="status"></p>
+        <p class="error" id="chat-error" role="alert"></p>
+        <form id="chat-form" class="composer">
+          <div id="agent-workspace" hidden>
+            <label for="workspace-path">Working folder</label>
+            <div class="input-row">
+              <input id="workspace-path" spellcheck="false" maxlength="1024" placeholder="Choose a local folder">
+              <button type="button" class="secondary" id="workspace-browse">Browse…</button>
+            </div>
+            <p class="hint">Agent mode can read files in this folder. Choose a folder you trust.</p>
+          </div>
+          <label class="sr-only" for="prompt">Message</label>
+          <textarea id="prompt" rows="3" maxlength="64000" placeholder="Message the loaded model…"></textarea>
+          <ul id="attachment-previews" aria-label="Images to send" hidden></ul>
+          <p id="attachment-status" class="hint" role="status"></p>
+          <div class="composer-actions">
+            <select id="chat-mode" aria-label="Chat mode">
+              <option value="chat">Chat</option>
+              <option value="agent">Agent</option>
+            </select>
+            <input type="file" id="attachment-picker" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+            <button type="button" id="attach-files" class="secondary">Add images</button>
+            <button type="button" id="cancel-chat" class="secondary" hidden>Stop reply</button>
+            <button id="send" class="primary" type="submit" disabled>Send</button>
+          </div>
+        </form>
       </div>
     </section>
 
     <section class="view" id="benchmarks" aria-labelledby="benchmarks-title" hidden>
       <header class="view-header"><h1 id="benchmarks-title">BetterBench</h1></header>
       <div class="view-body bench-body">
-        <section aria-labelledby="bench-config-title">
-          <h2 id="bench-config-title">Configure a run</h2>
+        <section id="bench-setup" aria-labelledby="bench-config-title" hidden>
+          <h2 id="bench-config-title">Quick speed test</h2>
+          <p class="hint" id="bench-description">Measure how many tokens your model generates per second.</p>
           <form id="bench-config">
-            <div class="bench-file-heading">
-              <label for="bench-local">Model file</label>
-              <button id="bench-use-models" type="button" class="quiet" hidden>Use Models selection</button>
-            </div>
-            <div class="input-row">
-              <select id="bench-local" aria-describedby="bench-model-status"><option value="">Choose a local file…</option></select>
-              <button id="bench-browse" class="secondary" type="button">Browse</button>
-            </div>
-            <details id="bench-file-path">
-              <summary>View or paste a path</summary>
-              <label for="bench-model">Local .rad path</label>
-              <input id="bench-model" spellcheck="false">
-              <span class="sr-only" id="bench-model-status"></span>
-            </details>
-            <label for="bench-profile">Model profile</label>
-            <select id="bench-profile" required aria-describedby="bench-profile-hint"></select>
-            <p id="bench-profile-hint" class="hint"></p>
-            <div class="load-options" role="group" aria-label="Model settings">
-              <details id="bench-patch-picker" hidden>
-                <summary>Model patch <span id="bench-patch-summary" class="summary-value"></span></summary>
-                <label for="bench-plugin" class="sr-only">Model patch</label>
-                <select id="bench-plugin" aria-describedby="bench-patch-status" disabled></select>
-                <p id="bench-patch-status" class="hint" role="status"></p>
-              </details>
-              <details id="bench-gpus">
-                <summary>GPUs <span class="summary-value" id="bench-gpu-summary" role="status"></span></summary>
-                <p id="bench-gpu-hint" class="hint"></p>
-                <div id="bench-cards" class="root-list" role="group" aria-label="Detected GPUs" aria-describedby="bench-gpu-hint"></div>
-                <button id="bench-clear-gpus" class="quiet" type="button">Clear selection</button>
-                <details id="bench-manual">
-                  <summary>Manual PCI order</summary>
-                  <label for="bench-buses">PCI buses, separated by commas</label>
-                  <input id="bench-buses" placeholder="Profile default" spellcheck="false" aria-describedby="bench-gpu-hint bench-gpu-summary">
-                </details>
-              </details>
-            </div>
-            <label for="bench-preset">Benchmark preset</label>
-            <select id="bench-preset"><option value="quick">Quick</option><option value="standard">Standard</option></select>
-            <fieldset id="bench-phases">
-              <legend>Phases</legend>
-              <label><input type="checkbox" value="decode" checked> Decode</label>
-              <label><input type="checkbox" value="prefill"> Prefill</label>
-              <label><input type="checkbox" value="concurrency"> Concurrency</label>
-            </fieldset>
-            <div class="load-options" role="group" aria-label="Benchmark options">
-              <details id="bench-options">
-                <summary>Options <span id="bench-options-summary" class="summary-value"></span></summary>
-                <div class="tuning">
-                  <label>Context tokens <input id="bench-context" type="number" min="1" max="1048576" placeholder="Profile default"></label>
-                  <label>Parallel requests <input id="bench-parallel" type="number" min="1" max="256" placeholder="Profile default"></label>
-                </div>
-                <fieldset class="tuning" id="bench-red-settings" disabled hidden>
-                  <legend>Scheduling estimates</legend>
-                  <label>Host RAM estimate (GiB) <input id="bench-ram" type="number" min="1" max="4096" placeholder="Estimate from model size"></label>
-                  <label>Estimated minutes <input id="bench-minutes" type="number" min="1" max="1440" value="5"></label>
-                </fieldset>
-              </details>
-            </div>
+            <p id="bench-model"></p>
+            <p id="bench-profile" class="hint"></p>
+            <a href="#models" id="bench-change">Choose a model</a>
             <p id="bench-notice" class="hint" role="status"></p>
-            <a id="bench-running-model" href="#running-model" hidden>Go to running model</a>
-            <p id="bench-error" class="error" role="alert" hidden></p>
             <p id="bench-needed" class="hint" role="status"></p>
-            <div class="actions"><button id="bench-launch" class="primary" type="submit" aria-describedby="bench-notice bench-needed" disabled>Run benchmark</button></div>
+            <div class="actions"><button id="bench-launch" class="primary" type="submit" aria-describedby="bench-notice bench-needed" disabled>Run speed test</button></div>
+            <details id="bench-options">
+              <summary>Advanced options <span id="bench-options-summary"></span></summary>
+              <label for="bench-preset">Benchmark preset</label>
+              <select id="bench-preset"><option value="quick">Quick</option><option value="standard">Standard</option></select>
+              <fieldset id="bench-phases">
+                <legend>Phases</legend>
+                <label><input type="checkbox" value="decode" checked> Decode</label>
+                <label><input type="checkbox" value="prefill"> Prefill</label>
+                <label><input type="checkbox" value="concurrency"> Concurrency</label>
+              </fieldset>
+                <details id="bench-gpus">
+                  <summary>GPUs <span class="summary-value" id="bench-gpu-summary"></span></summary>
+                  <p id="bench-gpu-hint" class="hint"></p>
+                  <div id="bench-cards" class="root-list" role="group" aria-label="Detected GPUs" aria-describedby="bench-gpu-hint"></div>
+                  <button id="bench-clear-gpus" class="quiet" type="button">Clear selection</button>
+                  <details id="bench-manual">
+                    <summary>Manual PCI order</summary>
+                    <label for="bench-buses">PCI buses, separated by commas</label>
+                    <input id="bench-buses" placeholder="Profile default" spellcheck="false" aria-describedby="bench-gpu-hint bench-gpu-summary">
+                  </details>
+                </details>
+                  <div class="tuning">
+                    <label>Context tokens <input id="bench-context" type="number" min="1" max="1048576" placeholder="Profile default"></label>
+                    <label>Parallel requests <input id="bench-parallel" type="number" min="1" max="256" placeholder="Profile default"></label>
+                  </div>
+                  <fieldset class="tuning" id="bench-red-settings" disabled hidden>
+                    <legend>Scheduling estimates</legend>
+                    <label>Host RAM estimate (GiB) <input id="bench-ram" type="number" min="1" max="4096" placeholder="Estimate from model size"></label>
+                    <label>Estimated minutes <input id="bench-minutes" type="number" min="1" max="1440" value="5"></label>
+                  </fieldset>
+            </details>
           </form>
         </section>
         <section aria-labelledby="bench-runs-title">
-          <h2 id="bench-runs-title">Runs</h2>
+          <h2 id="bench-runs-title">Results history</h2>
+          <p id="bench-unavailable" class="hint" role="status"></p>
+          <p id="bench-error" class="error" role="alert" hidden></p>
           <div id="bench-runs" class="folder-list"></div>
           <div id="bench-detail" hidden>
             <h3 id="bench-run-profile"></h3>
@@ -522,35 +338,50 @@
         </section>
       </div>
     </section>
-    <section class="view updates-view" id="updates" aria-labelledby="updates-title" hidden>
-      <header class="view-header"><h1 id="updates-title">Updates</h1></header>
-      <div class="view-body">
-        <h2 id="app-version">Loading app version…</h2>
-        <p id="app-commit" class="hint"></p>
-        <p id="update-preference" class="hint"></p>
-        <p id="update-status" role="status"></p>
-        <p id="update-asset" class="hint"></p>
-        <a id="update-notes" href="#" target="_blank" rel="noreferrer" hidden>Release notes</a>
-        <progress id="update-progress" aria-label="Installing update" hidden></progress>
-        <pre id="update-error" class="error" role="alert" hidden></pre>
-        <div class="actions">
-          <button id="check-update" type="button" class="secondary" disabled>Check for updates</button>
-          <button id="install-update" type="button" class="primary" hidden>Install update</button>
-          <button id="reopen-update" type="button" class="primary" hidden>Reopen Brilliance</button>
-        </div>
-        <details class="model-section" id="update-settings" hidden>
-          <summary>Update settings</summary>
-          <form id="update-settings-form">
-            <label>Release channel <select id="update-channel"><option value="stable">Stable</option><option value="prerelease">Prerelease</option></select></label>
-            <label class="extension-toggle"><input id="update-automatic" type="checkbox"> Check automatically</label>
-            <label class="extension-toggle" id="update-notify-option" hidden><input id="update-notify" type="checkbox"> Notify me in Windows when a new release is available</label>
-            <button class="secondary" type="submit">Save update settings</button>
-          </form>
-        </details>
-      </div>
-    </section>
   </main>
 
+  <dialog id="running-model" aria-labelledby="running-title">
+    <div class="panel-head">
+      <h2 id="running-title">Server details</h2>
+      <form method="dialog"><button class="secondary">Close</button></form>
+    </div>
+    <p id="running-identity"></p>
+    <p id="running-limits" class="hint" hidden></p>
+        <details id="monitor-access" hidden>
+          <summary>GPU placement and server dashboard</summary>
+          <p class="hint" hidden><span id="running-placement" hidden></span> <span id="held-term" data-glossary="held" hidden></span></p>
+          <p class="hint" id="running-budget"></p>
+          <button class="secondary" type="button" id="open-monitor" title="Opens Fleet in your browser" hidden>Server dashboard ↗</button>
+          <p class="hint"><code id="monitor-address"></code></p>
+          <p class="hint" id="monitor-instructions"></p>
+          <p class="hint" id="monitor-feedback" role="status"></p>
+          <button class="secondary" type="button" id="copy-monitor-key" hidden>Copy this server’s API key</button>
+        </details>
+            <section id="client-api" class="model-section" aria-labelledby="client-api-title" hidden>
+                <h3 id="client-api-title">Local OpenAI-compatible API</h3>
+                <dl class="endpoint-details">
+                  <dt>Base URL</dt><dd><code id="client-base-url"></code> <span id="copy-base-url"></span></dd>
+                  <dt>Model ID</dt><dd><code id="client-model-id"></code> <span id="copy-model-id"></span></dd>
+                </dl>
+                <p class="hint">Configure your API client with your bearer key.</p>
+            </section>
+            <p id="connected-version" class="hint" hidden></p>
+            <details id="log-section" hidden>
+              <summary>Startup log and expert streaming</summary>
+              <section id="expert-streaming" class="formatted" hidden>
+                <h3>Expert streaming</h3>
+                <p class="hint">Placement can change during use. Transfer counts may appear only after the server stops.</p>
+                <p id="expert-figures"></p>
+              </section>
+              <div id="log-actions" class="actions"><span id="log-source" class="hint"></span></div>
+              <pre id="log"></pre>
+            </details>
+            <section id="observed-resources" class="model-section" aria-labelledby="observed-resources-title" hidden>
+              <h3 id="observed-resources-title">Server resources</h3>
+              <div id="resources" class="resources"></div>
+              <p class="hint" id="gpu-note"></p>
+            </section>
+  </dialog>
   <dialog id="settings" aria-labelledby="settings-title">
     <div class="panel-head">
       <h2 id="settings-title">Settings</h2>
@@ -566,83 +397,77 @@
     <label id="tray-setting" class="extension-toggle" hidden>
       <input id="keep-running" type="checkbox"> Keep running in the notification area when closed
     </label>
-    <label class="extension-toggle">
-      <input id="show-discover" type="checkbox" checked> Show Discover (Hugging Face model lists) in Local Models
-    </label>
+    <p class="hint" id="app-versions" hidden></p>
     <p class="hint" id="settings-status" role="status"></p>
   </dialog>
 
   <dialog id="new-chat-dialog" aria-labelledby="new-chat-title" aria-describedby="new-chat-description">
     <div class="panel-head"><h2 id="new-chat-title">Start a new chat?</h2></div>
-    <p id="new-chat-description">Your unsent message will be cleared. The current conversation stays in History.</p>
+    <p id="new-chat-description">This clears the current conversation and any unsent message.</p>
     <form method="dialog" class="actions">
       <button type="submit" value="cancel" class="secondary" autofocus>Cancel</button>
-      <button type="submit" value="start" class="primary">Start new chat</button>
+      <button type="submit" value="start" id="new-chat-confirm" class="primary">Start new chat</button>
     </form>
   </dialog>
-
-  <dialog id="replace-draft-dialog" aria-labelledby="replace-draft-title" aria-describedby="replace-draft-description">
-    <h2 id="replace-draft-title">Replace your draft?</h2>
-    <p id="replace-draft-description">This prompt will replace your unsent message, attachments and file references.</p>
-    <form method="dialog" class="actions">
-      <button type="submit" value="cancel" class="secondary" autofocus>Cancel</button>
-      <button type="submit" value="replace" class="primary">Replace draft</button>
-    </form>
-  </dialog>
-
-  <dialog id="goose-settings" aria-labelledby="goose-settings-title">
+  <dialog id="help" aria-labelledby="help-title">
     <div class="panel-head">
-      <h2 id="goose-settings-title">Goose settings</h2>
-      <form method="dialog"><button class="secondary" type="submit">Close</button></form>
+      <h2 id="help-title">Help</h2>
+      <form method="dialog"><button class="secondary">Close</button></form>
     </div>
-    <p id="goose-settings-status" class="hint" role="status"></p>
-    <div data-sandbox-mount="settings" hidden></div>
-    <div id="goose-settings-fields" hidden>
-      <form id="goose-mode-form" aria-labelledby="goose-behavior-title">
-        <h3 id="goose-behavior-title">Chat behavior</h3>
-        <label>Tool approval
-          <select id="goose-mode" aria-describedby="goose-mode-scope goose-mode-description"></select>
-        </label>
-        <p id="goose-mode-scope" class="hint">Saving can change tool approval in the current chat if it’s idle.</p>
-        <p id="goose-mode-description" class="hint"></p>
-        <label class="extension-toggle"><input type="checkbox" id="goose-auto-naming"> Automatically name chats</label>
-        <button class="primary" type="submit">Save chat settings</button>
-      </form>
-      <div id="goose-tool-permission-editor"></div>
-      <details class="model-section" id="goose-provider-setup">
-        <summary>Provider and model <span class="hint">Applies to new chats</span></summary>
-        <form id="goose-defaults-form" aria-label="Provider and model defaults">
-          <label>Default provider <select id="goose-provider" aria-describedby="goose-provider-description"></select></label>
-          <p id="goose-provider-description" class="hint"></p>
-          <label id="goose-model-label">Default model <input id="goose-default-model" list="goose-model-options" maxlength="1024"></label>
-          <datalist id="goose-model-options"></datalist>
-          <p class="hint">External keys are shared through Windows Credential Manager.</p>
-          <div id="goose-provider-fields"></div>
-          <button class="secondary" type="submit">Save provider and model</button>
-        </form>
+    <p>In Models, choose a local .rad file or check a tested configuration under Verified models. Review the files and destination before downloading.</p>
+    <p>Load a chat model for a quick check with µPi.</p>
+    <section id="help-tools" aria-labelledby="help-tools-title">
+      <h3 id="help-tools-title">Tools by task</h3>
+      <p class="hint">Open PowerShell in the active Full or Server folder. With standalone Desktop, use the selected engine’s folder. Replace the sample paths and process ID with yours.</p>
+      <details>
+        <summary>Check your GPU</summary>
+        <p>In Models, select a model and open GPUs to see the cards and PCI bus numbers. For an RX 9060 or RX 9070, Full includes a validation kit. Read <code>docs\VALIDATE-RDNA4.md</code> before using <code>tools\validate-rdna4.ps1</code>.</p>
       </details>
-      <div id="goose-structured-settings"></div>
-      <details class="model-section" id="goose-hints-settings">
-        <summary>.goosehints</summary>
-        <form id="goose-hints-form">
-          <label><span id="goose-hints-path"></span><textarea id="goose-hints" rows="5"></textarea></label>
-          <p class="hint error" id="goose-hints-error" role="status"></p>
-          <button id="goose-save-hints" class="secondary" type="submit" disabled>Save hints</button>
-        </form>
+      <details>
+        <summary>Inspect a model</summary>
+        <p>In Full, read the metadata in a local .rad file with <code>.\bin\rad-info.exe --meta "C:\Models\model.rad"</code>.</p>
       </details>
+      <details>
+        <summary>Convert or export a model</summary>
+        <p>In Full, use <code>.\bin\rad-convert.exe --help</code> for CPU conversion options or <code>.\bin\rad-export.cmd --list-recipes</code> for fine-tuned checkpoints. See Reference for examples.</p>
+      </details>
+      <details>
+        <summary>Check model speed</summary>
+        <p>Open Performance for published measurements or BetterBench → Results history for saved runs. To measure a chat model in Full’s Desktop, select it in Models, stop the server and open BetterBench.</p>
+        <p>Standalone Desktop comes without the test runtime, even when connected to Full. To supply your own, set <code>BRILLIANCE_BETTERBENCH_PYTHON</code> to the full path of a Python executable with BetterBench and NumPy installed, then reopen Desktop.</p>
+      </details>
+      <details>
+        <summary>Prepare a support report</summary>
+        <p>In Full or Server, copy a log to a local folder and choose a new output folder. For example, run <code>.\runtime\python\python.exe -I -B engine\manage.py support -Prepare -Log "C:\Reports\server.log" -OutputDirectory "C:\Reports\review"</code>.</p>
+        <p>This saves a local report. Review every file before sharing. See Troubleshooting for log locations and privacy checks.</p>
+      </details>
+      <details>
+        <summary>Diagnose a stalled server</summary>
+        <p>After a driver reset or HIP error 719, stop GPU work, save your work and reboot.</p>
+        <p>For a stall, find the server’s PID in Task Manager → Details. In Full or Server, capture thread stacks with <code>.\bin\brl-stacks.exe 1234</code> before requesting a graceful stop. Never force a GPU process to exit.</p>
+      </details>
+    </section>
+    <h3>Guides</h3>
+    <div class="actions" role="group" aria-label="Guides">
+      <button type="button" data-guide="dashboard" class="secondary">Desktop</button>
+      <button type="button" data-guide="server" class="secondary">Server</button>
+      <button type="button" data-guide="support" class="secondary">Models</button>
+      <button type="button" data-guide="performance" class="secondary">Performance</button>
+      <button type="button" data-guide="reference" class="secondary">Reference</button>
+      <button type="button" data-guide="troubleshooting" class="secondary">Troubleshooting</button>
     </div>
-  </dialog>
-
-  <dialog id="chat-extensions" aria-labelledby="chat-extensions-title">
-    <div class="panel-head">
-      <h2 id="chat-extensions-title">Chat extensions</h2>
-      <form method="dialog"><button class="secondary" type="submit">Close</button></form>
+    <div class="actions" role="group" aria-label="Other documents">
+      <button type="button" data-guide="readme" class="quiet">README</button>
+      <button type="button" data-guide="agent" class="quiet">Agent instructions</button>
+      <button type="button" data-guide="terms-of-use" class="quiet">Terms of use</button>
     </div>
-    <p class="hint">Changes here apply to this conversation. Manage defaults in Goose settings.</p>
-    <p id="chat-extensions-status" class="hint" role="status"></p>
-    <div id="chat-extension-inventory"></div>
+    <p id="guide-error" class="error" role="alert"></p>
+    <section id="guide-document" hidden>
+      <p class="eyebrow" id="guide-name"></p>
+      <h3 id="guide-document-title" tabindex="-1"></h3>
+      <div id="guide-text" class="formatted"></div>
+    </section>
   </dialog>
-
   <dialog id="scan-settings" aria-labelledby="scan-settings-title">
     <div class="panel-head">
       <h2 id="scan-settings-title">Local model scan</h2>
@@ -675,101 +500,6 @@
     </form>
   </dialog>
 
-  <dialog id="update-confirm" aria-labelledby="update-confirm-title">
-    <div class="panel-head"><h2 id="update-confirm-title">Install update</h2></div>
-    <p id="update-confirm-details"></p>
-    <div class="actions">
-      <button id="cancel-update" type="button" class="secondary">Cancel</button>
-      <button id="confirm-update" type="button" class="primary">Install</button>
-    </div>
-  </dialog>
-  <dialog id="history" aria-labelledby="history-title">
-    <div class="panel-head"><h2 id="history-title">Chat history</h2><button id="close-history" type="button" class="quiet">Close</button></div>
-    <p class="hint" id="history-policy"></p>
-    <label class="sr-only" for="history-search">Search history</label>
-    <div class="history-search-row">
-      <input id="history-search" type="search" maxlength="200" placeholder="Search saved chats" autocomplete="off">
-      <div id="history-transfer-actions"></div>
-      <input id="history-import-file" type="file" accept=".json,.md,.markdown" hidden>
-    </div>
-    <p class="hint" id="history-status" role="status"></p>
-    <div id="history-list" class="folder-list"></div>
-    <section id="history-detail" hidden>
-      <h3 id="saved-title"></h3>
-      <div id="history-page" class="actions"></div>
-      <div id="saved-messages" class="saved-messages"></div>
-      <p class="hint" id="saved-model"></p>
-      <div class="actions">
-        <button id="resume-chat" type="button" class="primary">Continue chat</button>
-        <button id="history-load-model" type="button" class="secondary" hidden>Find model</button>
-        <button id="history-choose-provider" type="button" class="secondary" hidden>Choose provider</button>
-        <button id="rename-saved-chat" type="button" class="secondary">Rename</button>
-        <button id="export-saved-chat" type="button" class="secondary">Export transcript</button>
-        <button id="delete-chat" type="button" class="secondary">Delete chat</button>
-      </div>
-    </section>
-  </dialog>
-  <dialog id="history-rename" aria-labelledby="history-rename-title">
-    <div class="panel-head">
-      <h2 id="history-rename-title">Rename chat</h2>
-      <button id="history-rename-close" type="button" class="quiet">Cancel</button>
-    </div>
-    <form id="history-rename-form" class="input-row">
-      <label for="history-rename-value" class="sr-only">Chat title</label>
-      <input id="history-rename-value" required maxlength="100" autocomplete="off" autofocus>
-      <button id="history-rename-save" class="primary">Save</button>
-    </form>
-    <p id="history-rename-status" class="error" role="status"></p>
-  </dialog>
-  <dialog id="history-transfer" aria-labelledby="history-transfer-title">
-    <div class="panel-head">
-      <h2 id="history-transfer-title">Transfer transcript</h2>
-      <button id="history-transfer-close" type="button" class="quiet">Close</button>
-    </div>
-    <form id="history-transfer-form">
-      <label id="history-export-choice" for="history-export-format">Format
-        <select id="history-export-format">
-          <option value="brilliance">Brilliance JSON</option>
-          <option value="goose">Goose JSON</option>
-          <option value="markdown">Markdown</option>
-        </select>
-      </label>
-      <label id="history-media-choice" class="check">
-        <input id="history-include-media" type="checkbox"> Include image and media bytes
-      </label>
-      <p id="history-transfer-status" class="hint" role="status"></p>
-      <section id="history-transfer-preview" aria-label="Transcript preview"></section>
-      <div class="actions">
-        <button id="history-transfer-review" class="secondary">Review transcript</button>
-        <button id="history-transfer-confirm" type="button" class="primary" hidden></button>
-      </div>
-    </form>
-  </dialog>
-  <dialog id="conversation-review" aria-labelledby="conversation-review-title">
-    <h2 id="conversation-review-title">Review conversation</h2>
-    <p id="conversation-review-counts"></p>
-    <p id="conversation-review-alternative" hidden>Goose groups some messages at the same timestamp or has compacted this turn. This preview shows the nearest supported boundary.</p>
-    <ol id="conversation-review-prefix" class="conversation-preview"></ol>
-    <p id="conversation-review-folder" class="hint"></p>
-    <details id="conversation-review-suffix-details" hidden>
-      <summary id="conversation-review-suffix-label">Messages to replace</summary>
-      <ol id="conversation-review-suffix" class="conversation-preview"></ol>
-    </details>
-    <div id="conversation-replacement" hidden>
-      <label for="conversation-replacement-text">Replacement prompt</label>
-      <textarea id="conversation-replacement-text" maxlength="64000"></textarea>
-      <label id="conversation-retain-label">
-        <input id="conversation-retain-attachments" type="checkbox">
-        <span>Reuse original attachments</span>
-      </label>
-    </div>
-    <p id="conversation-review-status" class="hint" role="status"></p>
-    <div id="conversation-result"></div>
-    <div class="actions">
-      <button id="conversation-review-close" type="button" class="secondary">Close</button>
-      <button id="conversation-confirm" type="button" hidden>Create fork</button>
-    </div>
-  </dialog>
   <dialog id="picker" aria-labelledby="picker-title">
     <div class="panel-head"><h2 id="picker-title">Choose a model file</h2><button id="close-picker" type="button" class="quiet">Close</button></div>
     <form id="folder-form" class="input-row"><label class="sr-only" for="folder">Model folder</label><input id="folder" placeholder="Enter a local folder" spellcheck="false" required><button class="secondary">Open folder</button></form>
@@ -788,12 +518,6 @@
     </div>
     <p class="hint" id="download-space" role="status"></p>
     <p class="hint" id="download-package" hidden>This folder is inside the Brilliance folder. Deleting the Brilliance folder deletes these models. To keep them apart, enter another folder and choose Check folder.</p>
-    <div id="download-community" hidden>
-      <p><strong>Community container, not tested with Brilliance.</strong></p>
-      <p id="download-community-profile"></p>
-      <p id="download-community-size"></p>
-      <p id="download-community-risk"></p>
-    </div>
     <ul id="download-files"></ul>
     <p class="hint" id="download-note" hidden></p>
     <p class="hint" id="download-size"></p>

@@ -75,17 +75,10 @@ static inline int64_t bound_bucket(int64_t v, int64_t min_q) {
     return (v + q - 1) / q * q;
 }
 
-/* A negative device status inside build() aborts the step: there is no fallback, and a partially
- * staged batch is worse than none. */
-#define RAD_TRY_NULL(expr)                                                                     \
-    do { int _s = (expr);                                                                      \
-         if (_s < 0) { RAD_ERR("step batch: %s -> %s", #expr, rad_strerror(_s));               \
-                       return nullptr; } } while (0)
-
 template <class T>
 static T* carve(char* base, int64_t& off, int64_t n) {
+    if (n <= 0) return nullptr;
     int64_t o = off;
-    if (n < 0) n = 0;
     off = align_up(off + n * (int64_t)sizeof(T), k_carve_align);
     return base ? reinterpret_cast<T*>(base + o) : nullptr;
 }
@@ -394,6 +387,7 @@ int BatchBuilder::init(Program& prog, const Config& cfg, const ChunkGeometry& ge
         if (!r.prog) return RAD_E_INVAL;
     RAD_TRY(layout(prog, cfg));
     RAD_TRY(alloc_set(set_, prog.kv_groups));
+    seq_views_.reserve(prog.kv_groups.size() * (size_t)max_seqs_);
     out_next_ = 0;
     out_last_ = -1;
     reasoning_rows_on_ = prog.reasoning_rows;   /* rad_declare_reasoning_rows */
@@ -533,6 +527,20 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
         d.capacity = n;
         d.buf = &b;
         d.off = derived_bytes_;
+        /* A handle is a position in one rank's own buffer table, and the tables may differ: a
+         * rank without attention may omit rope tables, so the first rank's handle can name
+         * another buffer on that rank whose memory a smaller arena level may have lent to
+         * experts. The buffer name is the same on every rank. */
+        for (const RankIO& r : ranks_) {
+            const auto& bufs = r.prog->buffers;
+            size_t h = 1;
+            while (h < bufs.size() && (bufs[h].decl.kind != RAD_BUF_DERIVED || bufs[h].name != b.name)) ++h;
+            if (h == bufs.size()) {
+                RAD_ERR("derived buffer '%s' is not declared on every rank", b.name.c_str());
+                return RAD_E_NOTFOUND;
+            }
+            d.rank_handle.push_back((rad_buf)h);
+        }
         if (std::strcmp(d.name, "projection_on_rows") == 0 && proj_on_handle_ == RAD_NULL_HANDLE)
             proj_on_handle_ = d.handle;
 
@@ -831,12 +839,11 @@ extern "C" const uint8_t* rad_batch_reasoning_rows(const RadBatch* b) {
     return nullptr;
 }
 
-BatchBuilder::~BatchBuilder() { rr_drop(this); }
-
 void BatchBuilder::fini() {
     rr_drop(this);
     free_media();
     free_set(set_);
+    ranks_.clear();
     derived_.clear();
 }
 
@@ -902,8 +909,8 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int32_t step, in
         for (size_t ri = 0; ri < ranks_.size(); ++ri) {
             if (ri > 0 && defer_followers_) break;
             const RankIO& io = ranks_[ri];
-            if (d.handle >= io.prog->buffers.size()) return RAD_E_STATE;
-            void* dst = io.prog->buffers[d.handle].ptr;
+            if (d.rank_handle[ri] >= io.prog->buffers.size()) return RAD_E_STATE;
+            void* dst = io.prog->buffers[d.rank_handle[ri]].ptr;
             if (!dst) {
                 RAD_ERR("derived buffer '%s' has no arena slot; the buffer plan has not run",
                         d.buf->name.c_str());
@@ -973,10 +980,8 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
         for (int64_t i = 0; i < n_seq; ++i) {
             const StepEntry& e = plan.e[(size_t)i];
 
-            /* One lookup of the sequence for everything below (IKVManager::seq_group); the
-             * change mark is taken with it, for a paged group only, as take_table_changes was. */
-            SeqGroupView gv;
-            kv.seq_group(e.seq, (int32_t)gi, L.paged, &gv);
+            /* Reuse the view gathered in build() so KVManager is queried once per (group, seq). */
+            const SeqGroupView& gv = seq_views_[gi * (size_t)n_seq + (size_t)i];
             /* A state group's row starts at 0 and carries no window, as before the view: only a
              * paged group was ever asked. */
             int64_t first = L.paged ? gv.first : 0;
@@ -1216,7 +1221,9 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
 const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, int step,
                                     BuildFault* fault) {
     if (fault) *fault = BuildFault{};
+    bool took_changes = false;
     auto fail = [&](int st, uint64_t seq = 0, const char* why = nullptr) -> const RadBatch* {
+        if (took_changes) forget_tables();
         if (fault) *fault = BuildFault{ st < 0 ? st : RAD_E_STATE, seq, why };
         return nullptr;
     };
@@ -1254,14 +1261,18 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
      * the bound's grid. A longer table takes its own rounded length. */
     const int64_t reach = ctx_bound + max_q + 2 * ((int64_t)std::max(plan.n_spec, 0) + 1);
     int64_t pay_need = 0;   /* payload if every row were restaged whole */
+    seq_views_.resize(s.groups.size() * (size_t)n_seq);
     for (size_t gi = 0; gi < s.groups.size(); ++gi) {
         int64_t pitch = 1;
-        if (kvgeom_.g[gi].paged) {
-            int64_t need = 1;
-            for (int64_t i = 0; i < n_seq; ++i) {
-                const int64_t n = (int64_t)kv.block_table(plan.e[(size_t)i].seq, (int32_t)gi).size();
-                if (n > need) need = n;
-            }
+        const bool paged = kvgeom_.g[gi].paged;
+        int64_t need = 1;
+        for (int64_t i = 0; i < n_seq; ++i) {
+            SeqGroupView& gv = seq_views_[gi * (size_t)n_seq + (size_t)i];
+            kv.seq_group(plan.e[(size_t)i].seq, (int32_t)gi, paged, &gv);
+            if (paged && (int64_t)gv.bt_n > need) need = (int64_t)gv.bt_n;
+        }
+        if (paged) {
+            took_changes = true;
             const int64_t bs = kvgeom_.g[gi].block_size > 0 ? kvgeom_.g[gi].block_size : 1;
             const int64_t gq = (k_bound_tokens + bs - 1) / bs;
             pitch = ((reach + bs - 1) / bs + gq - 1) / gq * gq;
@@ -1310,7 +1321,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     int64_t n_out = 0, n_dout = 0;
     int32_t rope_mixed = 0;
     int64_t n_mm = 0;
-    if (s.h_mmcu) s.h_mmcu[0] = 0;
+    if (cross_ && s.h_mmcu) s.h_mmcu[0] = 0;
     int64_t n_bidi = 0, vl_rows = 0;
     if (mm_on_ && s.h_vl) std::memset(s.h_vl, 0, (size_t)max_tok_ * sizeof(int32_t));
     bool reasoning_rows = false;
@@ -1412,7 +1423,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
          * and bit 2 is CAST prompt-end router read (phase == 1). */
         if (cvec_cast_ && cvec_cast_->enabled) {
             cvec_rows |= cvec_cast_entry_mask(e, *cvec_cast_);
-            if (s.h_cvec_init) {
+            if (proj_on_handle_ != RAD_NULL_HANDLE && s.h_cvec_init) {
                 AdvCvecInit* ci = reinterpret_cast<AdvCvecInit*>(s.h_cvec_init);
                 if (plan.draft_pass == 0 && !e.dev && e.produces_token)
                     cvec_fill_init(e, *cvec_cast_, &ci[i]);
@@ -1482,7 +1493,8 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
              * point the rows past the keys this pass wrote, so a picture after the first chunk was
              * read as nothing. A full group starts at 0, so without a window group the end stays
              * absolute. */
-            const int64_t w0 = bidi_grp_ >= 0 ? kv.first_block_pos(e.seq, bidi_grp_) : 0;
+            const int64_t w0 = bidi_grp_ >= 0
+                ? seq_views_[(size_t)bidi_grp_ * (size_t)n_seq + (size_t)i].first : 0;
             const int64_t n0 = n_bidi;
             const int64_t c0 = e.ctx_len, c1 = c0 + e.n_tokens, T = max_tok_;
             /* RopeLayout::runs is documented ascending and pairwise disjoint, and the slice
@@ -1495,7 +1507,9 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             for (const mm::RopeLayout::Run& run : pm.rope.runs) {
                 const int64_t a = std::max<int64_t>(run.tok, c0);
                 const int64_t b = std::min<int64_t>((int64_t)run.tok + run.n, c1);
-                if (a >= b || pm.items[(size_t)run.item].item->kind == mm::Kind::Audio) continue;
+                if (a >= b || run.item < 0 || (size_t)run.item >= pm.items.size() ||
+                    !pm.items[(size_t)run.item].item ||
+                    pm.items[(size_t)run.item].item->kind == mm::Kind::Audio) continue;
                 if (a < prev_b) {
                     static std::atomic<bool> said{false};
                     if (log_once(said))
@@ -1931,8 +1945,9 @@ int BatchBuilder::upload_follower(int rank, uint64_t build) {
         const bool tail = !std::strcmp(d.name, "prefill_tail") ||
                           !std::strcmp(d.name, "prefill_tail_anchors");
         if (tail && d.produced <= 1) continue;   /* as run_derivations: host-only */
-        if (d.handle >= io.prog->buffers.size()) return RAD_E_STATE;
-        void* dst = io.prog->buffers[d.handle].ptr;
+        const rad_buf handle = d.rank_handle[(size_t)rank];
+        if (handle >= io.prog->buffers.size()) return RAD_E_STATE;
+        void* dst = io.prog->buffers[handle].ptr;
         if (!dst) return RAD_E_STATE;
         RAD_TRY(rad_memcpy_async(dst, p.derived + d.off, d.produced * (int64_t)sizeof(int32_t),
                                  io.stream));
@@ -2147,9 +2162,11 @@ const RadBatch* BatchBuilder::apply_span(const uint8_t* rec, int64_t bytes, uint
                           !std::strcmp(d.name, "prefill_tail_anchors");
         if (tail && d.produced <= 1) continue;
         if (d.produced <= 0) continue;
-        if (d.handle >= io.prog->buffers.size() || !io.prog->buffers[d.handle].ptr)
+        // A PPC follower owns only its local program, at index zero in this builder.
+        const rad_buf handle = d.rank_handle[0];
+        if (handle >= io.prog->buffers.size() || !io.prog->buffers[handle].ptr)
             return fail(fmt("derived buffer '%s' has no address on this rank", d.name));
-        st = rad_memcpy_async(io.prog->buffers[d.handle].ptr, set_.h_derived + d.off,
+        st = rad_memcpy_async(io.prog->buffers[handle].ptr, set_.h_derived + d.off,
                               d.produced * (int64_t)sizeof(int32_t), io.stream);
         if (st < 0) return fail(fmt("derived buffer '%s': %s", d.name, rad_strerror(st)));
     }
@@ -2280,7 +2297,7 @@ AdvanceArgs BatchBuilder::advance_args(int rank) const {
     a.row_off  = off(s.d_rows);
     a.parent_off = last_tree_ ? off(s.d_parent) : -1;
     a.row_pitch = (int32_t)max_seqs_;
-    a.grp_off  = off(s.d_grp);
+    a.grp_off  = s.d_grp ? off(s.d_grp) : -1;
     /* The serial head's shape, which only the draft passes' modes read (ADV_HIST, ADV_ROUND). From
      * the rank's own program, so a process-per-card follower, which has this builder's replica and
      * no scheduler, places the head's rows as rank 0 does. */
@@ -2294,11 +2311,13 @@ AdvanceArgs BatchBuilder::advance_args(int rank) const {
         a.rope_pitch = (int32_t)last_n_tok_;
     }
     if (cvec_cast_ && cvec_cast_->enabled) {
-        if (s.d_cvec_init) a.cvec_init_off = off(s.d_cvec_init);
-        if (proj_on_handle_ != RAD_NULL_HANDLE && ranks_[(size_t)rank].prog &&
-            (size_t)proj_on_handle_ < ranks_[(size_t)rank].prog->buffers.size()) {
-            a.proj_on = static_cast<int32_t*>(
-                ranks_[(size_t)rank].prog->buffers[proj_on_handle_].ptr);
+        if (proj_on_handle_ != RAD_NULL_HANDLE && s.d_cvec_init)
+            a.cvec_init_off = off(s.d_cvec_init);
+        if (proj_on_handle_ != RAD_NULL_HANDLE && ranks_[(size_t)rank].prog) {
+            for (const Derived& d : derived_)
+                if (d.handle == proj_on_handle_)
+                    a.proj_on = static_cast<int32_t*>(
+                        ranks_[(size_t)rank].prog->buffers[d.rank_handle[(size_t)rank]].ptr);
         }
     }
     return a;
@@ -2357,6 +2376,17 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
             at += np;
         }
     }
+    uint32_t pass_mod = 0;
+    for (const EncoderPart& p : parts) {
+        if (p.item->kind == mm::Kind::Image)      pass_mod |= RAD_MM_IMAGE;
+        else if (p.item->kind == mm::Kind::Video) pass_mod |= RAD_MM_VIDEO;
+        else if (p.item->kind == mm::Kind::Audio) pass_mod |= RAD_MM_AUDIO;
+    }
+    if (pass_mod & ~enc.modalities) {
+        RAD_ERR("encoder pass: item modality 0x%x is not served by encoder (0x%x)",
+                pass_mod, enc.modalities);
+        return nullptr;
+    }
 #if defined(_WIN32)
     EncoderDrain uploads(0, [this](size_t r) { return rad_stream_sync(ranks_[r].stream); },
                          [] { fatal("encoder upload did not drain; staging is still owned"); });
@@ -2372,20 +2402,17 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
                              4 * n_patch * (int64_t)sizeof(int32_t), st) < 0 ||
             rad_memcpy_async(enc_cu_dev_[r], enc_cu_host_,
                              (n_seg + 1) * (int64_t)sizeof(int32_t), st) < 0) {
+#if !defined(_WIN32)
+            int sync_err = RAD_OK;
+            for (size_t i = 0; i <= r; ++i) {
+                const int sst = rad_stream_sync(ranks_[i].stream);
+                if (sst < 0 && sync_err == RAD_OK) sync_err = sst;
+            }
+            if (sync_err < 0) fatal("encoder upload failed without proven completion");
+#endif
             RAD_ERR("encoder pass: rank %zu's upload failed", r);
             return nullptr;
         }
-    }
-    uint32_t pass_mod = 0;
-    for (const EncoderPart& p : parts) {
-        if (p.item->kind == mm::Kind::Image)      pass_mod |= RAD_MM_IMAGE;
-        else if (p.item->kind == mm::Kind::Video) pass_mod |= RAD_MM_VIDEO;
-        else if (p.item->kind == mm::Kind::Audio) pass_mod |= RAD_MM_AUDIO;
-    }
-    if (pass_mod & ~enc.modalities) {
-        RAD_ERR("encoder pass: item modality 0x%x is not served by encoder (0x%x)",
-                pass_mod, enc.modalities);
-        return nullptr;
     }
     const uint32_t enc_mod = pass_mod ? pass_mod : enc.modalities;
     Out& o = out_[out_next_];
@@ -2397,8 +2424,8 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
         B = RadBatch{};
         B.phase = RAD_PHASE_PREFILL;
         B.step = step;
-        B.n_kv_groups = (int)o.kv[r].size();
-        B.kv = o.kv[r].data();
+        B.n_kv_groups = 0;
+        B.kv = nullptr;
         B.enc = (int32_t)enc_mod;
         B.enc_n_patch = n_patch;
         B.enc_pixels = enc_pix_dev_[r];

@@ -66,11 +66,11 @@ add_link_options("LINKER:/PDBALTPATH:%_PDB%")
 
 # Brilliance's own release: what the package name carries. The project() version stays radiance's,
 # the release this tree was taken from.
-set(BRILLIANCE_VERSION "2026.12.27" CACHE INTERNAL "Brilliance's release")
+set(BRILLIANCE_VERSION "2026.12.30" CACHE INTERNAL "Brilliance's release")
 # The upstream revision the port is on, as `git describe --tags` names it, and its commit; an upstream
 # merge moves it. Since the merge of upstream's main at 855c1b07 (2026-11-28) it is past v2.3.0.
 # The upstream release and exact commit integrated by the Windows build.
-set(BRILLIANCE_UPSTREAM "v2.13.0 fdf733d9307ee462d1ac270973b7b7c18fde8609" CACHE INTERNAL
+set(BRILLIANCE_UPSTREAM "v2.14.0 9de96b5faed138c869a36611e8f269d229454c4c" CACHE INTERNAL
     "the upstream tag and commit Brilliance is pinned to")
 
 # An install goes to Program Files\Brilliance unless the configure named a prefix; CMake's own
@@ -490,14 +490,15 @@ function(brl_windows_finalize)
     target_sources(rad_core PRIVATE "$<TARGET_OBJECTS:brl_brt>" "${CMAKE_SOURCE_DIR}/win/brt/device_binding.cpp")
   endif()
 
-  # THE HUGGING FACE FETCHER. core/hf_model.cpp runs <exe>\..\libexec\brilliance\hfget.ps1 for a
-  # --model that is a repo id; the build tree and the install both put it there (hfget.sh, which
-  # needs sh, curl and jq, stays in libexec/radiance for Linux).
+  # THE HUGGING FACE FETCHER. Only the build tree needs the checkout's private Python and
+  # win/engine/manage.py. Keep the source path out of the executable and the install.
+  file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/CMakeFiles/brilliance-source.txt"
+       CONTENT "@CMAKE_SOURCE_DIR@" @ONLY)
+  # Compatibility shim for callers of the old command.
   configure_file("${CMAKE_SOURCE_DIR}/win/libexec/hfget.ps1"
                  "${CMAKE_BINARY_DIR}/libexec/brilliance/hfget.ps1" COPYONLY)
   install(FILES "${CMAKE_SOURCE_DIR}/win/libexec/hfget.ps1" DESTINATION libexec/brilliance)
-  # Its map of renamed repositories (one model under both names), read beside it by hfget.ps1, serve.ps1
-  # and the Desktop (win/libexec/repo-aliases.json says why).
+  # Map of renamed repositories shared by hfget, serve and the Desktop.
   configure_file("${CMAKE_SOURCE_DIR}/win/libexec/repo-aliases.json"
                  "${CMAKE_BINARY_DIR}/libexec/brilliance/repo-aliases.json" COPYONLY)
   install(FILES "${CMAKE_SOURCE_DIR}/win/libexec/repo-aliases.json" DESTINATION libexec/brilliance)
@@ -599,6 +600,8 @@ function(brl_windows_finalize)
   # radiance-ktq (0.4.1): the ktqi kernels (plugin/ktq), vendored from keptn42's radiance-ktq (Apache-2.0;
   # its routed-expert rows derive from radiance-exl3, its trellis decode from exllamav3, MIT). Its own
   # LICENSE, NOTICE and exllamav3 text are copied into win/licenses (radiance-ktq.*) and ship with it.
+  include("${CMAKE_SOURCE_DIR}/win/brt/ppc_host.cmake")
+
   # THE WINDOWS CONTRACT TESTS (win/tests), beside the tree's own; before the pass below, so their
   # executables get the manifest and the runtime DLLs too.
   if(RAD_BUILD_TESTS AND TARGET radiance)

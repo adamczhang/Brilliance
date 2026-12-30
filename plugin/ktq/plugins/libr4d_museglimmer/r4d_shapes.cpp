@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_shapes.cpp -- pure host operand shape hooks for libr4d_museglimmer (ABI 52). */
+/* r4d_shapes.cpp -- pure host operand shape hooks for libr4d_museglimmer (ABI 53). */
 
 #include "r4d_args.h"
 #include "r4d_plugin.h"
@@ -230,6 +230,7 @@ extern "C" int r4d_shape_muse_sandwich_norm(const RadParam* p, int n_p,
         case 2: return set_1d(out, RAD_F32, n);
         case 3: return set_1d(out, RAD_F32, n);
         case 4: return set_2d(out, RAD_BF16, M, n);
+        case 5: return RAD_E_UNSUPPORTED;  /* Wave 17 optional pf_w: unconstrained weight */
         default: return RAD_E_INVAL;
     }
 }
@@ -292,6 +293,7 @@ extern "C" int r4d_shape_muse_ar_sandwich_norm_rot(const RadParam* p, int n_p,
         case 7: return set_2d(out, RAD_F16, 1, n);
         case 8: return set_2d(out, RAD_F16, M, planes * n);
         case 9: return set_2d(out, RAD_BF16, M, n);
+        case 10: return RAD_E_UNSUPPORTED;  /* Wave 17 optional pf_w: unconstrained weight */
         default: return RAD_E_INVAL;
     }
 }
@@ -421,10 +423,21 @@ extern "C" int r4d_unrelayout_muse_attn_gate_tree_rot(const RadParam* p, int n_p
     return muse_suh_unrelayout(attn_rot_expected_k(p, n_p), enc, sel, src, src_bytes, planes, n_sel);
 }
 
+extern "C" int r4d_layout_muse_ar_sandwich_norm(const RadParam* p, int n_p, int operand,
+                                                const RadEncoding* enc, const int* sel,
+                                                const RadTensor* planes, int n_sel,
+                                                RadLayout* out) {
+    (void)p; (void)n_p; (void)enc; (void)sel; (void)planes; (void)n_sel; (void)out;
+    /* Operand 5 is optional pf_w (read-only L2 warm, layout-agnostic). */
+    return (operand == 5) ? RAD_LAYOUT_ANY : RAD_E_UNSUPPORTED;
+}
+
 extern "C" int r4d_layout_muse_ar_sandwich_norm_rot(const RadParam* p, int n_p, int operand,
                                                     const RadEncoding* enc, const int* sel,
                                                     const RadTensor* planes, int n_sel,
                                                     RadLayout* out) {
+    /* Operand 10 is optional pf_w (read-only L2 warm, layout-agnostic). */
+    if (operand == 10) return RAD_LAYOUT_ANY;
     if (operand < 4 || operand > 7) return RAD_E_UNSUPPORTED;
     return muse_suh_layout(rad_param_geti(p, n_p, "n", 0), enc, sel, planes, n_sel, out);
 }

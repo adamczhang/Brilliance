@@ -7,6 +7,7 @@
  * reserved pages failed with EINVAL, and PROT_NONE over pages still reserved failed too. No card,
  * no HIP, no model. */
 #include "rad_test.h"
+#include "os/temporary_map.h"
 
 #include <sys/mman.h>
 
@@ -130,6 +131,26 @@ TEST(mprotect_past_the_end_of_a_mapping_is_enomem_and_changes_nothing) {
     CHECK(is(p, MEM_RESERVE, 0));        /* refused before the first page was touched */
     CHECK(is(p + pg, MEM_RESERVE, 0));
     CHECK_EQ(munmap(p, 2 * pg), 0);
+}
+
+TEST(restoration_pages_are_writable_disk_backed_and_released_with_the_last_view) {
+    CHECK(!rad::os::map_temporary_file(0));
+    CHECK(!rad::os::map_temporary_file(SIZE_MAX));
+    const size_t n = page() + 17;
+    auto view = rad::os::map_temporary_file(n);
+    REQUIRE(view != nullptr);
+    auto* base = view.get();
+    MEMORY_BASIC_INFORMATION mbi{};
+    REQUIRE(VirtualQuery(base, &mbi, sizeof mbi) != 0);
+    CHECK_EQ(mbi.Type, DWORD(MEM_MAPPED));
+    base[0] = 7;
+    base[n - 1] = 11;
+    auto retained = view;
+    view.reset();
+    CHECK_EQ(retained.get()[0], 7);
+    CHECK_EQ(retained.get()[n - 1], 11);
+    retained.reset();
+    CHECK_EQ(at(base).state, DWORD(MEM_FREE));
 }
 
 RAD_TEST_MAIN()

@@ -19,6 +19,11 @@ the main output and refuses fused requests. Keep the graph's separate quantizer.
 The GDP kernels accept KTQ's `lower_bound` and Nano's `decay_lower_bound` with
 the former taking precedence. The Nano graph still emits its original key.
 
+## Shared Radiance sources, 2026-12-28
+
+Use the stock wide residual implementations in libavx and libref. Nano, TP4-Lab and Mesh
+also share the stock Mistral Large 5 chat format. Keep only differing overrides here.
+
 ## Native Nano vision, 2026-12-23
 
 The Windows plugin uses [Radiance 2.13.0](https://codeberg.org/StillDeadcode/radiance/commit/fdf733d9307ee462d1ac270973b7b7c18fde8609)
@@ -48,7 +53,7 @@ and `RAD_CHAIN_NONE`. The KTQ architecture has its own draft head and input cont
 Radiance 2.11.0 brought NemoChonk into stock as `arch/mistrallarge5`, with its kernels and
 references. This folder stays the Windows home, rebuilt against ABI 52. The stock arch is left out
 of the build. Under `BRL_NEMOCHONK_PLUGIN` (set in `libr4d/CMakeLists.txt`), libref's `ref_gdp`,
-`ref_sdsa` and `ref_wres` and libr4d's `r4d_gdp`, `r4d_attn_mqa_sparse_h256` and
+`ref_sdsa` and libr4d's `r4d_gdp`, `r4d_attn_mqa_sparse_h256` and
 `r4d_quant_pow2_e4m3` units stay out, and so do the libr4d rows of every op this plugin claims.
 libr4d keeps stock's fused rows: `relu2_clamped_quant_fp8`, which stock's MoeQ declares for the
 routed experts, and the fused IQ8R `had_quant_i8g` forms. At this revision only stock had Pixtral
@@ -177,7 +182,7 @@ The optional MTP preset uses two serial passes. Rotated sparse KV and vision rem
   index storage and generic selection stay in the shared library.
   The common row vocabulary comes from `abi/rad_op_schemas.h`. The ABI layout
   stays unchanged. Device checks use dedicated binaries.
-* `libref/` and `libavx/` hold the GDP, sparse attention and residual sources.
+* `libref/` and `libavx/` hold the GDP and sparse attention overrides.
   The host libraries register them alongside existing rows. Their elementwise
   units implement clamped squared ReLU. FP8 stores write scales directly to the
   cache so the reference and SIMD paths have no fixed 64-scale scratch limit.

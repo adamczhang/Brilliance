@@ -46,25 +46,32 @@ COMMIT = "1234567abcdef0123456789abcdef0123456789a"
 OLD_COMMIT = "fedcba9876543210fedcba9876543210fedcba98"
 
 
-def make_candidate(root, commit=COMMIT, version="9.9.9-test", tamper=False, sidecar=True):
-    """A ZIP shaped like a package: <name>/MANIFEST.json and a few files; and its unpack."""
+def make_candidate(root, commit=COMMIT, version="9.9.9-test", tamper=False, sidecar=True, edition="full",
+                   handoff=None, comment=b""):
+    """A ZIP with a root MANIFEST.json and a few files, and its unpack."""
     name = "Brilliance-%s-%s-win64" % (version, commit[:7])
+    if edition:
+        name += "-" + edition
     files = {"bin/radiance.exe": b"not really an exe\n", "serve.ps1": b"# launcher\n",
              "share/doc/radiance/NOTICE": b"notice\n"}
     manifest = {"package": name, "brilliance": version, "source_commit": commit, "source_dirty": False,
                 "upstream": "radiance v0.0.0 test",
                 "files": {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}}
+    if edition is not None:
+        manifest["edition"] = edition
+    if handoff:
+        manifest["handoff"] = handoff
     mraw = json.dumps(manifest, indent=2).encode()
     os.makedirs(root, exist_ok=True)
     zpath = os.path.join(root, name + ".zip")
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+        z.comment = comment
         for k, v in files.items():
-            z.writestr(name + "/" + k, v + (b"tampered" if tamper and k == "serve.ps1" else b""))
-        z.writestr(name + "/MANIFEST.json", mraw)
-    pkg = os.path.join(root, "pkg")
+            z.writestr(k, v + (b"tampered" if tamper and k == "serve.ps1" else b""))
+        z.writestr("MANIFEST.json", mraw)
+    pkg = os.path.join(root, "pkg", name)
     with zipfile.ZipFile(zpath) as z:
         z.extractall(pkg)
-    pkg = os.path.join(pkg, name)
     digest = hashlib.sha256(open(zpath, "rb").read()).hexdigest()
     if sidecar:
         write(zpath + ".sha256", "%s  %s\n" % (digest, os.path.basename(zpath)))
@@ -129,6 +136,17 @@ def main():
     os.makedirs(tmp)
     print("fixtures in " + tmp)
     zpath, pkg, digest = make_candidate(os.path.join(tmp, "cand"))
+    server, _, _ = make_candidate(os.path.join(tmp, "server"), edition="server")
+    p, rec = run(tmp, "server-ok", base_plan([]), zpath=server)
+    check("Server identity", p.returncode == 0, p.stdout + p.stderr)
+    wrong = server.replace("-win64-server.zip", "-win64-full.zip")
+    os.rename(server, wrong)
+    p, rec = run(tmp, "server-wrong", base_plan([]), zpath=wrong)
+    check("Server cannot masquerade as Full", gate(rec, "identity")["verdict"] == "fail"
+          and "edition disagrees" in gate(rec, "identity")["reason"])
+    plain, _, _ = make_candidate(os.path.join(tmp, "plain"), edition=None, handoff="legacy-to-full")
+    p, rec = run(tmp, "plain-primary", base_plan([]), zpath=plain)
+    check("the bootstrap cannot serve as Full", gate(rec, "identity")["verdict"] == "fail")
     logs = os.path.join(tmp, "logs")
     good_log = write(os.path.join(logs, "suite-good.log"), SUITE_LOG)
     old_log = write(os.path.join(logs, "suite-old.log"), SUITE_LOG)

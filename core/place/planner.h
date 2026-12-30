@@ -172,10 +172,8 @@ struct SlabClass {
 
 /* Heat engine move budget: swaps per step per slab class. HeatParams::moves_per_step defaults to
  * it and the free slots below are sized from it, since a swap without a free slot does not happen.
- * The engine proposes once a step (Engine::tiering_dispatch) for every layer. Replaying a mixed
- * workload on Qwen3.8-Flash-Next TP1 with 40% of experts resident, the decode hit rate is 63.8% at
- * 8, 74.1% at 32, 77.1% at 64 and 77.8% at 128; an oracle held to 64 reaches 78.0%, so past 64
- * the move rate, not the ranking, bounds the hit rate. */
+ * The engine proposes once a step (Engine::tiering_dispatch) for every layer. Past 64 swaps/step,
+ * diminishing returns make additional move budget add link traffic with little hit-rate gain. */
 #define RAD_PLACE_MOVES_PER_STEP 64
 
 /* Shadow slots: allocated slab slots holding no unit. A promotion writes into one and only then
@@ -189,8 +187,7 @@ struct SlabClass {
 /* Turnover slots: free slab slots the mover keeps out of a loan (Mover::lend_from) beyond the
  * shadow slots. A swap holds a slot for about three steps (copy behind the proposing step,
  * publish at the next step's retire, then the demoted slot's quarantine), so
- * RAD_PLACE_MOVES_PER_STEP needs three times as many free slots. At 64 a step, 32 slots in all
- * give a 65.9% hit rate against 77.9% with 192.
+ * RAD_PLACE_MOVES_PER_STEP needs three times as many free slots to avoid starving the swap rate.
  *
  * They come out of the loan because a lent slot left free costs the cache nothing; charged to the
  * expert floor they would shrink the cache's largest size. When the cache reclaims memory, the
@@ -347,6 +344,9 @@ struct PlannerInput {
      * (weight_file_relaid), so such a unit may go there too, not only one stored as it is read.
      * The engine's mover does; a caller whose mover has no relayout leaves it false. */
     bool                  file_relayout = false;
+    /* A pre-grant placement probe only reads the plan arithmetic: keep its pin/placement logs
+     * quiet, since the real plan prints those lines once after the grant. */
+    bool                  quiet = false;
 };
 
 /* Whether a host-only unit stays in the container's mapping. On a card, always: a host kernel
@@ -365,8 +365,18 @@ public:
      * report. */
     int plan(Plan* out);
 
+    /* The least VRAM weights budget (whole MiB) at which this rank's placement can fit: for a
+     * dense model under auto/layer_offload, the resident layer bytes plus the staging ring and
+     * slab overhead needed to spill the rest within the host pool. The fleet asks for this floor
+     * instead of the pre-placement static weights, so placement-offloaded statics do not enter
+     * the grant. Returns RAD_E_INVAL when routed experts make the floor an expert-tier question
+     * (the existing expert floor/kv-one accounting already covers those), or when placement
+     * itself cannot fit. */
+    int placement_vram_floor(const Config& cfg, int64_t* floor_bytes, std::string* why);
+
 private:
     const PlannerInput& in_;
+    int plan_cfg(const Config& cfg, Plan* out);
 
     /* Per-weight facts derived from declare, indexed by rad_weight. */
     std::vector<uint8_t> host_ok_;     /* every op reading it resolved a RAD_DOMAIN_HOST kernel */
@@ -434,6 +444,14 @@ struct WeightFootprint {
      * staging ring and tail pad (Planner::assign_expert_tiered). Same weight budget as residents. */
     int64_t expert_spare     = 0;
     int64_t layer_unit_max   = 0;   /* the widest per-layer unit's slot: the file tier's staging */
+    /* The on-card minimum of a layer-streaming placement (--placement layer_offload over a dense,
+     * KV-less program): the model-level units that are never spilled, plus the two-slot staging
+     * ring per layer slab class -- reserved for every layer stride unconditionally, where
+     * assign_layer_offload takes its reserve only once some unit lacks a host kernel (any_stage).
+     * The over-estimate is deliberate: a floor that is too large only makes the fleet refuse to
+     * cap the claim, never to under-grant one. Everything else spills to the host pool, so a
+     * fleet may grant less than the full statics. */
+    int64_t spill_floor = 0;
     bool    routed           = false;   /* a layer has experts: the file tier's read windows */
     int64_t mapped  = 0;   /* no device kernel can read them; they never enter a pool at all */
     int64_t hosted  = 0;   /* --embedding-placement ram: in the pinned host pool, off the card */
@@ -546,7 +564,7 @@ std::string weight_class_key(const std::string& name);
  * --deterministic, and a placement that can leave experts off the card. The planner reads it too:
  * such a plan charges the file tier's staging at the routed width (Planner::plan). */
 inline bool prefill_stage_static_on(const Config& c) {
-    return c.prefill_stage_static && c.deterministic &&
+    return c.prefill_staging && c.prefill_stage_static && c.deterministic &&
            (c.placement == "auto" || c.placement == "expert_tiered");
 }
 

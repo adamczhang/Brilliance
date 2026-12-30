@@ -1597,6 +1597,14 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
         const long long coded = align16(r4d_ar_coded2_bytes(in->slot_bytes / 16));
         if (coded > in->slot_bytes) in->slot_bytes = coded;
     }
+    if (world == 2 && dtype_code != 2) {
+        /* Match rad_ar_entry.h. WHT6 writes complete chunks of 32 groups of 64
+         * elements, then scales in the second half. Align both halves to 16 bytes. */
+        const long long groups = (max_numel + 63) / 64;
+        const long long chunks = (groups + 31) / 32;
+        const long long half = align16(std::max(chunks * 1536LL, groups * 4LL));
+        in->slot_bytes = (std::max(in->slot_bytes, 2 * half) + 31) & ~31LL;
+    }
     in->slot16 = in->slot_bytes / 16;
     if (world == 8) {
         const int rc8 = ar8_settle(in, rank, world);

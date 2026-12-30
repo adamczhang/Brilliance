@@ -18,9 +18,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 WIN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(WIN / "tests"))
 sys.path.insert(0, str(WIN / "dashboard"))
 from catalog import Profile, models_in  # noqa: E402
 from dashboard import Dashboard  # noqa: E402
+from dashboard_fixture import install_manager  # noqa: E402
 from user_data import UserData  # noqa: E402
 
 NATIVE_IQ8R = "muse-glimmer-1.5-30b-2card"
@@ -31,6 +33,14 @@ NATIVE_PLUGIN = "museglimmer"
 KTQ_PLUGIN = "museglimmer_ktq"
 OPTION = "swa-kv-bf16"
 R9700 = {"bus": 3, "name": "AMD Radeon AI PRO R9700", "bytes": 32 * 1024**3, "integrated": False}
+
+
+def connected_engine(options, win, user=None):
+    """Inert fixture roots stand in for a connected engine; production validation stays strict."""
+    root = Path(win)
+    return {"connected": True, "root": str(root),
+            "exe": str(getattr(options, "exe", None) or root / "bin/radiance.exe"),
+            "selection": None, "installation": str(root), "source": "packaged", "reason": "", "detail": ""}
 
 
 def shipped(name):
@@ -216,6 +226,7 @@ class DashboardSwaKvTests(unittest.TestCase):
         self.model.write_bytes(b"RAD0" + b"\0" * 64)
         self.adapters = [R9700]
         for patcher in (patch("dashboard.WIN", self.win),
+                        patch("desktop_engine.resolve_engine", connected_engine),
                         patch("dashboard.windows_adapters", side_effect=lambda: self.adapters),
                         patch("dashboard.host_memory", return_value={"total": 64 * 1024**3,
                                                                      "available": 40 * 1024**3}),
@@ -226,7 +237,7 @@ class DashboardSwaKvTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.opts = SimpleNamespace(desktop=True, user_dir=self.root / "user", state_dir=self.root / "runs",
                                     observe=None, engine_port=18338, port=1, exe=None,
-                                    goose="missing-goose-acp.exe", model_dir=[])
+                                    upi="missing-upi.exe", model_dir=[])
         self.app = Dashboard(self.opts)
         self.addCleanup(self.app.chat.shutdown)
         self.launched = []
@@ -307,6 +318,7 @@ class DashboardSwaKvTests(unittest.TestCase):
         self.assertIs(self.app.launch_settings.get("swa_kv", False), False)
 
     def test_estimate_and_switch_use_the_same_tuned_copy(self):
+        install_manager(self.win)
         captured = []
         estimate = {"profile": KTQ_1CARD, "model_path": "", "buses": "3", "context": None,
                     "parallel": None, "drafting": "default", "swa_kv": True,
@@ -329,6 +341,9 @@ class DashboardSwaKvTests(unittest.TestCase):
             self.app.check_switch(self.body(swa_kv=True, expected_generation=self.app.generation))
         self.assertEqual(len(checked), 1)
         args, config = checked[0]
+        self.assertEqual(args[:5], [str(self.win / "runtime/python/python.exe"), "-I", "-B",
+                                    str(self.win / "engine/manage.py"), "serve"])
+        self.assertIn("-SwitchCheck", args)
         self.assertNotIn("-Plugin", args)
         self.assertEqual(plugin_options(config), {KTQ_PLUGIN: {OPTION: "true"}})
         self.assertEqual(dtype_lines(config), ["kv-cache-dtype: i8"])

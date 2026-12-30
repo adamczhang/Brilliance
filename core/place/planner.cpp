@@ -19,8 +19,51 @@
 
 namespace rad {
 
-/* ------------------------------------------------------------------ names */
+namespace {
+
 constexpr int kSiteCount = (int)Site::Host + 1;
+
+/* A site is available for an op only if every band resolved a kernel in its domain (spec §5.1),
+ * read from Band::dom rather than a flag. Every band, not just the one that runs: the same op
+ * serves M=1 at decode and M=4096 at prefill (spec §2.2), and placement is decided once for all
+ * steps.
+ *
+ * Host availability is an option the budgets may take. Device availability decides whether the
+ * weight may be on a card at all; without it pin_mapped keeps it in the container's mapping.
+ * Declare rejects only ops with no kernel in either domain, so a host-only op (e.g.
+ * `embed_lookup_q` with no device kernel loaded) does reach the planner. */
+void resolve_sites(const Program& prog, std::vector<uint8_t>* host_ok,
+                   std::vector<uint8_t>* device_ok, bool host_backend) {
+    host_ok->assign(prog.weights.size(), 1u);
+    device_ok->assign(prog.weights.size(), 1u);
+    for (const OpInfo& o : prog.ops) {
+        /* A RAD_DOMAIN_HOST kernel runs on the CPU, which cannot dereference RAD_DOMAIN_DEVICE
+         * arena pointers on a discrete card (!host_backend). */
+        bool host = !o.bands.empty() && (host_backend || !o.device_bufs);
+        bool dev  = !o.bands.empty();
+        for (const Band& b : o.bands) {
+            if (!b.dom[RAD_DOMAIN_HOST]) host = false;
+            if (!b.dom[RAD_DOMAIN_DEVICE]) dev = false;
+        }
+        for (rad_weight w : o.weights) {
+            if (w == RAD_NULL_HANDLE || w >= host_ok->size()) continue;
+            if (!host) (*host_ok)[w] = 0u;
+            /* No device kernel leaves host as the only option. Declare rejects a band with neither
+             * kernel, so `!dev` here implies `host`. */
+            if (!dev) (*device_ok)[w] = 0u;
+        }
+    }
+    for (size_t w = 1; w < prog.weights.size(); ++w) {
+        const rad_weight bw = prog.weights[w].alias_of;
+        if (bw == 0 || bw >= host_ok->size()) continue;
+        if (!(*host_ok)[w]) (*host_ok)[bw] = 0u;
+        if (!(*device_ok)[w]) (*device_ok)[bw] = 0u;
+    }
+}
+
+}  /* namespace */
+
+/* ------------------------------------------------------------------ names */
 
 /* Declared in rad_core.h, defined here because placement owns what a tier and a site mean. */
 const char* tier_name(Tier t) {
@@ -173,43 +216,6 @@ int plan_check_weights_pool(const Plan& p, int64_t pool_bytes) {
 }
 
 /* ------------------------------------------------------------------ site availability */
-/* A site is available for an op only if every band resolved a kernel in its domain (spec §5.1),
- * read from Band::dom rather than a flag. Every band, not just the one that runs: the same op
- * serves M=1 at decode and M=4096 at prefill (spec §2.2), and placement is decided once for all
- * steps.
- *
- * Host availability is an option the budgets may take. Device availability decides whether the
- * weight may be on a card at all; without it pin_mapped keeps it in the container's mapping.
- * Declare rejects only ops with no kernel in either domain, so a host-only op (e.g.
- * `embed_lookup_q` with no device kernel loaded) does reach the planner. */
-static void resolve_sites(const Program& prog, std::vector<uint8_t>* host_ok,
-                          std::vector<uint8_t>* device_ok, bool host_backend) {
-    host_ok->assign(prog.weights.size(), 1u);
-    device_ok->assign(prog.weights.size(), 1u);
-    for (const OpInfo& o : prog.ops) {
-        /* A RAD_DOMAIN_HOST kernel runs on the CPU, which cannot dereference RAD_DOMAIN_DEVICE
-         * arena pointers on a discrete card (!host_backend). */
-        bool host = !o.bands.empty() && (host_backend || !o.device_bufs);
-        bool dev  = !o.bands.empty();
-        for (const Band& b : o.bands) {
-            if (!b.dom[RAD_DOMAIN_HOST]) host = false;
-            if (!b.dom[RAD_DOMAIN_DEVICE]) dev = false;
-        }
-        for (rad_weight w : o.weights) {
-            if (w == RAD_NULL_HANDLE || w >= host_ok->size()) continue;
-            if (!host) (*host_ok)[w] = 0u;
-            /* No device kernel leaves host as the only option. Declare rejects a band with neither
-             * kernel, so `!dev` here implies `host`. */
-            if (!dev) (*device_ok)[w] = 0u;
-        }
-    }
-    for (size_t w = 1; w < prog.weights.size(); ++w) {
-        const rad_weight bw = prog.weights[w].alias_of;
-        if (bw == 0 || bw >= host_ok->size()) continue;
-        if (!(*host_ok)[w]) (*host_ok)[bw] = 0u;
-        if (!(*device_ok)[w]) (*device_ok)[bw] = 0u;
-    }
-}
 
 /* Planner::build_units and pin_mapped replayed without a Plan, for the budget resolver that runs
  * before a Planner exists. Keep in step with those two; resolve_sites is shared. */
@@ -277,6 +283,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
     for (U& mu : units) mu.mapped = mapped_unit(mu.mapped, container && mu.direct, host_backend);
     std::map<int32_t, int64_t> layer_experts;
     std::set<int64_t> expert_strides;
+    std::set<int64_t> layer_strides;   /* the distinct dense layer-unit strides: the staging ring */
     bool ngram_host = true;
     for (const U& mu : units) if (mu.ngram && !mu.host) ngram_host = false;
     for (const U& mu : units) {
@@ -320,12 +327,29 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
         }
         else                     out->statics += b;
         if (mu.layer >= 0 && !mu.mapped) out->layer_unit_max = std::max(out->layer_unit_max, b);
+        /* build_classes keys a slab class by (kind, stride) -- kind 2 expert, 1 layer, 0 model --
+         * so a model-level unit (an encoder tower, an embedding) lands in the model class shared
+         * by its stride, not a layer one. assign_layer_offload's staging reserve and expert_spare
+         * cover only layer/expert strides, so a model-level stride enters neither; layer_strides
+         * below likewise takes only dense layer-unit strides (mu.layer >= 0, expert < 0). */
+        if (mu.layer >= 0 && !mu.mapped && mu.expert < 0) layer_strides.insert(b);
         if (mu.expert >= 0 && mu.layer >= 0) out->routed = true;
     }
     /* build_classes: one expert slab class a stride. */
     for (int64_t s : expert_strides)
         out->expert_spare += (int64_t)(RAD_PLACE_SHADOW_SLOTS + RAD_PLACE_STAGE_RING) * s +
                              RAD_ALIGN_UNIT;
+    /* The spill floor of a layer-streaming placement (see WeightFootprint::spill_floor): the
+     * model-level units that are never spilled -- an embedding left to host memory is not among
+     * them -- plus the two-slot staging ring per layer slab class. Unlike the reserve inside
+     * assign_layer_offload, which is taken only once some unit turns out to lack a host kernel
+     * (any_stage), the ring is reserved for every layer stride unconditionally: a floor that is too
+     * large only makes the fleet refuse to cap the claim, never to under-grant one. */
+    for (const U& mu : units)
+        if (mu.layer < 0 && !mu.mapped && !(mu.emb && embedding == TablePlacement::Ram))
+            out->spill_floor += align_up(mu.bytes, RAD_ALIGN_UNIT);
+    for (int64_t s : layer_strides)
+        out->spill_floor += (int64_t)RAD_PLACE_STAGE_RING * s + RAD_ALIGN_UNIT;
     for (const auto& le : layer_experts)
         out->expert_layer_max = std::max(out->expert_layer_max, le.second);
     out->ngram_host = out->ngram > 0 && ngram_host;
@@ -411,7 +435,7 @@ int Planner::pin_mapped(const Program& prog, Plan* p) {
                               "is not the container's (a relayout, a dtype conversion or a shard)");
             rc = RAD_E_UNSUPPORTED;
         }
-        if (host_only)
+        if (host_only && !in_.quiet)
             for (rad_weight w : mu.weights)
                 if (w < device_ok_.size() && device_ok_[w])
                     RAD_WARN("placement: '%s' is grouped with a weight only a host kernel can "
@@ -592,6 +616,10 @@ void Planner::rank_units(Plan* p, std::vector<int32_t>* order) const {
 /* ------------------------------------------------------------------ assignment */
 namespace {
 
+/* A rejected unit has no tier or site. Use the address of this fixed reason as a marker
+ * rather than adding a sixth tier to the advisor and runtime. */
+constexpr char kUnplaced[] = "fits in no tier";
+
 /* The off-device fallback, in the order the planner tries it, shared by the layer and expert
  * paths so they cannot drift. */
 struct HostFall {
@@ -649,6 +677,10 @@ struct HostFall {
                           : "host pool exhausted; file tier";
             return true;
         }
+        /* A previous fill may have made this a movable resident. It gets neither a
+         * slab slot nor file buffers when no tier can serve it. */
+        mu.movable = false;
+        *reason = kUnplaced;
         return false;
     }
 };
@@ -691,12 +723,15 @@ int Planner::assign_layer_offload(Plan* p) {
     for (const MoveUnit& mu : p->units) if (!mu.preplaced()) total += mu.slot_bytes;
     if (p->vram_budget <= 0 || total <= p->vram_budget) return RAD_OK;
 
-    /* Layers in execution order (first use), which a plugin's layer numbering need not follow. */
+    /* Layers in execution order (first use), which a plugin's layer numbering need not follow.
+     * Preplaced units (--vision-tower-placement ram, --embedding-placement ram, host-only mapped
+     * weights) already sit in their target tier and are excluded from `total`, so they do not
+     * enter the spill candidates or the staging-ring reservation either. */
     std::vector<int32_t> layers;
     std::map<int32_t, int64_t> bytes_of;
     std::map<int32_t, int32_t> first_of;
     for (const MoveUnit& mu : p->units) {
-        if (mu.layer < 0) continue;
+        if (mu.layer < 0 || mu.preplaced()) continue;
         if (!bytes_of.count(mu.layer)) { layers.push_back(mu.layer); first_of[mu.layer] = -1; }
         bytes_of[mu.layer] += mu.slot_bytes;
         int32_t& first = first_of[mu.layer];
@@ -707,43 +742,110 @@ int Planner::assign_layer_offload(Plan* p) {
         return a < b;
     });
 
-    /* Reserve the staging ring before choosing the cut: a spilled layer without a host kernel is
-     * staged and needs ring slots. Whether any layer lacks a host kernel is asked before the cut,
-     * which may over-reserve; over-reserving spills one layer too many, under-reserving gives a
-     * plan that does not load.
-     *
-     * One ring plus tail pad per layer slab class, matching what Mover::init allocates and
-     * finish() charges. A hybrid model has several layer strides (attention vs linear layers). */
-    bool any_stage = ssd_;
-    std::map<int32_t, int64_t> stride_of;
-    for (const MoveUnit& mu : p->units) {
-        if (mu.layer < 0 || mu.slab_class < 0) continue;
-        stride_of[mu.slab_class] = p->classes[(size_t)mu.slab_class].stride;
-        if (!host_kernel(mu)) any_stage = true;
+    std::map<int32_t, size_t> layer_ord;
+    for (size_t i = 0; i < layers.size(); ++i) layer_ord[layers[i]] = i;
+    std::vector<std::vector<size_t>> units_of_layer(layers.size());
+    for (size_t u = 0; u < p->units.size(); ++u) {
+        const MoveUnit& mu = p->units[u];
+        if (mu.layer < 0 || mu.preplaced()) continue;
+        units_of_layer[layer_ord[mu.layer]].push_back(u);
     }
-    int64_t reserve = 0;
-    if (any_stage)
-        for (const auto& kv : stride_of)
-            reserve += (int64_t)RAD_PLACE_STAGE_RING * kv.second + RAD_ALIGN_UNIT;
 
-    int64_t need = total + reserve - p->vram_budget;
+    /* Track whether enforce_op_site_agreement() would demote a host-site spilled unit to staged
+     * because an op reads it alongside a non-host-site weight (model-level, preplaced, or an
+     * earlier unspilled layer). */
+    std::vector<bool> has_fixed_dev_peer(p->units.size(), false);
+    std::vector<size_t> earliest_layer_peer(p->units.size(), layers.size());
+    if (!in_.host_backend && in_.program) {
+        for (const OpInfo& o : in_.program->ops) {
+            bool fixed_dev = false;
+            size_t min_ord = layers.size();
+            for (rad_weight w : o.weights) {
+                if (w == RAD_NULL_HANDLE || w >= p->unit_of_weight.size()) continue;
+                const int32_t ui = p->unit_of_weight[w];
+                if (ui < 0) continue;
+                const MoveUnit& mu = p->units[(size_t)ui];
+                if (mu.preplaced()) {
+                    if (mu.site != Site::Host) fixed_dev = true;
+                } else if (mu.layer < 0) {
+                    fixed_dev = true;
+                } else {
+                    min_ord = std::min(min_ord, layer_ord[mu.layer]);
+                    if (!(host_kernel(mu) && mu.access == RAD_ACCESS_PER_TOKEN)) fixed_dev = true;
+                }
+            }
+            for (rad_weight w : o.weights) {
+                if (w == RAD_NULL_HANDLE || w >= p->unit_of_weight.size()) continue;
+                const int32_t ui = p->unit_of_weight[w];
+                if (ui < 0) continue;
+                if (fixed_dev) has_fixed_dev_peer[(size_t)ui] = true;
+                earliest_layer_peer[(size_t)ui] = std::min(earliest_layer_peer[(size_t)ui], min_ord);
+            }
+        }
+    }
+
+    /* Exact staging-ring VRAM cost for spilling layers[cut .. layers.size()-1], matching what
+     * HostFall, enforce_op_site_agreement() and finish() charge per slab class. */
+    std::vector<int64_t> staged_cnt(p->classes.size(), 0);
+    auto reserve_for_cut = [&](size_t cut) -> int64_t {
+        std::fill(staged_cnt.begin(), staged_cnt.end(), 0);
+        int64_t sim_host = 0;
+        for (size_t i = cut; i < layers.size(); ++i) {
+            for (size_t u : units_of_layer[i]) {
+                const MoveUnit& mu = p->units[u];
+                bool will_stage = false;
+                if (sim_host + mu.slot_bytes <= p->host_budget) {
+                    sim_host += mu.slot_bytes;
+                    const bool on_host = host_kernel(mu) && mu.access == RAD_ACCESS_PER_TOKEN;
+                    if (!on_host && mu.access != RAD_ACCESS_CONDITIONAL) {
+                        will_stage = true;
+                    } else if (on_host && !in_.host_backend &&
+                               (has_fixed_dev_peer[u] || earliest_layer_peer[u] < cut)) {
+                        will_stage = true;
+                    }
+                } else if (ssd_ && mu.file_direct && mu.access != RAD_ACCESS_CONDITIONAL) {
+                    will_stage = true;
+                }
+                if (will_stage && mu.slab_class >= 0) ++staged_cnt[(size_t)mu.slab_class];
+            }
+        }
+        int64_t res = 0;
+        for (size_t c = 0; c < p->classes.size(); ++c) {
+            const int64_t ns = std::min<int64_t>(RAD_PLACE_STAGE_RING, staged_cnt[c]);
+            if (ns > 0) res += ns * p->classes[c].stride + RAD_ALIGN_UNIT;
+        }
+        return res;
+    };
+
     /* `cut` is the first layer, in execution order, to leave VRAM; the spilled set is a suffix. */
     size_t cut = layers.size();
     int64_t freed = 0;
-    while (cut > 0 && freed < need) { --cut; freed += bytes_of[layers[cut]]; }
+    int64_t reserve = 0;
+    while (cut > 0 && total - freed + (reserve = reserve_for_cut(cut)) > p->vram_budget) {
+        --cut;
+        freed += bytes_of[layers[cut]];
+    }
+    reserve = reserve_for_cut(cut);
+    int rc = RAD_OK;
+    const int64_t need = total + reserve - p->vram_budget;
     if (freed < need) {
-        p->notes.push_back(fmt("layer_offload cannot fit: every layer spilled frees %s against "
-                                  "%s needed; the model-level weights alone exceed the budget",
-                                  humanb(freed).c_str(), humanb(need).c_str()));
+        const bool model_level_over = total - freed > p->vram_budget;
+        const std::string msg =
+            fmt("layer_offload cannot fit: every layer spilled frees %s against "
+                "%s needed; %s",
+                humanb(freed).c_str(), humanb(need).c_str(),
+                model_level_over ? "the model-level weights alone exceed the budget"
+                                 : "the staging ring and model-level weights exceed the budget");
+        if (model_level_over && !in_.quiet) RAD_ERR("placement: %s", msg.c_str());
+        p->notes.push_back(msg);
+        if (model_level_over) rc = RAD_E_NOMEM;
     }
 
     HostFall fall{0, p->host_budget, ssd_};
-    int rc = RAD_OK;
     for (size_t i = cut; i < layers.size(); ++i) {
         for (MoveUnit& mu : p->units) {
             if (mu.layer != layers[i] || mu.preplaced()) continue;
             if (!fall.place(mu, host_kernel(mu), &mu.reason)) {
-                mu.reason = "fits in no tier";
                 note_unfit(p, mu, ssd_ ? "neither VRAM nor the host pool has room"
                                        : "the host pool is full and no --weights-disk-tier was given");
                 rc = RAD_E_NOMEM;
@@ -756,7 +858,7 @@ int Planner::assign_layer_offload(Plan* p) {
      * name cannot say. */
     int64_t stranded = 0;
     for (const MoveUnit& mu : p->units)
-        if (mu.reason && std::string(mu.reason) == "fits in no tier") stranded += mu.slot_bytes;
+        if (mu.reason == kUnplaced) stranded += mu.slot_bytes;
     if (rc == RAD_E_NOMEM && stranded > 0)
         p->notes.push_back(fmt("the host pool ran out with %s of unit(s) still to place; raise "
                                "--host-pool-mib by at least %s for this spill to fit",
@@ -832,6 +934,29 @@ int Planner::assign_expert_tiered(Plan* p) {
         rc = RAD_OK;
 
         const bool copyless = in_.config && in_.config->copyless_residents;
+        /* Match pin_hot()'s threshold so experts that will be pinned permanently in VRAM do not
+         * consume --copyless-residents host copies or shadow slots. */
+        bool has_pin_cut = false;
+        float pin_thresh = 0.0f;
+        if (in_.config && in_.config->expert_pin_top > 0.0f) {
+            std::vector<float> shares;
+            for (const MoveUnit& mu : p->units)
+                if (mu.expert >= 0 && mu.tier != Tier::Mapped) shares.push_back(mu.profile_share);
+            if (!shares.empty()) {
+                std::sort(shares.begin(), shares.end());
+                const double keep = (double)in_.config->expert_pin_top * (double)shares.size();
+                const size_t hot = keep <= 0.0 ? 0
+                                               : std::min(shares.size(), (size_t)std::ceil(keep));
+                pin_thresh = hot == 0 ? shares.back() + 1.0f
+                                      : (hot < shares.size() ? shares[shares.size() - hot - 1]
+                                                             : -1.0f);
+                has_pin_cut = true;
+            }
+        }
+        auto will_pin = [&](const MoveUnit& mu) {
+            return has_pin_cut && mu.expert >= 0 && mu.tier == Tier::VRAM && !mu.host_forced &&
+                   mu.profile_share > pin_thresh;
+        };
         for (int32_t ui : order) {
             MoveUnit& mu = p->units[(size_t)ui];
             if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
@@ -845,13 +970,10 @@ int Planner::assign_expert_tiered(Plan* p) {
                 mu.reason = "resident: ranked by the container's profile";
                 /* Only movable units are touched by heat; under Config::deterministic none are,
                  * so this resident set holds for the whole run. */
-                mu.movable = p->dynamic;
+                mu.movable = p->dynamic && !will_pin(mu);
                 continue;
             }
             if (!fall.place(mu, host_kernel(mu), &mu.reason)) {
-                mu.tier = Tier::SSD;
-                mu.site = Site::DeviceStaged;
-                mu.reason = "fits in no tier";
                 /* With the file tier on, only a non-file-direct unit gets here (HostFall::place). */
                 note_unfit(p, mu, ssd_ ? "neither VRAM nor the host pool has room, and its "
                                          "stored form is not the container's in a way a file "
@@ -950,6 +1072,77 @@ int Planner::assign_expert_tiered(Plan* p) {
      * Rank order spreads residency over layers (rank_units), keeping the largest share small. */
     if (p->vram_budget > 0 && k.file > 0) {
         int64_t cap = k.residents;
+        if (fixed + k.used + k.spare + k.file > p->vram_budget && cap > 0) {
+            /* Fast O(N) cap search when all conditional non-preplaced units share one slab class
+             * and file_direct status: host_cap units follow the VRAM prefix and each --cap shifts
+             * exactly one unit onto the file tier, giving bit-identical results to stepping fill(). */
+            std::vector<int32_t> cond;
+            int32_t uni_cls = -2;
+            bool uniform = !(in_.config && in_.config->expert_pin_top > 0.0f);
+            for (int32_t ui : order) {
+                const MoveUnit& mu = p->units[(size_t)ui];
+                if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
+                cond.push_back(ui);
+                if (mu.slab_class < 0 || !mu.file_direct) uniform = false;
+                else if (uni_cls == -2) uni_cls = mu.slab_class;
+                else if (uni_cls != mu.slab_class) uniform = false;
+            }
+            if (uniform && uni_cls >= 0 && !cond.empty()) {
+                const int64_t S = p->classes[(size_t)uni_cls].stride;
+                const int64_t host_cap = S > 0 ? std::max<int64_t>(0, p->host_budget - host_spent) / S : 0;
+                const int64_t M = (int64_t)cond.size();
+                /* Non-conditional spare overhead (constant across cap). */
+                std::vector<int64_t> staged(p->classes.size(), 0);
+                for (const MoveUnit& mu : p->units)
+                    if (mu.slab_class >= 0 && mu.site == Site::DeviceStaged &&
+                        mu.access != RAD_ACCESS_CONDITIONAL)
+                        ++staged[(size_t)mu.slab_class];
+                int64_t base_spare = 0;
+                for (size_t c = 0; c < p->classes.size(); ++c) {
+                    if ((int32_t)c == uni_cls) continue;
+                    const int64_t ring = std::min<int64_t>(RAD_PLACE_STAGE_RING, staged[c]);
+                    if (ring > 0) base_spare += ring * p->classes[c].stride + RAD_ALIGN_UNIT;
+                }
+                const int64_t cond_ring = std::min<int64_t>(RAD_PLACE_STAGE_RING, staged[(size_t)uni_cls]);
+                int32_t max_l = 0;
+                for (int32_t ui : cond) max_l = std::max(max_l, p->units[(size_t)ui].layer + 1);
+                std::vector<int64_t> lbytes((size_t)std::max(max_l, 1), 0);
+                int64_t lmax = 0;
+                const int64_t init_disk = std::min<int64_t>(M, cap + host_cap);
+                for (int64_t idx = init_disk; idx < M; ++idx) {
+                    const MoveUnit& mu = p->units[(size_t)cond[(size_t)idx]];
+                    if (mu.layer >= 0) {
+                        lbytes[(size_t)mu.layer] += align_up(mu.bytes, RAD_ALIGN_UNIT);
+                        lmax = std::max(lmax, lbytes[(size_t)mu.layer]);
+                    }
+                }
+                while (cap > 0) {
+                    --cap;
+                    const int64_t disk_idx = cap + host_cap;
+                    if (disk_idx < M) {
+                        const MoveUnit& mu = p->units[(size_t)cond[(size_t)disk_idx]];
+                        if (mu.layer >= 0) {
+                            lbytes[(size_t)mu.layer] += align_up(mu.bytes, RAD_ALIGN_UNIT);
+                            lmax = std::max(lmax, lbytes[(size_t)mu.layer]);
+                        }
+                    }
+                    const int64_t used = cap * S;
+                    const int64_t on_disk = M - std::min<int64_t>(M, cap + host_cap);
+                    const int64_t shadow = (p->dynamic && cap > 0)
+                        ? std::min<int64_t>(RAD_PLACE_SHADOW_SLOTS, std::max<int64_t>(1, cap / 4))
+                        : 0;
+                    const int64_t hot = (p->dynamic && on_disk > 0 && cap > 0)
+                        ? std::min<int64_t>(RAD_PLACE_SHADOW_SLOTS, cap)
+                        : 0;
+                    const int64_t n_sh = std::max(shadow, hot);
+                    const int64_t spare = base_spare +
+                        (n_sh + cond_ring > 0 ? (n_sh + cond_ring) * S + RAD_ALIGN_UNIT : 0);
+                    const int64_t file = lmax > 0 ? 2 * lmax + RAD_ALIGN_UNIT : 0;
+                    if (fixed + used + spare + file <= p->vram_budget) break;
+                }
+                k = fill(uncapped, cap);
+            }
+        }
         while (fixed + k.used + k.spare + k.file > p->vram_budget && cap > 0)
             k = fill(uncapped, --cap);
         if (fixed + k.used + k.spare + k.file > p->vram_budget) {
@@ -1035,6 +1228,7 @@ int Planner::enforce_op_site_agreement(const Program& prog, Plan* p) {
                 rc = RAD_E_UNSUPPORTED;
                 continue;
             }
+            if (mu.tier == Tier::HostPageable) mu.tier = Tier::HostPinned;
             mu.site = Site::DeviceStaged;
             mu.reason = "op mixes host and device operands; demoted to staged";
             /* A repair, not a misfit: the plan still fits, so it is warned about rather than
@@ -1158,7 +1352,7 @@ void Planner::finish(const Program& prog, Plan* p) {
             pl.unit = i;
             pl.reason = mu.reason;
             pl.bytes = weight_bytes(prog.weights[w]);
-            p->totals.bytes[(int)mu.tier] += pl.bytes;
+            if (mu.reason != kUnplaced) p->totals.bytes[(int)mu.tier] += pl.bytes;
             if (mu.host_forced) p->forced_host_used += pl.bytes;
         }
     }
@@ -1201,10 +1395,11 @@ int Planner::pin_embedding(const Program& prog, const Config& cfg, Plan* p) cons
         ++found;
         const std::string& name = prog.weights[w].name;
         if (mu.slot_bytes > p->host_budget) {
-            RAD_ERR("placement: --embedding-placement ram: '%s' needs %s of the pinned host pool "
-                    "and %s of --host-pool-mib is left%s", name.c_str(),
-                    humanb(mu.slot_bytes).c_str(), humanb(p->host_budget).c_str(),
-                    p->file_stage_reserve ? " after the file tier's staging" : "");
+            if (!in_.quiet)
+                RAD_ERR("placement: --embedding-placement ram: '%s' needs %s of the pinned host "
+                        "pool and %s of --host-pool-mib is left%s", name.c_str(),
+                        humanb(mu.slot_bytes).c_str(), humanb(p->host_budget).c_str(),
+                        p->file_stage_reserve ? " after the file tier's staging" : "");
             p->notes.push_back(fmt("--embedding-placement ram: '%s' (%s) does not fit the host "
                                    "pool", name.c_str(), humanb(mu.slot_bytes).c_str()));
             rc = RAD_E_NOMEM;
@@ -1217,15 +1412,18 @@ int Planner::pin_embedding(const Program& prog, const Config& cfg, Plan* p) cons
         mu.movable = false;
         mu.host_forced = true;
         mu.reason = "--embedding-placement ram; read over the link in place";
-        RAD_INFO("placement: '%s' (%s) in the pinned host pool, read in place "
-                 "(--embedding-placement ram%s)", name.c_str(), humanb(mu.bytes).c_str(),
-                 cfg.embedding_placement_given ? "" : ", the default");
+        if (!in_.quiet)
+            RAD_INFO("placement: '%s' (%s) in the pinned host pool, read in place "
+                     "(--embedding-placement ram%s)", name.c_str(), humanb(mu.bytes).c_str(),
+                     cfg.embedding_placement_given ? "" : ", the default");
     }
     /* Engine::plan resolves Ram only where weight_footprint found a table by the same test, so
      * finding none means the plan and the budget saw different programs. */
     if (!found) {
-        RAD_ERR("placement: --embedding-placement ram found no model-level weight that only a "
-                "token gather (embed_lookup, embed_tq, embed_exl3i, embed_lookup_ggml) reads");
+        if (!in_.quiet)
+            RAD_ERR("placement: --embedding-placement ram found no model-level weight that only "
+                    "a token gather (embed_lookup, embed_tq, embed_exl3i, embed_lookup_ggml) "
+                    "reads");
         p->notes.push_back("--embedding-placement ram: no token embedding table to place");
         rc = RAD_E_STATE;
     }
@@ -1270,7 +1468,7 @@ int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
         p->notes.push_back(fmt("--vision-tower-placement %s: no encoder tower to place", mode));
         return RAD_E_STATE;
     }
-    RAD_INFO("placement: the encoder towers, %lld units (%s), %s (--vision-tower-placement %s)",
+    if (!in_.quiet) RAD_INFO("placement: the encoder towers, %lld units (%s), %s (--vision-tower-placement %s)",
              (long long)n, humanb(bytes).c_str(),
              disk ? "read from the container per pass" : "in pinned host memory, read in place", mode);
     return RAD_OK;
@@ -1285,7 +1483,9 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
     if (cfg.draft_expert_placement != "host") return RAD_OK;
     if (prog.drafter.kind == RAD_DRAFT_NONE || prog.meta.n_layers == 0) {
         if (cfg.draft_expert_placement_given) {
-            RAD_ERR("placement: --draft-expert-placement host: this model declares no draft head");
+            if (!in_.quiet)
+                RAD_ERR("placement: --draft-expert-placement host: this model declares no draft "
+                        "head");
             p->notes.push_back("--draft-expert-placement host: no draft head to place");
             return RAD_E_INVAL;
         }
@@ -1299,16 +1499,18 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
     for (const MoveUnit& mu : p->units)
         if (draft(mu)) { need += mu.slot_bytes; widest = std::max(widest, mu.slot_bytes); ++n; }
     if (!n) {
-        RAD_ERR("placement: --draft-expert-placement host: the draft head declares no routed "
-                "experts");
+        if (!in_.quiet)
+            RAD_ERR("placement: --draft-expert-placement host: the draft head declares no routed "
+                    "experts");
         p->notes.push_back("--draft-expert-placement host: no drafter experts to place");
         return RAD_E_STATE;
     }
     if (need > p->host_budget) {
-        RAD_ERR("placement: --draft-expert-placement host: the drafter's experts need %s of the "
-                "pinned host pool and %s of it is left%s", humanb(need).c_str(),
-                humanb(p->host_budget).c_str(),
-                p->file_stage_reserve ? " after the file tier's staging" : "");
+        if (!in_.quiet)
+            RAD_ERR("placement: --draft-expert-placement host: the drafter's experts need %s of "
+                    "the pinned host pool and %s of it is left%s", humanb(need).c_str(),
+                    humanb(p->host_budget).c_str(),
+                    p->file_stage_reserve ? " after the file tier's staging" : "");
         p->notes.push_back(fmt("--draft-expert-placement host: the drafter's experts (%s) do not "
                                "fit the host pool", humanb(need).c_str()));
         return RAD_E_NOMEM;
@@ -1323,9 +1525,10 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
         mu.host_forced = true;
         mu.reason = "--draft-expert-placement host; read over the link in place";
     }
-    RAD_INFO("placement: the drafter's experts, %lld units (%s, widest %s), in the pinned host "
-             "pool, read in place (--draft-expert-placement host)", (long long)n,
-             humanb(need).c_str(), humanb(widest).c_str());
+    if (!in_.quiet)
+        RAD_INFO("placement: the drafter's experts, %lld units (%s, widest %s), in the pinned host "
+                 "pool, read in place (--draft-expert-placement host)", (long long)n,
+                 humanb(need).c_str(), humanb(widest).c_str());
     return RAD_OK;
 }
 
@@ -1343,7 +1546,7 @@ void Planner::pin_hot(const Config& cfg, Plan* p) const {
         for (MoveUnit& mu : p->units) {
             if (!mu.draft_head || mu.expert < 0 || mu.tier == Tier::Mapped || mu.host_forced)
                 continue;
-            if (mu.tier != Tier::VRAM) { ++draft_missed; continue; }
+            if (mu.tier != Tier::VRAM || mu.reason == kUnplaced) { ++draft_missed; continue; }
             mu.pinned = true;
             mu.movable = false;
             mu.reason = "--draft-expert-placement vram; pinned resident on the card";
@@ -1374,23 +1577,28 @@ void Planner::pin_hot(const Config& cfg, Plan* p) const {
     for (MoveUnit& mu : p->units) {
         if (mu.expert < 0 || mu.tier == Tier::Mapped || mu.host_forced) continue;
         if (mu.profile_share <= threshold) continue;
-        if (mu.tier != Tier::VRAM) { ++left; continue; }
+        if (mu.tier != Tier::VRAM || mu.reason == kUnplaced) { ++left; continue; }
         mu.pinned = true;
         mu.movable = false;
         ++pinned;
     }
     p->pinned_units = pinned;
-    RAD_INFO("placement: --expert-pin-top %.4g pins %lld of %lld routed experts resident (share "
-             "above %.4g); %lld of the hot set had no VRAM slot and stay where the strategy put "
-             "them", (double)cfg.expert_pin_top, (long long)pinned, (long long)shares.size(),
-             (double)threshold, (long long)left);
+    if (!in_.quiet)
+        RAD_INFO("placement: --expert-pin-top %.4g pins %lld of %lld routed experts resident (share "
+                 "above %.4g); %lld of the hot set had no VRAM slot and stay where the strategy put "
+                 "them", (double)cfg.expert_pin_top, (long long)pinned, (long long)shares.size(),
+                 (double)threshold, (long long)left);
 }
 
 /* ------------------------------------------------------------------ plan */
 int Planner::plan(Plan* out) {
-    if (!out || !in_.program || !in_.config) return RAD_E_INVAL;
+    if (!in_.config) return RAD_E_INVAL;
+    return plan_cfg(*in_.config, out);
+}
+
+int Planner::plan_cfg(const Config& cfg, Plan* out) {
+    if (!out || !in_.program) return RAD_E_INVAL;
     const Program& prog = *in_.program;
-    const Config& cfg = *in_.config;
 
     *out = Plan{};
     out->rank = in_.rank;
@@ -1403,8 +1611,9 @@ int Planner::plan(Plan* out) {
     ssd_ = b.ssd;
 
     if (strategy_parse(cfg.placement.c_str(), &out->strategy) < 0) {
-        RAD_ERR("placement: unknown strategy '%s'; expected all_vram, layer_offload, "
-                "expert_tiered or auto", cfg.placement.c_str());
+        if (!in_.quiet)
+            RAD_ERR("placement: unknown strategy '%s'; expected all_vram, layer_offload, "
+                    "expert_tiered or auto", cfg.placement.c_str());
         return RAD_E_INVAL;
     }
 
@@ -1461,13 +1670,19 @@ int Planner::plan(Plan* out) {
                                          RAD_PLACE_FILE_WINDOW_BYTES : 0;
         const int64_t need = file_stage_reserve(widest, routed);
         if (need > 0) {
-            if (need >= out->host_budget) {
-                RAD_ERR("placement: the file tier needs %s of pinned staging (%d slots of %s%s) "
-                        "and --host-pool-mib is %s. Raise it, or drop --weights-disk-tier.",
-                        humanb(need).c_str(), RAD_PLACE_FILE_STAGE_SLOTS, humanb(widest).c_str(),
-                        windows ? fmt(", and %d read windows of %s", RAD_PLACE_FILE_WINDOWS,
-                                      humanb(RAD_PLACE_FILE_WINDOW_BYTES).c_str()).c_str() : "",
-                        humanb(out->host_budget).c_str());
+            if (need > out->host_budget) {
+                if (!in_.quiet)
+                    RAD_ERR("placement: the file tier needs %s of pinned staging (%d slots of "
+                            "%s%s) and --host-pool-mib is %s. Raise it, or drop "
+                            "--weights-disk-tier.", humanb(need).c_str(),
+                            RAD_PLACE_FILE_STAGE_SLOTS, humanb(widest).c_str(),
+                            windows ? fmt(", and %d read windows of %s", RAD_PLACE_FILE_WINDOWS,
+                                          humanb(RAD_PLACE_FILE_WINDOW_BYTES).c_str()).c_str()
+                                    : "", humanb(out->host_budget).c_str());
+                out->notes.push_back(fmt("the file tier needs %s of pinned staging against a %s "
+                                         "host pool",
+                                         humanb(need).c_str(), humanb(out->host_budget).c_str()));
+                finish(prog, out);
                 return RAD_E_NOMEM;
             }
             out->host_budget -= need;
@@ -1522,6 +1737,61 @@ void Planner::hold_in_ram(Plan* p) const {
     }
 }
 
+/* The least whole-MiB weights budget at which the rank's placement fits. The preliminary pass
+ * uses a budget far above any container's weights so auto resolves all_vram; it yields the
+ * non-preplaced unit total and the conditional check (expert models keep their existing grant
+ * floor/kv-one terms and are refused here). The binary search then asks plan_cfg at whole MiB
+ * budgets: a valid plan has no notes/unfit, resolves to all_vram or layer_offload, and its tier
+ * bytes plus slab overhead fit the pool. Monotone: as the budget rises, layer_offload spills a
+ * shorter suffix and keeps more resident, until all_vram takes everything. */
+int Planner::placement_vram_floor(const Config& cfg_base, int64_t* floor_bytes, std::string* why) {
+    constexpr int64_t MiB = (int64_t)1 << 20;
+    if (!floor_bytes || !in_.program || !in_.config) return RAD_E_INVAL;
+    *floor_bytes = 0;
+    if (why) why->clear();
+
+    Config probe = cfg_base;
+    probe.vram_weights_mib = (int64_t)1 << 20;   /* 1 TiB: auto takes all_vram */
+    Plan pre;
+    const int prc = plan_cfg(probe, &pre);
+    if (prc < 0 || !pre.fits()) {
+        if (why) *why = "placement does not fit with unbounded weights";
+        return prc < 0 ? prc : RAD_E_NOMEM;
+    }
+    int64_t total = 0;
+    for (const MoveUnit& mu : pre.units) {
+        if (mu.access == RAD_ACCESS_CONDITIONAL && !mu.preplaced()) {
+            if (why) *why = "routed experts use the expert floor/kv-one accounting";
+            return RAD_E_INVAL;
+        }
+        if (!mu.preplaced()) total += mu.slot_bytes;
+    }
+
+    const int64_t upper_mib = (total + MiB - 1) / MiB;
+    auto valid = [&](int64_t mib) -> bool {
+        Config cand = cfg_base;
+        cand.vram_weights_mib = mib;
+        Plan pl;
+        const int rc = plan_cfg(cand, &pl);
+        if (rc < 0 || !pl.fits()) return false;
+        if (pl.strategy != Strategy::AllVram && pl.strategy != Strategy::LayerOffload) return false;
+        if (pl.totals.bytes[(int)Tier::VRAM] + pl.slab_overhead > mib * MiB) return false;
+        return true;
+    };
+    if (!valid(upper_mib)) {
+        if (why) *why = "placement does not fit even at the full static weights";
+        return RAD_E_NOMEM;
+    }
+    int64_t lo = 0, hi = upper_mib;
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo) / 2;
+        if (valid(mid)) hi = mid;
+        else            lo = mid + 1;
+    }
+    *floor_bytes = lo * MiB;
+    return RAD_OK;
+}
+
 int Planner::assign(Plan* p) {
     int64_t total = 0;
     bool has_conditional = false;
@@ -1549,16 +1819,18 @@ int Planner::assign(Plan* p) {
                 : fmt("%s of weights against a %s weights pool and no routed experts to spill: "
                       "whole layers are offloaded", humanb(total).c_str(),
                       humanb(p->vram_budget).c_str());
-        RAD_DEBUG("placement: auto chose %s (%s of weights against a %s budget)",
-                  strategy_name(s), humanb(total).c_str(), humanb(p->vram_budget).c_str());
+        if (!in_.quiet)
+            RAD_DEBUG("placement: auto chose %s (%s of weights against a %s budget)",
+                      strategy_name(s), humanb(total).c_str(), humanb(p->vram_budget).c_str());
     }
 
     if (s != Strategy::AllVram && p->vram_budget <= 0) {
         /* Offload needs an explicit budget (spec §6); inferring one from free VRAM would make
          * runs irreproducible. */
-        RAD_ERR("placement: %s needs a weights budget and none was resolved; there is nothing to "
-                "spill against",
-                strategy_name(s));
+        if (!in_.quiet)
+            RAD_ERR("placement: %s needs a weights budget and none was resolved; there is nothing to "
+                    "spill against",
+                    strategy_name(s));
         return RAD_E_INVAL;
     }
 
@@ -1570,10 +1842,29 @@ int Planner::assign(Plan* p) {
     }
 }
 
+namespace {
+
+struct UnplacedExperts {
+    int64_t bytes = 0, units = 0;
+};
+
+UnplacedExperts unplaced_experts(const Plan& p) {
+    UnplacedExperts t;
+    if (p.unfit.empty()) return t;
+    for (const MoveUnit& mu : p.units) {
+        if (mu.access != RAD_ACCESS_CONDITIONAL || mu.reason != kUnplaced) continue;
+        t.bytes += mu.bytes;
+        ++t.units;
+    }
+    return t;
+}
+
+}  /* namespace */
+
 Plan::ExpertTiers Plan::expert_tiers() const {
     ExpertTiers t;
     for (const MoveUnit& mu : units) {
-        if (mu.access != RAD_ACCESS_CONDITIONAL || mu.expert < 0) continue;
+        if (mu.access != RAD_ACCESS_CONDITIONAL || mu.expert < 0 || mu.reason == kUnplaced) continue;
         const int k = mu.tier == Tier::VRAM ? 0
                     : mu.tier == Tier::HostPinned ? 1
                     : mu.tier == Tier::SSD ? (mu.ram_held ? 2 : 3)
@@ -1590,22 +1881,26 @@ std::string Plan::tier_line() const {
     const int64_t* n = t.n;
     const int64_t* b = t.b;   /* VRAM, pinned pool, RAM store, drive, mapping */
     /* The mapping is named only when it holds a routed expert (a plan without the file tier). */
-    const std::string mapped = n[4] > 0 ? fmt(", mapped %s (%lld)", humanb(b[4]).c_str(), (long long)n[4])
-                                        : std::string();
+    std::string extra;
+    if (n[4]) extra += fmt(", mapped %s (%lld)", humanb(b[4]).c_str(), (long long)n[4]);
+    const auto missing = unplaced_experts(*this);
+    if (missing.units)
+        extra += fmt(", unplaced %s (%lld)", humanb(missing.bytes).c_str(), (long long)missing.units);
     return fmt("tiers: rank %d routed experts: VRAM %s (%lld), pinned pool %s (%lld), RAM store "
                "%s (%lld of a %s budget), drive %s (%lld)%s; file tier: %s pinned windows, %s VRAM "
                "layer buffers", rank, humanb(b[0]).c_str(), (long long)n[0], humanb(b[1]).c_str(),
                (long long)n[1], humanb(b[2]).c_str(), (long long)n[2], humanb(ram_budget).c_str(),
-               humanb(b[3]).c_str(), (long long)n[3], mapped.c_str(), humanb(file_windows).c_str(),
+               humanb(b[3]).c_str(), (long long)n[3], extra.c_str(), humanb(file_windows).c_str(),
                humanb(file_stage_vram).c_str());
 }
 
 std::string Plan::weights_by_tier() const {
-    int64_t ram = 0;
+    int64_t ram = 0, unplaced = 0;
     for (const MoveUnit& mu : units) {
-        if (mu.tier != Tier::SSD || !mu.ram_held) continue;
+        if (mu.reason != kUnplaced && (mu.tier != Tier::SSD || !mu.ram_held)) continue;
+        int64_t& bytes = mu.reason == kUnplaced ? unplaced : ram;
         for (rad_weight w : mu.weights)
-            if ((size_t)w < weight.size()) ram += weight[w].bytes;
+            if ((size_t)w < weight.size()) bytes += weight[w].bytes;
     }
     const int64_t ssd = totals.bytes[(int)Tier::SSD];
     const int64_t host = totals.bytes[(int)Tier::HostPinned] + totals.bytes[(int)Tier::HostPageable];
@@ -1619,18 +1914,18 @@ std::string Plan::weights_by_tier() const {
             ? fmt(", encoder towers %s pinned once a process", humanb(tower_host_bytes).c_str())
             : tower_disk_bytes > 0 ? fmt(", encoder towers %s on disk", humanb(tower_disk_bytes).c_str())
                                    : std::string();
-    return fmt("VRAM %s, host pool %s, %scontainer on disk %s, mapped %s%s",
+    return fmt("VRAM %s, host pool %s, %scontainer on disk %s, mapped %s%s%s",
                humanb(totals.bytes[(int)Tier::VRAM]).c_str(), humanb(host).c_str(), store.c_str(),
                humanb(std::max<int64_t>(ssd - ram, 0)).c_str(),
                humanb(std::max<int64_t>(totals.bytes[(int)Tier::Mapped] - tower_host_bytes - tower_disk_bytes, 0)).c_str(),
-               towers.c_str());
+               towers.c_str(), unplaced ? fmt(", unplaced %s", humanb(unplaced).c_str()).c_str() : "");
 }
 
 /* ------------------------------------------------------------------ the report (spec §16) */
 std::string Plan::report(const Program& prog) const {
     /* One line per weight class (weight_class_key), not per weight. */
     struct Row {
-        int64_t n = 0, bytes = 0;
+        int64_t n = 0, bytes = 0, unplaced = 0;
         int64_t per_tier[kTierCount] = {0};
         int64_t per_site[kSiteCount] = {0};
     };
@@ -1643,6 +1938,11 @@ std::string Plan::report(const Program& prog) const {
         Row& r = rows[key];
         ++r.n;
         r.bytes += weight[w].bytes;
+        const int32_t u = weight[w].unit;
+        if ((size_t)u < units.size() && units[(size_t)u].reason == kUnplaced) {
+            ++r.unplaced;
+            continue;
+        }
         r.per_tier[(int)weight[w].tier] += 1;
         r.per_site[(int)weight[w].site] += 1;
     }
@@ -1663,6 +1963,8 @@ std::string Plan::report(const Program& prog) const {
             if (r.per_tier[t])
                 tiers += fmt("%s%s %lld", tiers.empty() ? "" : " / ", tier_name((Tier)t),
                              (long long)r.per_tier[t]);
+        if (r.unplaced)
+            tiers += fmt("%sunplaced %lld", tiers.empty() ? "" : " / ", (long long)r.unplaced);
         for (int t = 0; t < kSiteCount; ++t)
             if (r.per_site[t])
                 sites += fmt("%s%s %lld", sites.empty() ? "" : " / ", site_name((Site)t),
@@ -1677,7 +1979,8 @@ std::string Plan::report(const Program& prog) const {
              humanb(totals.bytes[(int)Tier::VRAM]).c_str());
     s += fmt("  host pinned   %12s  %12s\n",
              host_budget > 0 ? humanb(host_budget).c_str() : "none",
-             humanb(totals.bytes[(int)Tier::HostPinned] - forced_host_used).c_str());
+             humanb(totals.bytes[(int)Tier::HostPinned] - forced_host_used)
+                 .c_str());
     if (totals.bytes[(int)Tier::HostPageable])
         s += fmt("  host pageable %12s  %12s\n", "-",
                  humanb(totals.bytes[(int)Tier::HostPageable]).c_str());
@@ -1721,8 +2024,13 @@ std::string Plan::report(const Program& prog) const {
                  "--expert-ram-mib)\n", humanb(ram_budget).c_str(), humanb(ram_bytes).c_str(),
                  (long long)ram_units);
     if (disk_units)
-        s += fmt("  expert disk   %12s  %12s   (%lld units read from the drive when routed)\n", "-",
-                 humanb(disk_bytes).c_str(), (long long)disk_units);
+        s += fmt("  expert disk   %12s  %12s   (%lld units %s)\n", "-",
+                 humanb(disk_bytes).c_str(), (long long)disk_units,
+                 fits() ? "read from the drive when routed" : "assigned to the drive");
+    const auto missing = unplaced_experts(*this);
+    if (missing.units)
+        s += fmt("  unplaced experts %9s  %12s   (%lld units)\n", "-",
+                 humanb(missing.bytes).c_str(), (long long)missing.units);
     if (relaid_units)
         s += fmt("  relaid        %12s  %12lld   (units relaid from their planes on the read; the "
                  "largest reads %s)\n", "-", (long long)relaid_units, humanb(relay_input_max).c_str());

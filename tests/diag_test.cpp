@@ -350,9 +350,9 @@ TEST(environment_names_and_never_their_values) {
     const std::string json = diag::to_json({}, {}, diag::Facts{}, run, {});
 #ifdef _WIN32
     const auto product = Json::parse(json).at("hardware").at("run").at("brilliance");
-    CHECK(product.at("plugin_abi") == 53);
+    CHECK(product.at("plugin_abi") == 54);
     CHECK(product.at("windows_plugin_abi") == 2);
-    CHECK(text.find("plugin ABI 53, Brilliance SDK ABI 2") != std::string::npos);
+    CHECK(text.find("plugin ABI 54, Brilliance SDK ABI 2") != std::string::npos);
 #endif
     CHECK(text.find("  RADIANCE_TUNE\n") != std::string::npos);
     CHECK(json.find("RADIANCE_SECRETISH") != std::string::npos);
@@ -592,6 +592,20 @@ TEST(a_run_started_anyway_says_so_at_the_top) {
     CHECK(j["findings"][0]["level"] == "incompatible");
     /* Without the flag the report carries no banner. */
     CHECK(diag::render({}, {}, f, diag::RunFacts{}, found).rfind("STARTUP REPORT", 0) == 0);
+}
+
+/* The generic startup report has no architecture-specific list of KV formats.
+ * Nano can already be using FP8 and rejects i8. Exercise this on Windows too. */
+TEST(host_expert_advice_does_not_prescribe_an_unsupported_kv_format) {
+    diag::RunFacts run;
+    run.host_weight_bytes = (int64_t)2 << 30;
+    const auto found = diag::check(diag::Facts{}, run);
+    REQUIRE(has(found, "experts-from-host", diag::Finding::Note));
+    for (const auto& x : found) {
+        if (x.id != "experts-from-host") continue;
+        CHECK(x.fix.find("--kv-cache-dtype i8") == std::string::npos);
+        CHECK(x.fix.find("--max-model-len") != std::string::npos);
+    }
 }
 
 TEST(engine_findings) {
@@ -887,6 +901,30 @@ TEST(a_card_sample_reads_temperatures_by_label_and_the_current_level) {
     CHECK_EQ(s[2].edge_mc, (int64_t)-1);
     CHECK_EQ(s[2].power_uw, (int64_t)-1);
     CHECK(s[2].sclk_cur.empty());
+}
+
+TEST(integrated_apu_skips_small_bar_warning_and_bar_suffix) {
+    // Exercise the report independently of the Linux sysfs collector.
+    diag::Facts f;
+    f.cards.emplace_back();
+    f.cards[0].bdf = "0000:03:00.0";
+    f.cards[0].rank = f.cards[0].device = 0;
+    f.cards[0].vram_total = (int64_t)124 << 30;
+    f.cards[0].vram_visible = (int64_t)512 << 20;
+
+    /* Discrete GPU with small BAR emits small-bar warning and (BAR ...) suffix. */
+    f.cards[0].integrated = false;
+    auto disc_findings = diag::check(f, diag::RunFacts{});
+    CHECK(has(disc_findings, "small-bar", diag::Finding::Warn));
+    const std::string disc_report = diag::render({}, {}, f, diag::RunFacts{}, disc_findings);
+    CHECK(disc_report.find("(BAR ") != std::string::npos);
+
+    /* Integrated APU with unified RAM suppresses both false warning and (BAR ...) tag. */
+    f.cards[0].integrated = true;
+    auto apu_findings = diag::check(f, diag::RunFacts{});
+    CHECK(!has(apu_findings, "small-bar"));
+    const std::string apu_report = diag::render({}, {}, f, diag::RunFacts{}, apu_findings);
+    CHECK(apu_report.find("(BAR ") == std::string::npos);
 }
 
 RAD_TEST_MAIN()

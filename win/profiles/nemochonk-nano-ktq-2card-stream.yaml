@@ -1,0 +1,40 @@
+# Brilliance profile: opt-in expert streaming for nemochonk-nano-ktq-2card.yaml
+# Reduce the pinned pool from 8,192 to 4,096 MiB, including staging.
+# Budget up to 24 GiB of ordinary RAM for routed experts beyond VRAM and the pool.
+# Both budgets are totals across ranks. Copying experts on demand can slow decoding.
+# The original .rad file supplies any missing experts. File reads can be much slower.
+# The backbone can fit on 32 GiB cards. Cap each card at 20 GiB to leave VRAM free
+# for other applications and stream overflow even when the cards are otherwise idle.
+# Mistral 5 Ecosystem Open-Weight License. See docs/NEMOCHONK.md.
+# SHA-256 5ba3772fe486b935efce5634945a98013bbcac7b2f8b65cf9a4af8a81f9c8412
+# brilliance-fetch: keptn/nemochonk-nano-95B-a7b-preview-ktq 65e6540f35e0cd196385f21a917ae71ea6d92256 nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d_nemochonk,nano_r4d,ktqi,libr4d,libgeneric,libavx,libref
+  process-per-card: false
+memory:
+  gpu-memory-mib: 20480
+scheduler:
+  load-timeout: 600s
+models:
+  nemochonk-nano-ktq:
+    model: D:/models/hf/keptn/nemochonk-nano-95B-a7b-preview-ktq/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 24576
+    max-model-len: 32768
+    max-num-seqs: 1
+    max-num-batched-tokens: 512
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 0
+    mm-max-patches: 12100
+    vision-tower-placement: ram
+    temp: 0.7
+    top-p: 0.95
+    reasoning-effort: low
+    reasoning-effort-budgets: {"low":{"max-tokens":128}}

@@ -59,25 +59,20 @@ static int better(float va, int32_t ia, int64_t ca, float vb, int32_t ib, int64_
     return va > vb || (va == vb && (ia < ib || (ia == ib && ca < cb)));
 }
 
-int ktqi_rerank_ref(const uint16_t* x, int64_t x_pitch, int x_f16, const uint32_t* record, const uint16_t* suh,
-                     const uint16_t* svh, const int32_t* idx_in, int32_t* idx, float* val, float* pairs, int64_t M,
-                     int64_t R, int64_t N, int64_t K, int64_t voff, int m, int cb, int r16) {
-    return ktqi_rerank_ref_own(x, x_pitch, x_f16, record, suh, svh, idx_in, idx, val, pairs,
-                               M, R, N, K, voff, voff, N, m, cb, r16);
-}
-
 int ktqi_rerank_ref_own(const uint16_t* x, int64_t x_pitch, int x_f16, const uint32_t* record, const uint16_t* suh,
-                     const uint16_t* svh, const int32_t* idx_in, int32_t* idx, float* val, float* pairs, int64_t M,
-                     int64_t R, int64_t N, int64_t K, int64_t voff, int64_t own_off, int64_t own_n, int m, int cb, int r16) {
-    if (voff < 0 || own_off < voff || own_n <= 0 || N <= 0 || own_off - voff >= N ||
-        own_n > N - (own_off - voff)) return -1;
+                        const uint16_t* svh, const int32_t* idx_in, int32_t* idx, float* val, float* pairs, int64_t M,
+                        int64_t R, int64_t N, int64_t K, int64_t voff, int64_t own_off, int64_t own_n,
+                        int m, int cb, int r16) {
     if (!x || !record || !suh || !svh || !idx_in || !idx || !val || M < 0 || R < 1 || R > KTQI_RERANK_MAX_R ||
-        N < 128 || N % 128 || K < 128 || K % 128 || !ktqi_rate_ok(m) || cb != KTQI_CB_MAD)
+        N < 128 || N % 128 || K < 128 || K % 128 || voff < 0 || own_off < voff || own_n < 1 ||
+        own_off - voff > N || own_n > N - (own_off - voff) || !ktqi_cb_rate_ok(cb, m) ||
+        (cb != KTQI_CB_MAD && cb != KTQI_CB_CUB))
         return -1;
     const int W = m / 2;
+    const int dq = (cb == KTQI_CB_MAD || cb == KTQI_CB_CUB);
+    const float s4 = 4.0f * ktq_half_to_float(0x1EEE);
+    const float step = ktq_half_to_float(cb == KTQI_CB_CUB ? KTQI_CUB_S : 0x26EE);
     const int64_t kt = K / 16;
-    const int dq = cb == KTQI_CB_MAD;
-    const float s4 = 4.0f * ktq_half_to_float(0x1EEE), step = ktq_half_to_float(0x26EE);
     uint16_t* xr = (uint16_t*)malloc((size_t)K * 2);
     float* xf = (float*)malloc((size_t)K * 4);
     int32_t* id = (int32_t*)malloc((size_t)R * 4);
@@ -90,9 +85,9 @@ int ktqi_rerank_ref_own(const uint16_t* x, int64_t x_pitch, int x_f16, const uin
         ktqi_rerank_ref_rotate(x + mi * x_pitch, x_f16, suh, K, xr);
         for (int64_t k = 0; k < K; ++k) xf[k] = ktq_half_to_float(xr[k]);
         for (int64_t r = 0; r < R; ++r) {
-            const int64_t g = idx_in[mi * R + r], local = g - voff;
+            const int64_t g = idx_in[mi * R + r], local = g - voff, olocal = g - own_off;
             id[r] = (int32_t)g;
-            ok[r] = g >= own_off && g - own_off < own_n;
+            ok[r] = g >= 0 && local >= 0 && local < N && olocal >= 0 && olocal < own_n;
             sc[r] = -INFINITY;
             if (!ok[r]) continue;
             const int64_t s = ktqi_rerank_row(local, N, r16), b = s / 128;
@@ -106,12 +101,16 @@ int ktqi_rerank_ref_own(const uint16_t* x, int64_t x_pitch, int x_f16, const uin
                     for (int64_t cc = 0; cc < K / 128; ++cc)
                         for (int tq = 0; tq < 4; ++tq) {
                             const int64_t tk = 8 * cc + 4 * hf + tq;
-                            uint16_t v16[256];
+                            uint16_t v16[256], st16[256];
                             float v[16][16];   /* [rt (k)][ct (n)] */
-                            ktqi_decode_tile(record + (tn * kt + tk) * W, m, cb, v16, NULL);
+                            ktqi_decode_tile(record + (tn * kt + tk) * W, m, cb, v16, cb == KTQI_CB_CUB ? st16 : NULL);
                             for (int p = 0; p < 256; ++p) {
-                                const float f = ktq_half_to_float(v16[p]);
-                                v[tr[p]][tc[p]] = dq ? rintf(f / s4) : f;
+                                if (cb == KTQI_CB_CUB) {
+                                    v[tr[p]][tc[p]] = ktq_half_to_float(ktqi_cub_w(st16[p]));
+                                } else {
+                                    const float f = ktq_half_to_float(v16[p]);
+                                    v[tr[p]][tc[p]] = dq ? rintf(f / s4) : f;
+                                }
                             }
                             for (int ct = 0; ct < 16; ++ct)
                                 for (int rt = 0; rt < 16; ++rt) A[hf][ct] = fmaf(v[rt][ct], xf[16 * tk + rt], A[hf][ct]);
@@ -156,4 +155,11 @@ int ktqi_rerank_ref_own(const uint16_t* x, int64_t x_pitch, int x_f16, const uin
     }
     free(xr); free(xf); free(id); free(sc); free(ok);
     return 0;
+}
+
+int ktqi_rerank_ref(const uint16_t* x, int64_t x_pitch, int x_f16, const uint32_t* record, const uint16_t* suh,
+                     const uint16_t* svh, const int32_t* idx_in, int32_t* idx, float* val, float* pairs, int64_t M,
+                     int64_t R, int64_t N, int64_t K, int64_t voff, int m, int cb, int r16) {
+    return ktqi_rerank_ref_own(x, x_pitch, x_f16, record, suh, svh, idx_in, idx, val, pairs, M, R, N, K,
+                               voff, voff, N, m, cb, r16);
 }

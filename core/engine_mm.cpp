@@ -81,6 +81,12 @@ void* Engine::PinnedBytes::reserve(int64_t want) {
     return p;
 }
 
+void Engine::PinnedBytes::reset() {
+    if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
+    p = nullptr;
+    bytes = 0;
+}
+
 Engine::PinnedBytes::~PinnedBytes() {
     if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
 }
@@ -153,11 +159,9 @@ int Engine::run_encodes() {
      * sequences are not stalled across a multi-item or multi-segment backlog. */
     const bool muse = meta_.arch_id && std::strcmp(meta_.arch_id, "museglimmer") == 0;
     const bool reuse = ds41vision::budget() && !(dump_dir && *dump_dir) &&
-                       (muse
-#ifdef RAD_HAVE_VISION_DIGEST
-                        || (prog.encoder.span_rows && prog.encoder.patch_dim == 592)
-#endif
-                       );
+                       prog.encoder.out && (muse || prog.encoder.modalities == RAD_MM_IMAGE) &&
+                       prog.encoder.n_aux == 0 &&
+                       prog.encoder.align_dim == 0 && prog.encoder.bound_dim == 0;
     if (reuse && !vision_cache_) {
         try { vision_cache_ = std::make_shared<ds41vision::Cache>(ds41vision::budget()); }
         catch (const std::bad_alloc&) { /* Continue with the normal encoder. */ }
@@ -167,7 +171,7 @@ int Engine::run_encodes() {
         for (auto& ip : items)
             if (vision_cache_->restore(ip, prog.encoder)) ++hits;
         if (hits) RAD_INFO("%s vision cache reused %lld image(s), %zu bytes retained",
-                           muse ? "Muse Glimmer" : "DS41",
+                           muse ? "Muse Glimmer" : (prog.encoder.span_rows ? "DS41" : "Image"),
                            (long long)hits, vision_cache_->bytes());
     }
     mm::Item* first_unencoded = nullptr;
@@ -233,8 +237,25 @@ int Engine::run_encodes() {
             it.align_dim = (int32_t)enc.align_dim;
             it.bound_dim = (int32_t)enc.bound_dim;
             if (enc.align_dim > 0) {
+                if (it.n_rows() > INT64_MAX / enc.align_dim / (int64_t)sizeof(uint16_t)) {
+                    RAD_ERR("encoder: media item has invalid alignment output shape (%lld rows)",
+                            (long long)it.n_rows());
+                    fail_item(it, "media item has invalid encoder output shape");
+                    continue;
+                }
                 it.align.assign((size_t)(it.n_rows() * enc.align_dim), 0);
-                it.bound.assign((size_t)(it.patch_at(it.n_seg) * enc.bound_dim), 0);
+            }
+            if (enc.bound_dim > 0) {
+                const int64_t bound_frames = std::max<int64_t>(it.patch_at(it.n_seg),
+                                                               it.n_rows() * enc.merge);
+                if (bound_frames < 0 ||
+                    bound_frames > INT64_MAX / enc.bound_dim / (int64_t)sizeof(uint16_t)) {
+                    RAD_ERR("encoder: media item has invalid boundary output shape (%lld frames)",
+                            (long long)bound_frames);
+                    fail_item(it, "media item has invalid encoder output shape");
+                    continue;
+                }
+                it.bound.assign((size_t)(bound_frames * enc.bound_dim), 0);
             }
             if (dump_dir && *dump_dir) dump(it, ".pix.bf16", it.pixels.data(), it.pixels.size());
         }
@@ -321,11 +342,16 @@ int Engine::run_encodes() {
                      humanb(r0.disk_tower.payload).c_str(), humanb(pins).c_str());
         }
 #endif
+        // Lock before the builder submits any uploads. Drain before releasing the gate.
+        const std::vector<int> tp_cards = rank_devices();
+#if defined(_WIN32)
+        tp_lock.emplace(tp_cards, !tp_cards.empty());
+#else
+        TpStepLock tp_lock(tp_cards, !tp_cards.empty());
+#endif
         const RadBatch* b = sched_.build_encoder(parts, enc_step_++, enc);
         if (!b) return RAD_E_STATE;
 #if defined(_WIN32)
-        /* Take the builder's uploads before rank_devices or the gate can
-         * allocate. Acquire at the original point, release after the drain. */
         auto sync_rank = [this](size_t r) { return rad_stream_sync(ranks_[r]->ctx.stream()); };
         EncoderDrain pass(ranks_.size(), sync_rank, [] {
             fatal("encoder readback did not drain; request storage is still owned");
@@ -340,15 +366,22 @@ int Engine::run_encodes() {
             return rad_memcpy_async(dst, src, bytes, r0.ctx.stream());
         };
 #endif
-        /* Hold the per-card step gate across encoder passes (exclusive for TP>=2, shared for
-         * TP=1) so TpCardPause waits for encoder GPU work to drain before remapping VMem. */
-        const std::vector<int> tp_cards = rank_devices();
+        auto finish_copies = [&](int first_error) {
+            /* Never release a request's destinations or tp_lock while GPU work from this pass can
+             * still be running, even after an error. */
 #if defined(_WIN32)
-        tp_lock.emplace(tp_cards, !tp_cards.empty());
+            pass.finish();
 #else
-        TpStepLock tp_lock(tp_cards, !tp_cards.empty());
+            int fence_error = RAD_OK;
+            for (auto& rk : ranks_) {
+                const int status = rad_stream_sync(rk->ctx.stream());
+                if (status < 0 && fence_error == RAD_OK) fence_error = status;
+            }
+            if (fence_error < 0) fatal("encoder readback did not drain; request storage is still owned");
 #endif
-        RAD_TRY(prepare_release(b));
+            return first_error;
+        };
+        if (const int pr = prepare_release(b); pr < 0) return finish_copies(pr);
         /* Diagnostic: RADIANCE_DEBUG_MM_DUMP also writes the card's pixel staging exactly
          * as the pass reads it, so a bad upload is visible without a host probe. */
         if (dump_dir && *dump_dir && b->enc_pixels && b->enc_n_patch > 0) {
@@ -379,7 +412,7 @@ int Engine::run_encodes() {
         if (!out) {
             RAD_ERR("encoder '%s': its output buffer was declared but never planned",
                     enc_name.c_str());
-            return RAD_E_STATE;
+            return finish_copies(RAD_E_STATE);
         }
         /* PPC followers replay this pass at its arena level and stage. */
         if (seam_) {
@@ -396,21 +429,6 @@ int Engine::run_encodes() {
         step_batch_.store(b, std::memory_order_release);
         barrier_->arrive_and_wait();
         barrier_->arrive_and_wait();
-        auto finish_copies = [&](int first_error) {
-            /* Never release a request's destinations or tp_lock while GPU work from this pass can
-             * still be running, even after an error. */
-#if defined(_WIN32)
-            pass.finish();
-#else
-            int fence_error = RAD_OK;
-            for (auto& rk : ranks_) {
-                const int status = rad_stream_sync(rk->ctx.stream());
-                if (status < 0 && fence_error == RAD_OK) fence_error = status;
-            }
-            if (fence_error < 0) fatal("encoder readback did not drain; request storage is still owned");
-#endif
-            return first_error;
-        };
         const int st = step_status_.load(std::memory_order_acquire);
         if (st < 0) {
             RAD_ERR("encoder pass failed: %s -- the engine cannot continue", rad_strerror(st));
@@ -425,7 +443,8 @@ int Engine::run_encodes() {
             ? static_cast<const char*>(r0.ctx.buf_ptr(enc.align_out)) : nullptr;
         const char* bound = enc.bound_dim > 0
             ? static_cast<const char*>(r0.ctx.buf_ptr(enc.bound_out)) : nullptr;
-        if (enc.align_dim > 0 && (!align || !bound)) return finish_copies(RAD_E_STATE);
+        if ((enc.align_dim > 0 && !align) || (enc.bound_dim > 0 && !bound))
+            return finish_copies(RAD_E_STATE);
         /* The rows, in pass order: each part's segments are consecutive rows of its item. A
          * typed span (Item::types) covers every span position: its image rows are copied in
          * place from the pass's output, its other rows from the encoder's span_rows table,
@@ -443,6 +462,9 @@ int Engine::run_encodes() {
             }
             /* The word-timestamp head's logits, in the order of the rows. */
             if (align) {
+                if (first < 0 || rows < 0 ||
+                    (first + rows) * enc.align_dim > (int64_t)it.align.size())
+                    return finish_copies(RAD_E_STATE);
                 const int64_t ab = rows * enc.align_dim * (int64_t)sizeof(uint16_t);
                 const int as = rad_memcpy_async(it.align.data() + first * enc.align_dim,
                                          align + row * enc.align_dim * (int64_t)sizeof(uint16_t),
@@ -452,6 +474,9 @@ int Engine::run_encodes() {
             /* ...and the word-boundary head's, per staged frame: the pass's frames are the item's
              * patches, whose count is its rows times the merge. */
             if (bound) {
+                if (first < 0 || rows < 0 ||
+                    (first + rows) * enc.merge * enc.bound_dim > (int64_t)it.bound.size())
+                    return finish_copies(RAD_E_STATE);
                 const int64_t bb = rows * enc.merge * enc.bound_dim * (int64_t)sizeof(uint16_t);
                 const int bs = rad_memcpy_async(it.bound.data() + first * enc.merge * enc.bound_dim,
                                          bound + row * enc.merge * enc.bound_dim *
@@ -546,14 +571,17 @@ int Engine::run_encodes() {
             int64_t k = 0;
             for (size_t pos = 0; pos < it.types.size() && pos < it.expand.size(); ++pos) {
                 const size_t ty = it.types[pos];
-                const uint16_t* from = src + k * n_embd;
-                if (ty != 1) {
+                const uint16_t* from = nullptr;
+                if (ty == 1) {
+                    if (k >= t.rows) return RAD_E_STATE;
+                    from = src + k * n_embd;
+                    ++k;
+                } else {
                     if (ty > 3) return RAD_E_INVAL;
                     from = span + ty * (size_t)n_embd;
                 }
                 std::memcpy(it.embd.data() + pos * (size_t)n_embd, from,
                             (size_t)n_embd * sizeof(uint16_t));
-                if (ty == 1) ++k;
             }
         }
         if (dump_dir && *dump_dir && !dump_bufs.empty()) {

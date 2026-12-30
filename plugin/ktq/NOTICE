@@ -10,7 +10,7 @@ each file.
 
 This repository packages out-of-tree KTQ (Knapsack Trellis Quant) and legacy
 EXL3-V3 compatible plugins targeting the unmodified stock Radiance Plugin
-ABI 52 SDK. Original out-of-tree components authored by keptn42 include:
+ABI 53 SDK. Original out-of-tree components authored by keptn42 include:
 - Out-of-tree monorepo build, CMake/ABI helpers, packaging, Docker overlay,
   manifest, ISA/spill/chaining/lint audits, and CI automation (CMakeLists.txt,
   cmake/KtqOotHelpers.cmake, install.sh, Dockerfile.*, tools/*)
@@ -24,8 +24,8 @@ ABI 52 SDK. Original out-of-tree components authored by keptn42 include:
 - ktqi MoE extensions (layer-shared suh fast path, CBG=2 up/SSUH tiling,
   latent MoE dimensions, moe_ktq_down_gather, ungated relu2 up)
 - RDNA 4 delta kernel plugins: libr4d_qwen4_prefill, libr4d_bailing,
-  libr4d_museglimmer, libr4d_nemochonk, and OOT kernels in libr4d_qwen4moe,
-  libr4d_ricursive, and libr4d_hy4flash
+  libr4d_museglimmer, libr4d_nemochonk, libr4d_gemma4, libr4d_deepseek41, and
+  OOT kernels in libr4d_qwen4moe, libr4d_ricursive, and libr4d_hy4flash
 
 This project builds on and incorporates contributions from the following
 projects and authors (per-file authorship is recorded in each file's
@@ -51,7 +51,9 @@ rad_block_moe_q, rad_block_dflash2), with upstream and community contributions b
 - Hero422: EXL3-V3 mad quantization stack (rad-exl3-mix), foundational RDNA 4
   dense kernels and performance optimizations, initial exl3i/mad MoE port,
   ktqquant importer base, Qwen 3.5 dense plugin, and per-tensor rotated INT8
-  (i8a8h) records
+  (i8a8h) records, and the HEPH record and expert kernels (common/heph/,
+  plugins/ktqi_heph/; the prefill kernel derives from Radiance's
+  libr4d/r4d_moe_mxfp4.hip)
 - Code000: External Hy4-flash plugin and HIP kernel foundation
   (RadianceHy4Flash, adapted to OOT and KTQ by keptn42), initial qwen35_exl3
   skeleton, upstream draft-coupling and GPU kernel-chaining foundations,
@@ -137,3 +139,15 @@ Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance on Hugging Face).
 
 DFly2.1 drafter support in plugins/hyv4flash_ktq follows the vLLM implementation
 (Copyright vLLM project contributors, Apache-2.0).
+
+RadianceTP4-Lab (Apache-2.0)
+----------------------------
+
+Copyright 2026 Pearcenator, gostar, and the RadianceTP4-Lab contributors
+Licensed under the Apache License, Version 2.0.
+
+The Hy4 / Hy4.1-flash TP4 RDNA 4 optimizations and AVX2/persistent-pool
+Engram host decode adapted from RadianceTP4-Lab (Issue #560, PR #562)
+carry per-file SPDX attribution in common/ktqimport/include/ktq_eblock_codec.h,
+plugins/ktqi/embed_eblock.cpp, plugins/ktqi/embed_eblock.hip, and
+plugins/libr4d_hy4flash/*.

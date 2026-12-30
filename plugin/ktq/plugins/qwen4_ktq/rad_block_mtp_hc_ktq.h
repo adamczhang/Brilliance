@@ -75,8 +75,20 @@ struct MtpHcKTQ {
     bool    mtp_sh_i8   = false;
 
     static const char* head_name(Names& nm) { return nm.f("mtp.draft_head.weight"); }
-    static bool    head_sharded(const Geom& g) { return vocab_head_sharded(g); }
-    static int64_t head_rows(const Geom& g)    { return vocab_head_rows(g); }
+    static bool head_sharded(const Geom& g) {
+        if (vocab_head_sharded(g)) return true;
+        if (g.world != 6 || g.rank < 0 || g.rank >= g.world ||
+            g.n_vocab != shard_extent(g.n_vocab_all, g.world, g.rank) ||
+            g.vocab_off != shard_begin(g.n_vocab_all, g.world, g.rank))
+            return false;
+        for (int r = 0; r < g.world; ++r)
+            if (shard_extent(g.n_vocab_all, g.world, r) <= 0 ||
+                shard_extent(g.n_vocab_all, g.world, r) % 16 ||
+                shard_begin(g.n_vocab_all, g.world, r) % 16)
+                return false;
+        return true;
+    }
+    static int64_t head_rows(const Geom& g) { return head_sharded(g) ? g.n_vocab : g.n_vocab_all; }
 
     rad_weight             w_tok = 0;
     KtqHostTable           tok_host{};
@@ -128,8 +140,8 @@ inline int MtpHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, 
     wt_lm = lm_head;
     rows = g.max_tok;
     depth = draft_depth;
-    /* Flat GemmaRMSNorm over the full [hc*n] wide row (matching vLLM/SGLang and stock v2.11.0). */
-    ngroup = 1;
+    /* Grouped RMSNorm per HyperConn stream (matching stock v2.13.0; ngroup = 1 degrades MTP acceptance). */
+    ngroup = hc.hc;
     q2 = false;
     mtp_attn_i8 = false;
     mtp_sh_i8 = false;
@@ -424,6 +436,10 @@ inline int MtpHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, 
         const char* dhn = head_name(nm);
         RAD_ARCH_TRY(dhead.declare_weights(b, dhn, nm.f("mtp.draft_head.scale"),
                                            hrows, g.n_embd, dh_split, grp_layer(l)));
+        if (dh_shard && g.world == 6) {
+            RAD_ARCH_TRY(rad_weight_shard_span(b, dhead.w_dh, g.vocab_off, g.vocab_off + g.n_vocab));
+            RAD_ARCH_TRY(rad_weight_shard_span(b, dhead.w_dhs, g.vocab_off, g.vocab_off + g.n_vocab));
+        }
         RAD_ARCH_TRY(dhead.declare_gemm(b, g, g.max_logit_rows, hrows,
                                         w.hout, w.dq, w.ds, w.dsum, w.dlog));
         RAD_ARCH_TRY(dhead.topk.declare_topk(b, g, g.max_logit_rows, hrows, kMtpDraftTopR,
@@ -651,8 +667,20 @@ struct MtpHcDenseKTQ {
     bool    q2     = false;
 
     static const char* head_name(Names& nm) { return nm.f("mtp.draft_head.weight"); }
-    static bool    head_sharded(const Geom& g) { return vocab_head_sharded(g); }
-    static int64_t head_rows(const Geom& g)    { return vocab_head_rows(g); }
+    static bool head_sharded(const Geom& g) {
+        if (vocab_head_sharded(g)) return true;
+        if (g.world != 6 || g.rank < 0 || g.rank >= g.world ||
+            g.n_vocab != shard_extent(g.n_vocab_all, g.world, g.rank) ||
+            g.vocab_off != shard_begin(g.n_vocab_all, g.world, g.rank))
+            return false;
+        for (int r = 0; r < g.world; ++r)
+            if (shard_extent(g.n_vocab_all, g.world, r) <= 0 ||
+                shard_extent(g.n_vocab_all, g.world, r) % 16 ||
+                shard_begin(g.n_vocab_all, g.world, r) % 16)
+                return false;
+        return true;
+    }
+    static int64_t head_rows(const Geom& g) { return head_sharded(g) ? g.n_vocab : g.n_vocab_all; }
 
     rad_weight             w_tok = 0;
     KtqHostTable           tok_host{};
@@ -704,8 +732,8 @@ inline int MtpHcDenseKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, in
     wt_lm = lm_head;
     rows = g.max_tok;
     depth = draft_depth;
-    /* Flat GemmaRMSNorm over the full [hc*n] wide row (matching vLLM/SGLang and stock v2.11.0). */
-    ngroup = 1;
+    /* Grouped RMSNorm per HyperConn stream (matching stock v2.13.0; ngroup = 1 degrades MTP acceptance). */
+    ngroup = hc.hc;
     q2 = false;
     w_lm_rr = 0;
     op_rr_ext = 0;
@@ -842,6 +870,10 @@ inline int MtpHcDenseKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, in
         const char* dhn = head_name(nm);
         RAD_ARCH_TRY(dhead.declare_weights(b, dhn, nm.f("mtp.draft_head.scale"),
                                            hrows, g.n_embd, dh_split, grp_layer(l)));
+        if (dh_shard && g.world == 6) {
+            RAD_ARCH_TRY(rad_weight_shard_span(b, dhead.w_dh, g.vocab_off, g.vocab_off + g.n_vocab));
+            RAD_ARCH_TRY(rad_weight_shard_span(b, dhead.w_dhs, g.vocab_off, g.vocab_off + g.n_vocab));
+        }
         RAD_ARCH_TRY(dhead.declare_gemm(b, g, g.max_logit_rows, hrows,
                                         w.hout, w.dq, w.ds, w.dsum, w.dlog));
         RAD_ARCH_TRY(dhead.topk.declare_topk(b, g, g.max_logit_rows, hrows, kMtpDraftTopR,

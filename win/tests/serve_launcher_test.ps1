@@ -1,12 +1,12 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Brilliance: win\serve.ps1 as a launcher -- the profile radiance reads, the listener and key it
+  Brilliance: manage.py serve and the PowerShell shim -- the profile radiance reads, the listener and key it
   applies, the cards it chooses and reports, and -Background's log. No card is used.
 .DESCRIPTION
   ctest runs it (win\tests\CMakeLists.txt) with the radiance.exe of the build tree:
     powershell -File win\tests\serve_launcher_test.ps1 -Exe build-win\hip\bin\radiance.exe
-  The HIP runtime is never asked: BRILLIANCE_SERVE_TEST_DEVICES hands serve.ps1 a device table
+  The HIP runtime is never asked: BRILLIANCE_SERVE_TEST_DEVICES hands the launcher a device table
   (INDEX:BUS:INTEGRATED), and radiance runs only as --check, or with HIP_VISIBLE_DEVICES=-1 on a model
   that is not there. Exit 0 when every check holds, 1 otherwise (each failure printed).
 
@@ -29,6 +29,9 @@
 param([Parameter(Mandatory)][string]$Exe)
 $ErrorActionPreference = 'Stop'
 $serve = (Resolve-Path (Join-Path $PSScriptRoot '..\serve.ps1')).Path
+. (Join-Path $PSScriptRoot 'serve_fixture.ps1')
+$python = Get-ServePython
+$manager = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\engine\manage.py')).Path
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
 $script:failed = 0
 $script:checks = 0
@@ -38,7 +41,7 @@ function Check([bool]$ok, [string]$what) {
 }
 # The machine on which the tests below run: the iGPU first, then four discrete cards, as on the test machine.
 $red = '0:33:1,1:6:0,2:3:0,3:9:0,4:32:0'
-# serve.ps1 in a PowerShell of its own, as a person runs it; its output and exit code. Every call
+# The manager runs directly except for the PowerShell compatibility checks. Every call
 # gets a device table (default: the test machine's) and clean server variables unless it says otherwise.
 # -InSession runs it as a person types `serve.ps1 ... 2>&1` at a Windows PowerShell 5.1 prompt: the
 # redirect in the same session as the script, where a native command's stderr lines become
@@ -67,7 +70,7 @@ function Serve([string[]]$a, [hashtable]$envSet = @{}, [string]$cwd = '', [switc
       $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
       $o = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $enc 2>&1 | ForEach-Object { "$_" }
     } else {
-      $o = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $serve @a 2>&1 | ForEach-Object { "$_" }
+      $o = & $python -I -B $manager serve @a 2>&1 | ForEach-Object { "$_" }
     }
     return [pscustomobject]@{ Out = ($o -join "`n"); Rc = $LASTEXITCODE }
   } finally {
@@ -161,7 +164,7 @@ try {
   Check (Has $o "args=--config `"$p1`"") "radiance is given the profile itself, not a copy:`n$o"
   Check ((Has $o 'BRILLIANCE_SERVER_HOST=0.0.0.0') -and -not (Has $o 'BRILLIANCE_SERVER_PORT=')) "radiance gets the asked override only:`n$o"
   Check (Has $o 'mask=2') "radiance gets the card's HIP index:`n$o"
-  Check (Has $o "radiance reads $p1 itself: to change a model while it runs, edit that file and run tools\reload-server.ps1") "the start says which file a reload reads:`n$o"
+  Check ((Has $o "radiance reads $p1 itself: to change a model while it runs") -and (Has $o $manager) -and (Has $o "reload -ProcessId")) "the start says which file a reload reads:`n$o"
   $r = Serve @($p1, '-WhatIf', '-Exe', $Exe)
   Check ((Has $r.Out "--config `"$p1`"") -and -not (Has $r.Out 'brilliance-layout')) "-WhatIf runs the profile itself, no Temp copy:`n$($r.Out)"
 
@@ -191,6 +194,20 @@ try {
   Check ($r.Rc -eq 0 -and (Has $r.Out "home=$ehome;X:\stock home")) "the ERNIE home goes ahead of the caller's RADIANCE_HOME:`n$($r.Out)"
   $r = Serve @($pn, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
   Check ($r.Rc -eq 0 -and (Has $r.Out 'home=unset')) "a profile not naming libr4d_ernie55 leaves the search path alone:`n$($r.Out)"
+  $checkpoint = Join-Path $tmp 'native checkpoint'
+  New-Item -ItemType Directory -Path $checkpoint | Out-Null
+  [IO.File]::WriteAllText((Join-Path $checkpoint 'config.json'), '{"model_type":"qwen3_asr"}')
+  $r = Serve @('-Exe', $estub, '-Bus', '3', '-Model', $checkpoint)
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'checkpoint folder')) "a configuration without weights cannot start"
+  [IO.File]::WriteAllBytes((Join-Path $checkpoint 'model.safetensors'), [byte[]]@(0))
+  $r = Serve @('-Exe', $estub, '-Bus', '3', '-Model', $checkpoint, '-Plugin', 'radiance')
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'inference provider radiance for local-model')) "native folder without a preset: $($r.Out)"
+  $r = Serve @($pn, '-Exe', $estub, '-Bus', '3', '-Model', $checkpoint) @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'inference provider radiance for a')) "a local checkpoint reports its provider:`n$($r.Out)"
+  $rawInput = Join-Path $tmp 'source.gguf'
+  [IO.File]::WriteAllText($rawInput, 'GGUF')
+  $r = Serve @($pn, '-Exe', $estub, '-Bus', '3', '-Model', $rawInput) @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'Raw GGUF input must be packed')) "a raw GGUF cannot bypass the resolver via a preset:`n$($r.Out)"
   Remove-Item -LiteralPath $edll
   $r = Serve @($pe, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
   Check ($r.Rc -ne 0 -and (Has $r.Out 'no ERNIE-5.5 plugin home') -and -not (Has $r.Out 'home=')) "a start without the ERNIE home stops before radiance:`n$($r.Out)"
@@ -264,7 +281,7 @@ try {
   Check ($r.Rc -ne 0 -and (HasW $r.Out 'require RDNA4')) "host reference rows cannot serve a Looper GPU profile:`n$($r.Out)"
 
   # ======================================================================= the kernel plugins named (plugload-2612)
-  # radiance only warns when a kernels: name matches no library, and loads on without it. serve.ps1
+  # radiance only warns when a kernels: name matches no library, and loads on without it. The manager
   # stops a start first, naming the plugin; -WhatIf and -Check warn. A search path with a home that is
   # not there is not judged. A RADIANCE_HOME outside this Brilliance is warned about.
   $rxProfile = Join-Path $tmp 'rx7900.yaml'
@@ -288,24 +305,39 @@ try {
   $r = Serve @($pk, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $shome }
   Check ($r.Rc -eq 0 -and -not (Has $r.Out 'RADIANCE_HOME is set')) "a RADIANCE_HOME inside this Brilliance is not warned about:`n$($r.Out)"
 
-  # Exercise the private Coder home without requesting a real card or a download.
-  $coderFile = Join-Path $tmp 'coder-test.rad'
-  [IO.File]::WriteAllBytes($coderFile, [byte[]]@(0))
-  $coderBase = @('flashnext-coder-gguf-1card', '-Exe', $estub, '-Model', $coderFile)
-  $coderArgs = $coderBase + @('-Bus', '3')
-  $r = Serve $coderArgs @{ RADIANCE_HOME = $null }
-  Check ($r.Rc -ne 0 -and (HasW $r.Out 'q4g_kernels')) "Coder needs its private kernel home:`n$($r.Out)"
-  $coderHome = Join-Path $etree 'radiance_home_q4g'
-  [void][IO.Directory]::CreateDirectory((Join-Path $coderHome 'kernels'))
-  [void][IO.Directory]::CreateDirectory((Join-Path $shome 'architectures'))
-  foreach ($path in "$coderHome\kernels\q4g_kernels.dll", "$shome\architectures\qwen4exp_gguf.dll", "$shome\kernels\libgeneric.dll") {
-    [IO.File]::WriteAllBytes($path, [byte[]]@(0))
+  # Drive the source launcher against a separate package. Neither its own
+  # layout nor a stray build tree beside the executable should supply DLLs.
+  $pkg = Join-Path $tmp 'split package'
+  $pkgBin = Join-Path $pkg 'bin'
+  $pkgStub = Join-Path $pkgBin 'radiance.cmd'
+  $stock = Join-Path $pkg 'share\radiance'
+  $ktq = Join-Path $pkg 'share\radiance-ktq'
+  [void][IO.Directory]::CreateDirectory($pkgBin)
+  [IO.File]::WriteAllText($pkgStub, "@echo I radiance: server host 127.0.0.1 (stub), port 18373 (stub), api key none`r`n" + [IO.File]::ReadAllText($estub))
+  Copy-Item -LiteralPath $shome -Destination (Join-Path $pkg 'radiance_home') -Recurse
+  [void][IO.Directory]::CreateDirectory("$stock\kernels")
+  foreach ($dll in 'libr4d', 'libavx', 'libref', 'libgeneric', 'spechub') {
+    [IO.File]::WriteAllBytes("$stock\kernels\$dll.dll", [byte[]]@(0))
   }
-  $r = Serve $coderArgs @{ RADIANCE_HOME = $null }
-  Check ($r.Rc -eq 0 -and (Has $r.Out "home=$coderHome;$shome") -and
-         (HasW $r.Out 'Q4G_DRAFT_RERANK=1')) "Coder opts into its kernels and rerank:`n$($r.Out)"
-  $r = Serve ($coderBase + '-Cpu') @{ RADIANCE_HOME = $null }
-  Check ($r.Rc -ne 0 -and (HasW $r.Out 'RDNA4')) "CPU cannot serve Coder:`n$($r.Out)"
+  # Direct activation checks are in serve_decisions_test.py.
+  $catalogPath = Join-Path $PSScriptRoot '..\cmake\package.tsv'
+  $catalog = Import-Csv -LiteralPath $catalogPath -Delimiter "`t"
+  [void][IO.Directory]::CreateDirectory("$pkg\libexec\brilliance")
+  Copy-Item -LiteralPath $catalogPath -Destination "$pkg\libexec\brilliance"
+  foreach ($row in $catalog | Where-Object project -eq 'ktq') {
+    $folder = Join-Path $pkg "share\$($row.install_home)\$($row.kind)"
+    [void][IO.Directory]::CreateDirectory($folder)
+    foreach ($file in $row.files -split '\s+') { [IO.File]::WriteAllBytes("$folder\$file", [byte[]]@(0)) }
+  }
+  $fleet = Join-Path $tmp 'two models.yaml'
+  [IO.File]::WriteAllText($fleet, ([IO.File]::ReadAllText($pk) + "  b:`n    model: C:/nonexistent/b.rad`n"))
+  $r = Serve @($fleet, '-Exe', $pkgStub, '-Bus', '3') @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -eq 0 -and (Has $r.Out "home=$ktq;$stock") -and -not (Has $r.Out 'BRILLIANCE_SERVER_KERNELS=')) "fleet selects only KTQ and stock, keeping the profile order:`n$($r.Out)"
+  $r = Serve @($fleet, '-Exe', $pkgStub, '-Bus', '3', '-Install', '-WhatIf') @{ RADIANCE_HOME = $shome }
+  $servicePlan = @($r.Out -split "`n" | Where-Object { $_ -match 'Set registry Environment \(REG_MULTI_SZ\)' }) -join ''
+  Check ($r.Rc -eq 0 -and ($servicePlan.EndsWith("RADIANCE_HOME=$ktq;$stock"))) "service plan uses the split package, ignoring the installer's shell:`n$($r.Out)"
+  $r = Serve @($pk, '-Exe', $pkgStub, '-Bus', '3', '-Env', "RADIANCE_HOME=$shome") @{ RADIANCE_HOME = 'X:\other' }
+  Check ($r.Rc -eq 0 -and (Has $r.Out "home=$shome")) "explicit home overrides package and shell:`n$($r.Out)"
 
   # Each NemoChonk opt-in resolves by short name. The two stock architectures
   # are distinct even though they share nano_r4d and the container arch tag.
@@ -366,7 +398,7 @@ try {
   $o = $r.Out
   Check ($r.Rc -eq 0) "-Install -WhatIf exits 0:`n$o"
   foreach ($l in ($layouts['block, commented'].TrimEnd("`n") -split "`n")) { Check (Has $o "| $l") "the service's YAML is the profile ('$l'):`n$o" }
-  Check (Has $o "-Name Environment -Type MultiString -Value @('HIP_VISIBLE_DEVICES=3', 'BRILLIANCE_SERVER_HOST=0.0.0.0', 'BRILLIANCE_SERVER_API_KEY=off')") "the card and the overrides in the service environment:`n$o"
+  Check (Has $o "Set registry Environment (REG_MULTI_SZ) for Brl-LaunchTest: HIP_VISIBLE_DEVICES=3, BRILLIANCE_SERVER_HOST=0.0.0.0, BRILLIANCE_SERVER_API_KEY=off") "the card and the overrides in the service environment:`n$o"
   Check (Has $o 'the service will listen on 0.0.0.0 port 18371 (host from environment (BRILLIANCE_SERVER_HOST), port from server.port), no API key') "-Install says what radiance will listen on:`n$o"
   # A profile named with a dot keeps all of its name in the service's (ltx-2.5-1card, not ltx-2).
   # Given bare, as `serve.ps1 ltx-2.5-1card` is; here a file of that name in the current folder.
@@ -466,7 +498,7 @@ try {
   $r = Serve @($cardy, '-Cpu', '-Check', '-Exe', $Exe)
   Check ($r.Rc -eq 0 -and (Has $r.Out 'device host: the CPU only') -and (Has $r.Out 'kernels libavx,libref (environment (BRILLIANCE_SERVER_KERNELS))')) "-Cpu -Check:`n$($r.Out)"
   $r = Serve @($p1, '-Install', '-WhatIf', '-Exe', $Exe, '-Name', 'Brl-LaunchTest', '-Cpu') @{ BRILLIANCE_HF_CACHE = $null }
-  Check ($r.Rc -eq 0 -and (Has $r.Out "-Value @('HIP_VISIBLE_DEVICES=-1', 'BRILLIANCE_DEVICE=host', 'BRILLIANCE_SERVER_KERNELS=libavx,libref', 'BRILLIANCE_MODEL_SPECULATION=off')")) "-Install -Cpu puts -Cpu in the service environment:`n$($r.Out)"
+  Check ($r.Rc -eq 0 -and (Has $r.Out "Set registry Environment (REG_MULTI_SZ) for Brl-LaunchTest: HIP_VISIBLE_DEVICES=-1, BRILLIANCE_DEVICE=host, BRILLIANCE_SERVER_KERNELS=libavx,libref, BRILLIANCE_MODEL_SPECULATION=off")) "-Install -Cpu puts -Cpu in the service environment:`n$($r.Out)"
   # the job's last resort is the user's to set: the launcher passes it on and sets none itself
   foreach ($v in 'off', 'on', $null) {
     $r = Serve @($p1, '-Exe', $stub, '-Bus', '3', '-Ppc') @{ BRILLIANCE_PPC_LAST_RESORT = $v }
@@ -495,7 +527,7 @@ try {
   $r = Serve @($p1, '-Model', $file, '-Bus', '3', '-Check', '-Exe', $Exe)
   Check ($r.Rc -eq 0 -and (Has $r.Out "model a = $file, tp 1")) "-Check serves the file -Model names:`n$($r.Out)"
   $r = Serve @($two, '-Model', $file, '-Bus', '3', '-WhatIf', '-Exe', $Exe)
-  Check ($r.Rc -ne 0 -and (Has $r.Out 'models: names 2 (a, b); name it with BRILLIANCE_MODEL_NAME (serve.ps1 -ModelName)')) "two models and no -ModelName:`n$($r.Out)"
+  Check ($r.Rc -ne 0 -and (Has $r.Out 'models: names 2 (a, b); name it with BRILLIANCE_MODEL_NAME (launcher option -ModelName)')) "two models and no -ModelName:`n$($r.Out)"
   $r = Serve @($two, '-Model', $file, '-ModelName', 'b', '-Bus', '3', '-Check', '-Exe', $Exe)
   Check ($r.Rc -eq 0 -and (Has $r.Out "model b = $file, tp 1") -and (Has $r.Out "model a = $model, tp 1")) "-ModelName b, its model-revision dropped:`n$($r.Out)"
   $r = Serve @($two, '-Model', $file, '-ModelName', 'c', '-Bus', '3', '-Check', '-Exe', $Exe)
@@ -520,6 +552,12 @@ try {
   $bgProfile = Join-Path $tmp 'bg.yaml'
   [IO.File]::WriteAllText($bgProfile, "server:`n  host: 127.0.0.1`n  port: 18375`nmodels:`n  a:`n    model: $model`n")
   $r = Serve @($bgProfile, '-Background', '-Log', 'bare.log', '-Cpu', '-Exe', $Exe) @{} $work
+  $compatLog = Join-Path $work 'compat.log'
+  $captured = @(& $serve $bgProfile -Cpu -Exe $Exe -Background -Log $compatLog)
+  Check ($LASTEXITCODE -eq 0 -and $captured.Count -eq 1 -and $captured[0] -match '^[1-9][0-9]*$') 'PowerShell background starts return only the PID'
+  $until = (Get-Date).AddSeconds(60)
+  while ((Get-Date) -lt $until -and (Test-Path -LiteralPath $compatLog) -and
+         (Read-GrowingLog $compatLog) -notmatch 'radiance exit status') { Start-Sleep -Milliseconds 250 }
   $log = Join-Path $work 'bare.log'
   Check (-not (Has $r.Out 'Cannot bind argument') -and -not (Has $r.Out 'empty string')) "-Log NAME is accepted:`n$($r.Out)"
   $deadline = (Get-Date).AddSeconds(60); $text = ''
@@ -538,7 +576,7 @@ try {
   Check ($text -match 'radiance exit status [1-9]') "radiance ran, and its exit status is logged:`n$text"
   $r = Serve @($bgProfile, '-WhatIf', '-Background', '-Log', 'bare.log', '-Exe', $Exe) @{} $work
   Check (Has $r.Out "-Log `"$(Join-Path $work 'bare.log')`"") "-WhatIf shows the log's full path:`n$($r.Out)"
-  # THE FIRST START (win\libexec\settings.ps1): a -Background start writes its decision for the Desktop
+  # THE FIRST START (win\engine\settings.py): a -Background start writes its decision for the Desktop
   # app to the file BRILLIANCE_FIRST_START_STATE names, replacing (never reading) one already there, and
   # prints no note itself. A checkout has no MANIFEST.json, so it is never a first start.
   $stateDir = Join-Path $tmp 'first-start-run'
@@ -575,7 +613,7 @@ try {
     Check ((Has $o "reload: process $($fake.Id) rereads $($c[0])") -and $rc -eq 2) "reload-server names the file it rereads:`n$o"
     Check (Has $o 'nothing was reloaded: process') "reload-server says that nothing was reloaded:`n$o"
     Check (Has $o 'use POST /admin/reload on its port') "reload-server names the other way to reload:`n$o"
-    Check ((Has $o 'temporary copy an older serve.ps1 made') -eq $c[1]) "reload-server flags a temporary copy only when it is one:`n$o"
+    Check ((Has $o 'an older launcher made a temporary copy') -eq $c[1]) "reload-server flags a temporary copy only when it is one:`n$o"
     if (-not $fake.HasExited) {
       $ErrorActionPreference = 'Continue'
       & "$env:SystemRoot\System32\taskkill.exe" /T /F /PID $fake.Id 2>&1 | Out-Null
@@ -585,10 +623,20 @@ try {
   }
 
   # ======================================================================= -Advise's default folder
-  # %LOCALAPPDATA%\Brilliance\advise\<profile>, as the help and REFERENCE.md say (it was
-  # Brilliance\advise<profile>). Read from the source: a real -Advise run plans on the cards.
-  $serveText = [IO.File]::ReadAllText($serve)
-  Check ($serveText.Contains("Join-Path `$env:LOCALAPPDATA ('Brilliance\advise\' + [IO.Path]::GetFileNameWithoutExtension(`$yaml))")) "-Advise's default folder is Brilliance\advise\<profile>"
+  # Verify the actual default path without starting a planner or touching any cards.
+  $reader = Join-Path $tmp 'advise-dir.py'
+  [IO.File]::WriteAllText($reader, @'
+import os
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(sys.argv[1]).parents[1]))
+from engine.serve import default_advise_dir
+os.environ["LOCALAPPDATA"] = sys.argv[2]
+print(default_advise_dir(Path(sys.argv[3])))
+'@)
+  $folder = & $python -I -B $reader $manager $tmp $p1
+  $expected = Join-Path $tmp ('Brilliance\advise\' + [IO.Path]::GetFileNameWithoutExtension($p1))
+  Check ($LASTEXITCODE -eq 0 -and $folder -eq $expected) "-Advise's default folder is $expected (got $folder)"
 } finally {
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

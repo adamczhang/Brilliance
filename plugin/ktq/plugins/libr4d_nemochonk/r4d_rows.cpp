@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Modified for Brilliance on Windows (SDK stock schemas, build target, serialized init rows, no KFD sysfs).
-/* r4d_rows.cpp: Op schemas, kernel rows, and ABI 52 exports for libr4d_nemochonk.
+/* r4d_rows.cpp: Op schemas, kernel rows, and ABI 54 exports for libr4d_nemochonk.
  *
- * Host C++ only (no HIP runtime header). Declares exact stock ABI 52 schemas for overridden
+ * Host C++ only (no HIP runtime header). Declares exact stock ABI 54 schemas for overridden
  * stock ops and adds out-of-tree NemoChonk fused decode and prefill ops.
  */
 
@@ -39,7 +39,7 @@
 #define C_IN(k, s)   { (k), RAD_C_IN,  0, (s) }
 #define C_P2P        C_EQ(RAD_FACT_P2P, 1)
 
-static_assert(RAD_ABI_VERSION == 53u, "Requires Radiance ABI 53");
+static_assert(RAD_ABI_VERSION == 54u, "Requires Radiance ABI 54");
 static_assert(sizeof(void*) == 8, "Requires a 64-bit host");
 
 /* ==================================================================================== schemas */
@@ -75,7 +75,7 @@ static const RadOperandSpec oMqaSparse[] = {
     { "out",    RAD_OPD_OUT, 0 },
 };
 
-/* Exact stock v2.11.0 mqa_attn_sparse schema (with optional o_q, o_scale). */
+/* Exact stock mqa_attn_sparse schema (with optional o_q, o_scale). */
 static const RadOperandSpec oMqaSparseStock[] = {
     { "q",       RAD_OPD_IN,  0 },
     { "kv",      RAD_OPD_IN,  0 },
@@ -86,7 +86,7 @@ static const RadOperandSpec oMqaSparseStock[] = {
     { "o_scale", RAD_OPD_OUT, 1 },
 };
 
-/* Exact stock v2.11.0 dsa_token_score schema (kRadSp_56 / kRadSo_60). */
+/* Exact stock dsa_token_score schema (kRadSp_56 / kRadSo_60). */
 static const RadParamSpec pDsaTokenScore[] = {
     P_INT("M"),
     P_INT("n"),
@@ -287,7 +287,7 @@ static const RadOperandSpec oGdpChunk[] = {
     { "o",         RAD_OPD_OUT,    0 },
 };
 
-/* Exact stock ABI 52 layernorm schema (kRadSp_113 / kRadSo_134). */
+/* Exact stock ABI 54 layernorm schema (kRadSp_113 / kRadSo_134). */
 static const RadParamSpec pLayerNorm[] = {
     P_INT("M"),
     P_INT("n"),
@@ -336,7 +336,7 @@ static const RadParamSpec pArWresWriteReadout[] = {
     P_INTO("reduce_u2"),
     P_INTO("overlap"),
 };
-/* Exact stock ABI 52 ar_rmsnorm_had_quant_i8g schema (kRadSp_7 / kRadSo_10). */
+/* Exact stock ABI 54 ar_rmsnorm_had_quant_i8g schema (kRadSp_7 / kRadSo_10). */
 static const RadParamSpec pArRmsNormHadQuantI8g[] = {
     P_INT("M"),
     P_INT("n"),
@@ -568,13 +568,6 @@ static const RadParamSpec pMtpArNormHq[] = {
     P_F64("eps"),
     P_STR("dtype"),
 };
-static const RadOperandSpec oMtpArX0Hq[] = {
-    { "x0", RAD_OPD_INOUT,  0 },
-    { "an", RAD_OPD_WEIGHT, 0 },
-    { "q8", RAD_OPD_OUT,    0 },
-    { "s8", RAD_OPD_OUT,    0 },
-    { "xo", RAD_OPD_OUT,    1 },
-};
 static const RadParamSpec pMtpArHeadI8[] = {
     P_INT("world_size"),
     P_INT("M"),
@@ -622,6 +615,30 @@ static const RadOperandSpec oSdsaDensePrep[] = {
     { "cu",      RAD_OPD_IN,     0 },
     { "slots",   RAD_OPD_OUT,    0 },
     { "length",  RAD_OPD_OUT,    0 },
+};
+
+static const RadParamSpec pSdsaSparsePrep[] = {
+    P_INT("M"),
+    P_INT("head_dim"),
+    P_INT("idx_n"),
+    P_INT("idx_k"),
+    P_INT("heads"),
+    P_INT("block_size"),
+    P_F64("eps"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oSdsaSparsePrep[] = {
+    { "kv_in",   RAD_OPD_IN,     0 },
+    { "core_sm", RAD_OPD_IN,     0 },
+    { "core_kv", RAD_OPD_INOUT,  0 },
+    { "x",       RAD_OPD_IN,     0 },
+    { "wkw",     RAD_OPD_WEIGHT, 0 },
+    { "kn_w",    RAD_OPD_WEIGHT, 0 },
+    { "kn_b",    RAD_OPD_WEIGHT, 1 },
+    { "idx_sm",  RAD_OPD_IN,     0 },
+    { "idx_kv",  RAD_OPD_INOUT,  0 },
+    { "kw_tmp",  RAD_OPD_OUT,    0 },
+    { "gate",    RAD_OPD_OUT,    1 },
 };
 
 static const RadParamSpec pArWresWriteReadMoeGather[] = {
@@ -812,8 +829,6 @@ static const RadOpSchema kSchemas[] = {
            "Fused MTP optional gather + r1=x0+br + dual RMSNorm/FWHT128/i8g (ffn + route)"),
     SCHEMA("mtp_ar_enorm_hnorm_had_quant_i8g", pMtpArEhHq, oMtpEhHq,
            "TP2 P2P AR(emb)+RMSNorm(en) || RMSNorm(hid; hn) + concat + FWHT128 + i8g"),
-    SCHEMA("mtp_ar_x0_rmsnorm_had_quant_i8g", pMtpArNormHq, oMtpArX0Hq,
-           "TP2 P2P AR(x0) in-place + RMSNorm(an) + FWHT128 + symmetric int8 quant"),
     SCHEMA("mtp_ar_join_dual_norm_had_quant_i8g", pMtpArNormHq, oMtpJoinHq,
            "TP2 P2P AR(br[src]) + optional gather + r1=x0+br + dual RMSNorm/FWHT128/i8g"),
     SCHEMA("mtp_ar_add2_rmsnorm_quant_i8", pMtpArHeadI8, oMtpArHeadI8,
@@ -822,6 +837,8 @@ static const RadOpSchema kSchemas[] = {
            "TP2 P2P all-reduce + wide-residual write + WideReadout + final RMSNorm"),
     SCHEMA("sdsa_dense_prep", pSdsaDensePrep, oSdsaDensePrep,
            "Fused SDSA dense-bypass kv_store_fp8ds + idx_wkw[0..127] + k_norm/store + dense_slots"),
+    SCHEMA("sdsa_sparse_prep", pSdsaSparsePrep, oSdsaSparsePrep,
+           "Fused SDSA sparse-context kv_store_fp8ds + idx_wkw[0..128+heads-1] + k_norm/store + optional gate cast"),
     SCHEMA("ar_wres_write_read_moe_gather_norm_had_quant_i8g",
            pArWresWriteReadMoeGather, oArWresWriteReadMoeGather,
            "Packed 3840-elem TP2 AR(u[3072] + MoE gather[768]) + wres_write + 1-port read/i8g + latent RMSNorm/i8g"),
@@ -1156,6 +1173,15 @@ static const RadConstraint cSdsaDensePrep[] = {
     C_GE("topk", 1),
     C_GE("block_size", 1),
     C_GE("seqs", 1),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cSdsaSparsePrep[] = {
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("head_dim", 256),
+    C_EQ("idx_n", 128),
+    C_GE("idx_k", 512), C_DIV("idx_k", 512),
+    C_GE("heads", 1), C_LE("heads", 32),
+    C_GE("block_size", 1),
     C_IN("dtype", "bf16"),
 };
 static const RadConstraint cRmsNormHq128[] = {
@@ -1505,6 +1531,14 @@ static const RadConstraint cGemmKpar2Iq8rP3[] = {
 static const RadConstraint cGemmKpar2Iq8rP4[] = {
     C_GE("M", 1), C_LE("M", 16), C_GE("N", 9344), C_LE("N", 12288), C_DIV("N", 128),
     C_GE("K", 1024), C_LE("K", 12288), C_DIV("K", 256), C_EQ("group", 256), C_IN("dtype", "i8a8h"),
+};
+static const RadConstraint cGemmPrefillI8A8NemoG128[] = {
+    C_GE("M", 65), C_GE("N", 128), C_DIV("N", 128), C_GE("K", 128), C_DIV("K", 128),
+    C_EQ("group", 128), C_IN("dtype", "i8a8h"),
+};
+static const RadConstraint cGemmPrefillI8A8NemoIq8r[] = {
+    C_GE("M", 65), C_GE("N", 128), C_DIV("N", 128), C_GE("K", 256), C_DIV("K", 256),
+    C_EQ("group", 256), C_IN("dtype", "i8a8h"),
 };
 static const RadConstraint cGemmRelu2K5632N896[] = {
     C_GE("M", 1), C_LE("M", 16), C_EQ("N", 896), C_EQ("K", 5632),
@@ -2089,7 +2123,7 @@ static const RadKernelInfo kKernels[] = {
       "Replaces quant_act_fp8 + unchained 16K-WG up + relu2_clamped_quant_fp8 with 1 chained op",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
       ROW(cMoeMxUpRelu2Fp8), NOTUNE,
-      nullptr, nullptr, r4d_rad_nemo_moe_mxfp4_up_relu2_fp8, nullptr,
+      nullptr, nullptr, r4d_rad_nemo_moe_mxfp4_up_relu2_fp8, r4d_scratch_nemo_moe_mxfp4_up_relu2_fp8,
       nullptr, nullptr, r4d_shape_nemo_moe_mxfp4_up_relu2_fp8, nullptr, nullptr, 0 },
     /* 29 */
     { "nemo_moe_mxfp4_down_decode", "moe_mxfp4_down_decode", "moe",
@@ -2205,26 +2239,6 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
       r4d_rad_nemo_ar_wres_write_readout_rmsnorm, nullptr,
       nullptr, nullptr, r4d_shape_nemo_ar_wres_write_readout_rmsnorm, nullptr, nullptr, 0 },
-    /* 41 */
-    { "nemo_mtp_ar_x0_rmsnorm_i8g256", "mtp_ar_x0_rmsnorm_had_quant_i8g", "comm",
-      "Chained TP2 P2P AR(x0) in-place + RMSNorm(an) + FWHT128/i8 g=256",
-      "world_size=2, M 1..64, n=3072, group=256, bf16",
-      "Fuses col-sharded mtp.eh_proj all_reduce into MTP attention norm+quant",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
-      ROW(cMtpArNormHq256), NOTUNE,
-      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
-      r4d_rad_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g, nullptr,
-      nullptr, nullptr, r4d_shape_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g, nullptr, nullptr, 0 },
-    /* 42 */
-    { "nemo_mtp_ar_x0_rmsnorm_i8g128", "mtp_ar_x0_rmsnorm_had_quant_i8g", "comm",
-      "Chained TP2 P2P AR(x0) in-place + RMSNorm(an) + FWHT128/i8 g=128",
-      "world_size=2, M 1..64, n=3072, group=128, bf16",
-      "Fuses col-sharded mtp.eh_proj all_reduce into MTP attention norm+quant",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
-      ROW(cMtpArNormHq128), NOTUNE,
-      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
-      r4d_rad_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g, nullptr,
-      nullptr, nullptr, r4d_shape_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g, nullptr, nullptr, 0 },
     /* 43 */
     { "nemo_verify_had_quant_i8g128", "had_quant_act_i8g", "quant",
       "Wave-local zero-LDS Hadamard-128 INT8 quant for verify/decode (PR #1455)",
@@ -2253,6 +2267,16 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_sdsa_dense_prep_init, r4d_rad_nemo_sdsa_dense_prep_fini,
       r4d_rad_nemo_sdsa_dense_prep, nullptr,
       nullptr, nullptr, r4d_shape_nemo_sdsa_dense_prep, nullptr, nullptr, 0 },
+    /* 47b */
+    { "nemo_sdsa_sparse_prep", "sdsa_sparse_prep", "attn",
+      "Chained 3-in-1 SDSA sparse-context prep (kv_store_fp8ds + idx_wkw + k_store + gate)",
+      "M 1..64, head_dim=256, idx_n=128, idx_k % 512 == 0, heads 1..32, bf16",
+      "Replaces kv_store_fp8ds + idx_wkw + sdsa_idx_k_store_gate with 1 chained launch for ctx > 2048",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cSdsaSparsePrep), NOTUNE,
+      r4d_rad_nemo_sdsa_dense_prep_init, r4d_rad_nemo_sdsa_dense_prep_fini,
+      r4d_rad_nemo_sdsa_sparse_prep, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_sdsa_sparse_prep, nullptr, nullptr, 0 },
     /* 48 */
     { "nemo_rmsnorm_had_quant_i8g128_n3072", "rmsnorm_had_quant_i8g", "norm",
       "Chained single-pass 12-wave RMSNorm(n=3072) + FWHT128 + int8 g=128 (M <= 64)",
@@ -2986,6 +3010,24 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_nemo_gemm_i8a8_kpar2, nullptr,
       r4d_layout_nemo_i8h_block, r4d_relayout_nemo_i8h_block,
       r4d_shape_nemo_gemm_i8a8_kpar2, r4d_unrelayout_nemo_i8h_block, nullptr, 0 },
+    { "nemo_gemm_i8a8_prefill_g128", "gemm_nt_q", "gemm",
+      "Zero-spill 128x128 / 128x64 iu8 WMMA prefill GEMM with 2-op BF16 bias-scale FMA fold (g=128)",
+      "M >= 65, N >= 128 (% 128), K >= 128 (% 128), group=128, dtype=i8a8h",
+      "Shares r4d.i8h.w.frag64 + r4d.i8.s.t16 weight layout with decode kpar2/m16",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cGemmPrefillI8A8NemoG128), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_gemm_i8a8_prefill, nullptr,
+      r4d_layout_nemo_i8h_block, r4d_relayout_nemo_i8h_block,
+      r4d_shape_nemo_gemm_i8a8_prefill, r4d_unrelayout_nemo_i8h_block, nullptr, 0 },
+    { "nemo_gemm_i8a8_prefill_iq8r", "gemm_nt_q", "gemm",
+      "Zero-spill 128x128 / 128x64 IQ8R (g=256) iu8 WMMA prefill GEMM with 2-op BF16 bias-scale FMA fold",
+      "M >= 65, N >= 128 (% 128), K >= 256 (% 256), group=256, dtype=i8a8h",
+      "Shares r4d.i8h.w.frag64 + r4d.iq8r.s.t16 weight layout with decode kpar2/m16",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cGemmPrefillI8A8NemoIq8r), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_gemm_i8a8_prefill, nullptr,
+      r4d_layout_nemo_i8h_block, r4d_relayout_nemo_i8h_block,
+      r4d_shape_nemo_gemm_i8a8_prefill, r4d_unrelayout_nemo_i8h_block, nullptr, 0 },
     { "nemo_gemm_i8a8_relu2_had_i8g_n896_k5632", "gemm_nt_q_relu2_had_i8g", "gemm",
       "Chained 28x4 K-parallel int8 WMMA GEMM + clamped relu^2 + FWHT128 + i8 quant (N=896, K=5632)",
       "M 1..16, N=896, K=5632, group in {128,256}, out_group=128, dtype=i8a8h",
@@ -3728,37 +3770,49 @@ static bool env_on(const char* name) {
     return !(e && e[0] == '0' && !e[1]);
 }
 
-static bool env_opt_in(const char* name) {
-    const char* e = std::getenv(name);
-    return e && e[0] == '1' && !e[1];
+static bool is_overlap_collective(const RadKernelInfo* k) {
+    if (!k || !k->constraints) return false;
+    for (int j = 0; j < k->n_constraints; ++j) {
+        if (k->constraints[j].key &&
+            std::strcmp(k->constraints[j].key, "overlap") == 0 &&
+            k->constraints[j].op == RAD_C_EQ &&
+            k->constraints[j].ival == 1)
+            return true;
+    }
+    return false;
 }
 
 static bool is_unchained_prefill(const RadKernelInfo* k) {
     if (!k) return false;
+    if (k->launch == r4d_rad_nemo_ar_nrank_wres_write_read_wht6_i8g ||
+        k->launch == r4d_rad_nemo_ar_nrank_wres_write_read2_wht6_i8g ||
+        k->launch == r4d_rad_nemo_ar_nrank_wres_write_readout_wht6_rmsnorm) {
+        return is_overlap_collective(k);
+    }
     return k->launch == r4d_rad_nemo_gemm_nt_f32_wmma ||
+           k->launch == r4d_rad_nemo_gemm_i8a8_prefill ||
            k->launch == r4d_rad_nemo_mqa_sparse_pair_h256 ||
            k->launch == r4d_rad_nemo_gdp_chunk ||
            k->launch == r4d_rad_nemo_dsa_token_score_h4 ||
            k->launch == r4d_rad_nemo_dsa_token_score_h8 ||
            k->launch == r4d_rad_nemo_ar_wres_write_read_wht6_i8g ||
            k->launch == r4d_rad_nemo_ar_wres_write_read2_wht6_i8g ||
-           k->launch == r4d_rad_nemo_ar_wres_write_readout_wht6_rmsnorm ||
-           k->launch == r4d_rad_nemo_ar_nrank_wres_write_read_wht6_i8g ||
-           k->launch == r4d_rad_nemo_ar_nrank_wres_write_read2_wht6_i8g ||
-           k->launch == r4d_rad_nemo_ar_nrank_wres_write_readout_wht6_rmsnorm;
+           k->launch == r4d_rad_nemo_ar_wres_write_readout_wht6_rmsnorm;
 }
 
 static const std::vector<const RadKernelInfo*>& active_kernels() {
     static const std::vector<const RadKernelInfo*> v = [] {
         const bool en_kpar2    = env_on("RADIANCE_NEMO_I8KPAR2");
         const bool en_ext      = env_on("RADIANCE_NEMO_I8KPAR2_EXT");
-        const bool en_iq8r     = env_opt_in("RADIANCE_NEMO_I8KPAR2_IQ8R");
+        const bool en_iq8r     = env_on("RADIANCE_NEMO_I8KPAR2_IQ8R");
+        const bool en_i8pf     = env_on("RADIANCE_NEMO_I8PREFILL");
         const bool en_relu2    = env_on("RADIANCE_NEMO_RELU2_I8G");
         const bool en_mqa_oq   = env_on("RADIANCE_NEMO_MQA_PAIR_OQ");
         const bool en_dsa_fast = env_on("RADIANCE_NEMO_DSA_SCORE_FAST");
         std::vector<const RadKernelInfo*> out;
         out.reserve((sizeof(kKernels) / sizeof(kKernels[0])) + host_twins().size());
         for (const RadKernelInfo& k : kKernels) {
+            if (!en_i8pf && k.launch == r4d_rad_nemo_gemm_i8a8_prefill) continue;
             if (k.launch == r4d_rad_nemo_gemm_i8a8_kpar2) {
                 if (!en_kpar2) continue;
                 if (!en_ext && std::strncmp(k.name, "nemo_gemm_i8a8_kpar2_ext_", 25) == 0) continue;
@@ -3788,18 +3842,6 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
     return v[(size_t)i];
 }
 
-static bool is_overlap_collective(const RadKernelInfo* k) {
-    if (!k || !k->constraints) return false;
-    for (int j = 0; j < k->n_constraints; ++j) {
-        if (k->constraints[j].key &&
-            std::strcmp(k->constraints[j].key, "overlap") == 0 &&
-            k->constraints[j].op == RAD_C_EQ &&
-            k->constraints[j].ival == 1)
-            return true;
-    }
-    return false;
-}
-
 extern "C" int rad_kernel_collective(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k) return 0;
@@ -3809,7 +3851,7 @@ extern "C" int rad_kernel_collective(int i) {
         k->init != r4d_rad_nemo_ar_nrank_host_init)
         return 0;
     /* Return 2 only for launches whose device kernel calls link_landed on every P2P path
-     * after its final handshake and returns RAD_LINK_ENDED when early != 0 (ABI 52). */
+     * after its final handshake and returns RAD_LINK_ENDED when early != 0 (ABI 54). */
     static const RadLaunchFn kReleasing[] = {
         r4d_rad_nemo_ar_wres_write_read_i8g,
         r4d_rad_nemo_ar_wres_write_read2_i8g,

@@ -43,17 +43,15 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <functional>
-#include <fstream>
 #include <memory>
 #include <thread>
 #include <vector>
 
-
+#if !defined(_WIN32)
 extern char** environ;
+#endif
 
 namespace rad {
 
@@ -65,7 +63,13 @@ using json = diag::json;
  * under: several are read once into statics and cannot be seen any other way. Names only, from the
  * allowlist in diag/diagnose.cpp; a value may be a path, a host name or a token, and the report is
  * pasted into issues and committed beside a baseline. */
-json env_snapshot() { return diag::env_allowlist(environ); }
+json env_snapshot() {
+#if defined(_WIN32)
+    return diag::env_allowlist(_environ);
+#else
+    return diag::env_allowlist(environ);
+#endif
+}
 
 /* One request of a run. */
 struct Job {
@@ -87,6 +91,18 @@ double loadavg1() {
     if (std::fscanf(f, "%lf", &v) != 1) v = -1;
     std::fclose(f);
     return v;
+}
+
+int wait_scheduler_idle(Scheduler& sched, const std::atomic<int>& loop_status, int poll_ms) {
+    for (uint64_t last = UINT64_MAX;;) {
+        const int ls = loop_status.load(std::memory_order_acquire);
+        if (ls < 0) return ls;
+        const uint64_t c = sched.step_record_count();
+        const SchedMetrics m = sched.metrics();
+        if (c == last && m.running == 0 && m.queue_depth == 0) return RAD_OK;
+        last = c;
+        std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+    }
 }
 
 }  /* namespace */
@@ -173,6 +189,7 @@ int Engine::run_diagnose() {
      * prompt chat traffic gets. */
     server::OaiLimits lim;
     if (use_chat && server::is_off_effort(cfg_.reasoning_effort)) {
+        lim.off_switch = server::probe_off_switch(chat);
         lim.template_off_efforts = server::probe_off_efforts(chat, &lim.template_ignores_thinking);
         auto takes = [&](const char* w) {
             server::ChatRenderOptions o;
@@ -195,7 +212,7 @@ int Engine::run_diagnose() {
             server::ChatRenderOptions o;
             const std::string& def = cfg_.reasoning_effort;
             if (server::is_off_effort(def)) {
-                server::apply_off_effort(lim.template_off_efforts, def, /*replace=*/false, &o);
+                server::apply_off_effort(lim.template_off_efforts, lim.off_switch, def, /*replace=*/false, &o);
                 server::apply_lowest_effort(lim, &o);
             } else if (!def.empty()) o.template_kwargs.emplace("reasoning_effort", json(def).dump());
             server::ChatRender r;
@@ -365,13 +382,7 @@ int Engine::run_diagnose() {
         }
         /* A sink finishes before the step that produced its last token is charged to the
          * counters, so wait for the scheduler to go idle and its step count to stop moving. */
-        for (uint64_t last = UINT64_MAX;;) {
-            const uint64_t c = sched_.step_record_count();
-            const SchedMetrics m = sched_.metrics();
-            if (c == last && m.running == 0 && m.queue_depth == 0) break;
-            last = c;
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
+        RAD_TRY(wait_scheduler_idle(sched_, loop_status_, 20));
         const std::vector<diag::CardSample> cards1 = diag::sample_cards("", serving_bdfs);
         *in = diag::PhaseInput{};
         if (!serving_bdfs.empty())
@@ -574,7 +585,8 @@ int Engine::run_diagnose() {
                 for (int s = 0; s < streams; ++s) {
                     Job jb;
                     RAD_TRY(render(corpus[(size_t)s % corpus.size()].messages, &jb.prompt));
-                    jb.max_tokens = run_tokens;
+                    const int64_t avail = std::max<int64_t>(1, ctx_limit - (int64_t)jb.prompt.size());
+                    jb.max_tokens = (int)std::min<int64_t>(run_tokens, avail);
                     jb.ignore_eos = true;
                     jb.temp = kTemp;
                     early.push_back(std::move(jb));
@@ -770,15 +782,6 @@ int Engine::run_autodiagnose() {
     }
 
     uint64_t next_id = 1;
-    auto wait_idle = [&]() {
-        for (uint64_t last = UINT64_MAX;;) {
-            const uint64_t c = sched_.step_record_count();
-            const SchedMetrics m = sched_.metrics();
-            if (c == last && m.running == 0 && m.queue_depth == 0) break;
-            last = c;
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-    };
     auto run_greedy = [&](const std::vector<int32_t>& toks_in, int max_toks, bool reset_cache,
                           std::vector<int32_t>* out, int64_t* cached_out = nullptr) -> int {
         if (reset_cache && cfg_.prefix_cache) (void)sched_.reset_prefix_cache();
@@ -801,7 +804,8 @@ int Engine::run_autodiagnose() {
             if (ls < 0) { sched_.reap(sink.id); return ls; }
             sink.wait(200);
         }
-        wait_idle();
+        const int ws = wait_scheduler_idle(sched_, loop_status_, 10);
+        if (ws < 0) { sched_.reap(sink.id); return ws; }
         if (cached_out) *cached_out = sink.n_cached();
         std::vector<server::SinkToken> buf((size_t)std::max<int64_t>(sink.n_produced(), 0) + 1);
         const size_t got = sink.read(buf.data(), buf.size());
@@ -881,15 +885,22 @@ int Engine::run_autodiagnose() {
                 tot.checked += st.checked;
                 tot.differed += st.differed;
                 tot.skipped_nohost += st.skipped_nohost;
+                tot.unchecked += st.unchecked;
+                tot.refused += st.refused;
+                tot.mostly_off += st.mostly_off;
             }
             return RAD_OK;
         });
-        const bool ok = arm_rc == RAD_OK && run_rc == RAD_OK && tot.differed == 0;
+        const bool ok = arm_rc == RAD_OK && run_rc == RAD_OK && tot.agrees();
         const std::string detail = arm_rc != RAD_OK || run_rc != RAD_OK
             ? std::string("forward failed: ") + rad_strerror(arm_rc != RAD_OK ? arm_rc : run_rc)
             : std::to_string(tot.checked) + " op(s) checked vs libref, " +
               std::to_string(tot.differed) + " mismatched, " +
-              std::to_string(tot.skipped_nohost) + " without reference";
+              std::to_string(tot.mostly_off) + " agree with most of an operand off, " +
+              std::to_string(tot.refused) + " refused by the reference, " +
+              std::to_string(tot.unchecked) + " not checked, " +
+              std::to_string(tot.skipped_nohost) + " without reference" +
+              (tot.checked == 0 ? "; nothing was compared" : "");
         record("op_oracle", ok, detail);
     }
 
@@ -899,7 +910,8 @@ int Engine::run_autodiagnose() {
     if (cfg_.prefix_cache) {
         std::vector<int32_t> pc_prompt = prompt;
         const int64_t ckpt = sched_.geometry().checkpoint_interval;
-        if (ckpt > 0 && cfg_.max_ctx > ckpt + 32 && (int64_t)pc_prompt.size() < ckpt + 32 &&
+        const int64_t eff_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train;
+        if (ckpt > 0 && eff_ctx >= ckpt + 40 && (int64_t)pc_prompt.size() < ckpt + 32 &&
             !prompt.empty()) {
             const size_t body_off = prompt.size() > 1 ? 1 : 0;
             const size_t target = (size_t)(ckpt + 32);

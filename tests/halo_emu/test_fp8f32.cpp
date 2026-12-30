@@ -26,12 +26,10 @@ extern const char* emu_last_kernel;
 
 using emu_test::mat;
 
-/* The grouped row at GLM's MTP slices (288 experts, top 8) below 384 routed rows -- the small-M
- * form at gate_up, the expert-major form at down -- against a host restatement of the
- * per-element sequence: per 128 of K in order, the
- * 128-product sum of the emulated WMMA chain from zero, folded as raw * (activation scale *
- * weight scale) and added. Dropped slots inside runs and past the routed rows, runs longer than an
- * A tile, token and sorted rows, pointer tables over three slices a class. */
+/* GLM's MTP slices (288 experts, top 8) against a host restatement of the grouped kernel.
+ * Each 128-product WMMA chain starts from zero. Fold raw * (activation scale * weight scale)
+ * in the wave's K-block order. Cover dropped slots inside runs and past the routed rows,
+ * runs longer than an A tile, token and sorted rows, pointer tables over three slices a class. */
 static int grouped_cases(int& cases) {
     struct G {
         const char* name;
@@ -39,15 +37,11 @@ static int grouped_cases(int& cases) {
         bool sorted_a;
         std::vector<int> live;
         int tail;
-        const char* kernel;
     };
     const G all[] = {
-        { "MTP gate_up, one token", 512, 4096, false, { 1, 1, 1, 1, 1, 1, 1, 1 }, 0,
-          "fp8_f32scale_small<512>" },
-        { "MTP gate_up, runs past one tile", 512, 4096, false, { 12, 1, 16, 17, 3, 0, 5, 9, 2, 33 }, 2,
-          "fp8_f32scale_small<512>" },
-        { "MTP down, six tokens", 4096, 256, true, { 3, 1, 10, 2, 1, 5, 1, 1, 17, 4 },
-          3, "(fp8_f32scale_experts<128, 4>)" },
+        { "MTP gate_up, one token", 512, 4096, false, { 1, 1, 1, 1, 1, 1, 1, 1 }, 0 },
+        { "MTP gate_up, runs past one tile", 512, 4096, false, { 12, 1, 16, 17, 3, 0, 5, 9, 2, 33 }, 2 },
+        { "MTP down, six tokens", 4096, 256, true, { 3, 1, 10, 2, 1, 5, 1, 1, 17, 4 }, 3 },
     };
     static const int at[] = { 2, 3, 50, 101, 150, 199, 200, 241, 286, 287 };
     int fails = 0;
@@ -87,6 +81,7 @@ static int grouped_cases(int& cases) {
             }
         }
         std::vector<uint16_t> ref((size_t)T * yp, 0x7777), got((size_t)T * yp, 0x7777);
+        const int block_mask = ((kb & -kb) - 1) & 31;
         for (int r = 0; r < T; ++r)
             for (int n = 0; n < N; ++n) {
                 uint16_t& out = ref[(size_t)r * yp + n];
@@ -97,8 +92,13 @@ static int grouped_cases(int& cases) {
                 const int ar = !rv ? -1 : g.sorted_a ? r : sorted[r] / top;
                 const uint8_t* wr = (const uint8_t*)wt[q][(size_t)(e / 2)] + (size_t)n * K;
                 const float* sr = (const float*)st[q][(size_t)(e / 2)] + (size_t)(n / 128) * kb;
+                // Each wave owns 16 columns. Rotate its low five bits left by one and
+                // XOR within a power-of-two window that divides the K-block count.
+                const int wave = (e * N + n) / 16;
+                const int block_xor = ((wave << 1) | ((wave >> 4) & 1)) & block_mask;
                 float acc = 0.f;
-                for (int b = 0; b < kb; ++b) {
+                for (int step = 0; step < kb; ++step) {
+                    const int b = step ^ block_xor;
                     float raw = 0.f;
                     if (rv)
                         for (int k = b * 128; k < b * 128 + 128; ++k)
@@ -172,8 +172,8 @@ static int grouped_cases(int& cases) {
         int live = 0;
         for (uint16_t v : ref) live += v != 0 && v != 0x7777;
         if (rc != RAD_OK || i != got.size() || live < routed * N / 2) {
-            std::printf("FAIL %s (T %d): ran %s (want %s), rc %d, first word %zu of %zu, %d live\n",
-                        g.name, T, emu_last_kernel, g.kernel, rc, i, got.size(), live);
+            std::printf("FAIL %s (T %d): ran %s, rc %d, first word %zu of %zu, %d live\n",
+                        g.name, T, emu_last_kernel, rc, i, got.size(), live);
             ++fails;
         }
     }

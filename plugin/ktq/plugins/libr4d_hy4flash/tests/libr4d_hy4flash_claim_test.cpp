@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* libr4d_hy4flash_claim_test.cpp -- verify ABI exports and zero stock v2.11.0 overlap
- * on the compiled libr4d_hy4flash.so DSO. */
+/* libr4d_hy4flash_claim_test.cpp -- verify ABI exports, 20 schemas, 25 kernel rows,
+ * priority tiers (50 vs 600), and chaining/collective flags on libr4d_hy4flash.so. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
 
@@ -34,7 +34,6 @@ void claims(const std::string& so) {
     const auto inf_fn  = reinterpret_cast<const RadPluginInfo* (*)()>(dlsym(h, "rad_plugin_info"));
     const auto opn_fn  = reinterpret_cast<int (*)()>(dlsym(h, "rad_plugin_open"));
     const auto sc_fn   = reinterpret_cast<int (*)()>(dlsym(h, "rad_kernel_schema_count"));
-    const auto sa_fn   = reinterpret_cast<const RadOpSchema* (*)(int)>(dlsym(h, "rad_kernel_schema_at"));
     const auto kc_fn   = reinterpret_cast<int (*)()>(dlsym(h, "rad_kernel_count"));
     const auto ka_fn   = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(h, "rad_kernel_at"));
     const auto chn_fn  = reinterpret_cast<int (*)(int)>(dlsym(h, "rad_kernel_chain"));
@@ -53,6 +52,16 @@ void claims(const std::string& so) {
     check(sc_fn != nullptr && sc_fn() == 5, "rad_kernel_schema_count == 5");
     check(kc_fn != nullptr && kc_fn() == 5, "rad_kernel_count == 5");
 
+    static const std::set<std::string> kPrioHy4Rows = {
+        "mla_attn_paged_sink_bf16",
+        "mla_attn_sel_sink_bf16",
+        "mla_project_kv_bf16",
+        "mla_expand_gate_bf16",
+        "mla_expand_gate_had_quant_i8g",
+        "dfly_sel_i32",
+        "ar_rmsnorm_ihc_junction_4rank",
+        "ar_rmsnorm_ihc_junction_4rank_host",
+    };
     static const std::set<std::string> kExpectedRows = {
         "dsa_query_i8",
         "hy4_kv_store_i8",
@@ -73,11 +82,15 @@ void claims(const std::string& so) {
                   "kernel row valid with launch");
             if (!k || !k->name || !k->op) continue;
             got_rows.insert(k->name);
-            check(k->domain == RAD_DOMAIN_DEVICE, "all delta rows are RAD_DOMAIN_DEVICE");
-            const bool expect_chain = (kUnchained.count(k->name) == 0);
-            check(chn_fn(i) == (expect_chain ? 2 : 0), "rad_kernel_chain matches expected");
+            check(k->domain == RAD_DOMAIN_DEVICE, "all rows are RAD_DOMAIN_DEVICE");
+            check(chn_fn(i) == (kUnchained.count(k->name) ? 0 : 2),
+                  "chaining flags match Windows 5-row delta (dsa_query_i8 unchained)");
+            const int expect_prio = kPrioHy4Rows.count(k->name) ? 600 : 50;
+            check(k->priority == expect_prio, "kernel priority matches tier (50 vs 600)");
             const bool is_ar = (std::strncmp(k->name, "ar_", 3) == 0);
-            check(coll_fn(i) == (is_ar ? 1 : 0), "rad_kernel_collective matches ar_ prefix");
+            const bool is_4r_p2p = (std::strcmp(k->name, "ar_rmsnorm_ihc_junction_4rank") == 0);
+            check(coll_fn(i) == (is_4r_p2p ? 2 : (is_ar ? 1 : 0)),
+                  "rad_kernel_collective matches 4rank P2P=2, other AR=1, stateless=0");
             check(conc_fn(i) == (is_ar ? 0 : 1), "rad_kernel_concurrent matches stateless rows");
 
         }

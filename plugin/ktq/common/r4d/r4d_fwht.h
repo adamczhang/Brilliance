@@ -44,3 +44,54 @@ __device__ __forceinline__ void r4d_fwht_wave(float* v, int lane) {
     r4d_fwht_xstage<VPL, 8>(v, lane);
     r4d_fwht_xstage<VPL, 16>(v, lane);
 }
+
+/* The same transform of a block held by part of a wave: VPL contiguous values per lane and LPG
+ * adjacent lanes (a power of two, HAD = VPL * LPG, lane-major from a lane multiple of LPG). */
+template <int VPL, int LPG>
+__device__ __forceinline__ void r4d_fwht_part(float* v, int lane) {
+#pragma unroll
+    for (int h = 1; h < VPL; h <<= 1) {
+#pragma unroll
+        for (int j = 0; j < VPL; ++j) {
+            if ((j & h) == 0) {
+                const float a = v[j], b = v[j + h];
+                v[j]     = a + b;
+                v[j + h] = a - b;
+            }
+        }
+    }
+    if constexpr (LPG > 1)  r4d_fwht_xstage<VPL, 1>(v, lane);
+    if constexpr (LPG > 2)  r4d_fwht_xstage<VPL, 2>(v, lane);
+    if constexpr (LPG > 4)  r4d_fwht_xstage<VPL, 4>(v, lane);
+    if constexpr (LPG > 8)  r4d_fwht_xstage<VPL, 8>(v, lane);
+    if constexpr (LPG > 16) r4d_fwht_xstage<VPL, 16>(v, lane);
+}
+
+template <int NT>
+__device__ __forceinline__ void r4d_fwht_tile(v8f* v, int lane) {
+    static_assert(NT >= 1 && !(NT & (NT - 1)), "NT tiles is a power of two");
+#pragma unroll
+    for (int h = 1; h < 8; h <<= 1)
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if ((j & h) == 0) {
+                    const float a = v[t][j], b = v[t][j + h];
+                    v[t][j]     = a + b;
+                    v[t + h][j] = a - b;
+                }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) r4d_fwht_xstage<8, 16>((float*)&v[t], lane);
+#pragma unroll
+    for (int h = 1; h < NT; h <<= 1)
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+            if ((t & h) == 0)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float a = v[t][j], b = v[t + h][j];
+                    v[t][j]     = a + b;
+                    v[t + h][j] = a - b;
+                }
+}

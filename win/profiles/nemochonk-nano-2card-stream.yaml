@@ -1,0 +1,42 @@
+# Brilliance profile: opt-in expert streaming for nemochonk-nano-2card.yaml
+# Reduce the pinned pool from 8,192 to 4,096 MiB, including staging.
+# Budget up to 24 GiB of ordinary RAM for routed experts beyond VRAM and the pool.
+# Both budgets are totals across ranks. Copying experts on demand can slow decoding.
+# The original .rad file supplies any missing experts. File reads can be much slower.
+# The backbone can fit on 32 GiB cards. Cap each card at 20 GiB to leave VRAM free
+# for other applications and stream overflow even when the cards are otherwise idle.
+# Mistral 5 Ecosystem Open-Weight License. See docs/NEMOCHONK.md for terms and limits.
+# SHA-256 d56c59dbd7310c4dac42d69878b84bea2504abb2f764d742548e9a3561c4da29
+# brilliance-fetch: 1337Hero/nemochonk-nano-native-radiance a917529abc0e5ae385d600b3dcab8bd0980ad584 nemochonk-nano-iq8r.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: nano_r4d,libr4d,libgeneric,libavx,libref
+  process-per-card: false
+memory:
+  gpu-memory-mib: 20480
+scheduler:
+  load-timeout: 600s
+models:
+  nemochonk-nano:
+    model: D:/models/hf/1337Hero/nemochonk-nano-native-radiance/nemochonk-nano-iq8r.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    expert-ram-mib: 24576
+    max-model-len: 32768
+    max-num-seqs: 1
+    max-num-batched-tokens: 512
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 2
+    draft-window: fixed
+    # Native Pixtral limit, 110 x 110 patches of 14 pixels. Keep room for experts.
+    mm-max-patches: 12100
+    vision-tower-placement: ram
+    temp: 0.7
+    top-p: 0.95
+    reasoning-effort: low
+    reasoning-effort-budgets: {"low":{"max-tokens":128}}

@@ -25,33 +25,17 @@
   A service's Global\ event is opened, and its command line read, from an elevated shell.
 #>
 param([Parameter(Mandatory)][int]$ProcessId)
-$ErrorActionPreference = 'Stop'
-
-# The file the server will reread: --config on its command line.
-$cl = $null
-try { $cl = (Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction Stop).CommandLine } catch { }
-if ($cl -and $cl -match '--config\s+("([^"]*)"|(\S+))') {
-  $file = if ($Matches[2]) { $Matches[2] } else { $Matches[3] }
-  Write-Host "reload: process $ProcessId rereads $file"
-  $tmp = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\')
-  $leaf = [IO.Path]::GetFileName($file)
-  $dir = [IO.Path]::GetDirectoryName($file)
-  if ($leaf -match '^brilliance-.*-\d+\.yaml$' -and $dir -and [string]::Equals([IO.Path]::GetFullPath($dir).TrimEnd('\'), $tmp, [StringComparison]::OrdinalIgnoreCase)) {
-    Write-Host "reload: note: that is a temporary copy an older serve.ps1 made of the profile; edits to the profile itself do not reach it. Stop the server (tools\stop-server.ps1) and start it again with the current serve.ps1, which runs radiance on the profile itself"
-  }
-} elseif (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) {
-  Write-Host "reload: process $ProcessId's command line could not be read here (a service's needs an elevated shell); it rereads the file it was started on"
-}
-
-foreach ($scope in 'Global', 'Local') {
-  $name = "$scope\Brilliance-Reload-$ProcessId"
-  $ev = $null
-  if ([System.Threading.EventWaitHandle]::TryOpenExisting($name, [ref]$ev)) {
-    [void]$ev.Set()
-    $ev.Dispose()
-    Write-Host "reload: set $name; the server's log says what the reload did"
-    exit 0
+$list = @('-ProcessId', "$ProcessId")
+$root = Split-Path -Parent $PSScriptRoot
+foreach ($version in 'current','current.old') {
+  if (Test-Path -LiteralPath "$root\$version" -ErrorAction Stop) {
+    $root = Join-Path $root $version
+    if (-not (Test-Path -LiteralPath "$root\engine\forward.ps1" -PathType Leaf)) {
+      [Console]::Error.WriteLine("Missing $root\engine\forward.ps1. Run Updater.exe -Recovery -Repair.")
+      exit 1
+    }
+    break
   }
 }
-Write-Host "reload: nothing was reloaded: process $ProcessId takes no reload by its process id; if it is a radiance server, use POST /admin/reload on its port"
-exit 2
+& "$root/engine/forward.ps1" reload @list
+exit $LASTEXITCODE

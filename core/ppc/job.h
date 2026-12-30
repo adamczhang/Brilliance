@@ -131,7 +131,7 @@ constexpr int64_t job_misc(int world) {
  * "no limit"); -1 when the budget is unknown (<= 0). */
 int64_t one_process_cap(int64_t budget, int n_cards, int64_t ram_total = -1, const char* override_gib = nullptr);
 inline constexpr int64_t kUnknownRankCap = -2;
-inline constexpr const char* kVisibility = "assuming only the chosen cards are visible, as serve.ps1 and the supervisor arrange";
+inline constexpr const char* kVisibility = "assuming only the chosen cards are visible, as the launcher and the supervisor arrange";
 
 /* The host-RAM floor: kDefaultFloor, or BRILLIANCE_PPC_RAM_FLOOR_GIB (`env`) when higher. A value
  * lower than the default, or unreadable, is reported in `said` and ignored. */

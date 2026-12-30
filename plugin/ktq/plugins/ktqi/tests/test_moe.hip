@@ -5,14 +5,16 @@
 // SPDX-FileCopyrightText: Copyright 2026 rkcth
 // Modified for Brilliance on Windows (the ragged-blob buffers use _aligned_malloc).
 // test_moe.hip -- Device verification and microbenchmark for routed-expert ops
-// (moe_ktq_gate_up, moe_ktq_down, moe_ktq_up) against moe_ref.c through the plugin ABI.
+// (moe_ktq_gate_up, moe_ktq_down, moe_ktq_up, moe_ktq_up_mod4, moe_ktq_down_gather,
+//  moe_ktq_up_ragged, moe_ktq_down_ragged, moe_ktq_down_ragged_gather) against moe_ref.c through the plugin ABI.
 //
 // Usage:
 //   test_moe KTQI.so [--mode <f16|auto|dot|i8>]
-//   test_moe KTQI.so --bench [--mode <f16|auto|dot|i8>] [--shapes SUBSTR[,SUBSTR..]] [--tokens N[,N..]] [--rate K] [--cold N]
+//   test_moe KTQI.so --bench [--mode <f16|auto|dot|i8>] [--shapes SUBSTR[,SUBSTR..]] [--tokens N[,N..]] [--rate K] [--cold N] [--shared-suh]
 //     (--shapes: only the bench shapes whose name contains one of the substrings; --tokens: those pass lengths;
 //      --rate: both projections of every bench shape at rate K instead of the shape's own;
-//      --cold N: consecutive launches cycle through N routings, so short passes read experts the cache does not hold)
+//      --cold N: consecutive launches cycle through N routings, so short passes read experts the cache does not hold;
+//      --shared-suh: share suh (and suh1) across all experts in bench shapes)
 //
 // Modes:
 //   When KTQI_MOE_MODE is unset and --mode is omitted (ctest default), test_moe runs:
@@ -144,8 +146,8 @@ static int build_dev(const Case& c, int op, bool stacked, bool one_class, const 
     d->t[(size_t)at->sorted] = vec_t(ar.up(c.rt.sorted.data(), (size_t)c.rt.T * 4), RAD_I32, c.rt.T);
     d->t[(size_t)at->offset] = vec_t(ar.up(c.rt.off.data(), (size_t)(ne + 1) * 4), RAD_I32, ne + 1);
     RadEncoding enc_gu, enc_dn;
-    if (ktqi_encoding_make(c.m, KTQI_CB_MAD, gate_up ? 1 : 0, gate_up ? 2 * enc_W : enc_W, c.D, &enc_gu) != RAD_OK ||
-        ktqi_encoding_make(c.m, KTQI_CB_MAD, 0, c.D, enc_W, &enc_dn) != RAD_OK)
+    if (ktqi_encoding_make(c.m, c.cb, gate_up ? 1 : 0, gate_up ? 2 * enc_W : enc_W, c.D, &enc_gu) != RAD_OK ||
+        ktqi_encoding_make(c.m, c.cb, 0, c.D, enc_W, &enc_dn) != RAD_OK)
         return RAD_E_INVAL;
     const int n_class = one_class ? 1 : 2;
     for (int cl = 0; cl < n_class; ++cl)
@@ -2012,10 +2014,11 @@ static void test_down_gather_suite() {
 
     auto run_dng_case = [&](const char* name, int m, int64_t W, int64_t D, int64_t ne, int64_t k,
                             int64_t M, bool ew_f32, bool with_sh, bool sig_act, int hc, bool write_y,
-                            float ew_scale, int drop_every) {
+                            float ew_scale, int drop_every, int cb_kind = KTQI_CB_MAD) {
         ++n_cases;
-        RNG = 0xD6000000ull ^ (uint64_t)(m * 97 + W * 13 + M * 29 + hc * 7 + (ew_f32 ? 1 : 0) + (with_sh ? 2 : 0));
+        RNG = 0xD6000000ull ^ (uint64_t)(m * 97 + W * 13 + M * 29 + hc * 7 + (ew_f32 ? 1 : 0) + (with_sh ? 2 : 0) + cb_kind * 41);
         Case c = make_case(m, W, D, ne, k, M, 1, 1, drop_every ? 1 : 0, drop_every, 1);
+        c.cb = cb_kind;
         const int64_t T = c.rt.T;
         set_env_opt("KTQI_MOE_MODE", "i8");
         set_env_opt("KTQI_MOE_FORM", nullptr);
@@ -2189,6 +2192,10 @@ static void test_down_gather_suite() {
     run_dng_case("DNG bm128 M256",           72, 1024, 512, 16, 4, 256, true,  true,  true,  4, true,  1.0f, 9);
     // Finalize w32<8> 2048-wave cliff: M=2048, N=768 -> (2048+7)/8 = 256 WGs * 8 waves = 2048 waves -> padded to 257.
     run_dng_case("DNG cliff fin w32 M2048",  48, 256, 768,   8, 2, 2048, true, false, false, 0, true,  1.0f, 5);
+    // KTQI_CB_CUB (K4.5..K8.0) moe_ktq_down_gather for Hy4.1-Flash hc=4 HyperConn + shared expert (I8 prefill + h_rot=1 + bm128).
+    run_dng_case("DNG cub K4.5 hc4 M70",     72, 256, 512,  16, 4,  70, true,  true,  false, 4, true,  1.0f, 0, KTQI_CB_CUB);
+    run_dng_case("DNG cub K5.5 hc4 y=0 M129",88, 512, 1024, 16, 4, 129, true,  true,  false, 4, false, 1.0f, 7, KTQI_CB_CUB);
+    run_dng_case("DNG cub K6.0 bm128 M256",  96, 1024, 512, 16, 4, 256, true,  true,  true,  4, true,  1.0f, 9, KTQI_CB_CUB);
 
     set_env_opt("KTQI_MOE_MODE", nullptr);
     std::printf("D down_gather: %ld cases (incl. hc=4, shared, drops, overflow, bit-exact repeat); worst rel_rms y %.3g hc %.3g\n",
@@ -3461,7 +3468,8 @@ static void test_flash422b_suite() {
         rkg.p = {
             RAD_INT("n_expert", ne), RAD_INT("n_chunks", nc), RAD_INT("chunk_exp", chunk_exp),
             RAD_INT("top_k", k), RAD_INT("K", max_W), RAD_INT("N", D), RAD_INT("m", m_dn),
-            RAD_INT("h_rot", h_rot), RAD_INT("hc_n", hc_n), RAD_INT("gated", gated), RAD_INT("M", M)
+            RAD_STR("codebook", "mad"), RAD_INT("h_rot", h_rot), RAD_INT("hc_n", hc_n),
+            RAD_INT("gated", gated), RAD_INT("M", M)
         };
         rkg.t.assign(KTQI_DNRKG_N_OPD, RadTensor{});
         rkg.t[KTQI_DNRKG_X]      = mat_t(d_h, RAD_F16, T, h_pitch);
@@ -3573,7 +3581,7 @@ static void test_flash422b_suite() {
     //    - widely varying W_e (128, 1664, 3712, 7168) across sparse EP4 (eoff=T/4), dense worst-case
     //      (eoff=T), single-expert-all-rows, empty rank (eoff=0), and small-prefill r4dchain
     //    - bit-exact parity across default UP_RW=64 (CBG=2 worklist), UP_RW=96, and explicit UP_RW=128
-    long n_rk_wl = 0, n_ha8_w3 = 0, n_rk_ks = 0;
+    long n_rk_wl = 0, n_ha8_pair = 0, n_rk_ks = 0;
     {
         const std::vector<int32_t> w_wide = {
             128, 1664, 3712, 7168, 256, 5120, 1664, 7168,
@@ -3703,7 +3711,7 @@ static void test_flash422b_suite() {
             rc |= run_cfg("96",    nullptr, &y_rw96);
             rc |= run_cfg("128",   nullptr, &y_rw128);
             if (test_ha8_pair) {
-                ++n_ha8_w3;
+                ++n_ha8_pair;
                 rc |= run_cfg(nullptr, "0", &y_ha8_off);
             }
             set_env_opt("KTQI_MOE_H_A8", nullptr);
@@ -3738,9 +3746,9 @@ static void test_flash422b_suite() {
         };
 
         // 8a) Sparse EP4 (eoff[ne] ~= T/4), M=128 (T=1280 -> default UP_RW=64 CBG=2 + BM=128 + h_a8=1).
-        check_wl_routing("W3 wl sparse EP4 M128", 128, make_ep_routing(128, k, ne, 4, 0, 2), max_W, true);
+        check_wl_routing("compact wl sparse EP4 M128", 128, make_ep_routing(128, k, ne, 4, 0, 2), max_W, true);
         // 8b) Dense worst-case (eoff[ne] == T), M=64 (T=640), pitched h_pitch = max_W + 128.
-        check_wl_routing("W3 wl dense T M64 pitched", 64, make_ep_routing(64, k, ne, 1, 0, 2), max_W + 128, true);
+        check_wl_routing("compact wl dense T M64 pitched", 64, make_ep_routing(64, k, ne, 1, 0, 2), max_W + 128, true);
         // 8c) Single-expert-all-rows: 400 rows routed to expert 1 (W_1=1664, multi-unit single expert).
         {
             const int64_t Ms = 40, Ts = Ms * k;
@@ -3750,7 +3758,7 @@ static void test_flash422b_suite() {
             for (int64_t e = 2; e <= ne; ++e) r_one.off[(size_t)e] = (int32_t)Ts;
             r_one.sorted.resize((size_t)Ts);
             for (int64_t r = 0; r < Ts; ++r) r_one.sorted[(size_t)r] = (r % 29 == 0) ? -1 : (int32_t)r;
-            check_wl_routing("W3 wl single-expert-all-rows", Ms, r_one, max_W, true);
+            check_wl_routing("compact wl single-expert-all-rows", Ms, r_one, max_W, true);
         }
         // 8d) Empty EP rank (eoff = 0, total_units = 0, n_tiles = 0).
         {
@@ -3758,17 +3766,17 @@ static void test_flash422b_suite() {
             Routing r_empty{Me, k, ne, Te, {}, {}};
             r_empty.off.assign((size_t)(ne + 1), 0);
             r_empty.sorted.assign((size_t)Te, -1);
-            check_wl_routing("W3 wl empty rank", Me, r_empty, max_W, false);
+            check_wl_routing("compact wl empty rank", Me, r_empty, max_W, false);
         }
         // 8e) Small prefill r4dchain + compact worklist (max_tiles = 36 <= 96, chain=0 == chain=1 bit-exact).
-        check_ragged("W3 wl small prefill chain", 32, 32, 256, rk_w_small, 4, 4, 32, 1, "i8");
+        check_ragged("compact wl small prefill chain", 32, 32, 256, rk_w_small, 4, 4, 32, 1, "i8");
     }
 
-    // 9) PR-W3-2 h_a8 default-on (unset vs KTQI_MOE_H_A8=0) bit-exact pair parity on Ragged down_ragged_gather
+    // 9) Fused h_a8 default-on (unset vs KTQI_MOE_H_A8=0) bit-exact pair parity on Ragged down_ragged_gather
     //    (with pitched h) AND WS (up relu2 explicit UP_RW=128 vs default 64, gate_up silu, gate_up gelu_tanh).
     {
         // 9a) Ragged up_ragged -> down_ragged_gather (h_pitch = max_W + 128, hc_n=4 + sout + sgate): H_A8=1 vs 0 bit-exact.
-        ++n_ha8_w3;
+        ++n_ha8_pair;
         const std::vector<int32_t> wp = { 128, 1664, 3712, 7168, 256, 5120, 1664, 7168 };
         const int64_t ne = 8, ce = 4, nc = 2, D = 1536, k = 10, M = 64, max_W = 7168, h_pitch = max_W + 128;
         RNG = 0xFA800001ull;
@@ -3817,7 +3825,8 @@ static void test_flash422b_suite() {
                  RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1), RAD_STR("act", "relu2"), RAD_F64("limit", 16.0) };
         rkg.p = { RAD_INT("n_expert", ne), RAD_INT("n_chunks", nc), RAD_INT("chunk_exp", ce),
                   RAD_INT("top_k", k), RAD_INT("K", max_W), RAD_INT("N", D), RAD_INT("m", 32),
-                  RAD_INT("h_rot", 1), RAD_INT("hc_n", 4), RAD_INT("gated", 1), RAD_INT("M", M) };
+                  RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1), RAD_INT("hc_n", 4),
+                  RAD_INT("gated", 1), RAD_INT("M", M) };
         du.t.assign(KTQI_UPRK_N_OPD, RadTensor{});
         du.t[KTQI_UPRK_A] = mat_t(d_a, RAD_BF16, M, D);
         du.t[KTQI_UPRK_SORTED] = vec_t(d_s, RAD_I32, T);
@@ -3864,11 +3873,11 @@ static void test_flash422b_suite() {
         set_env_opt("KTQI_MOE_H_A8", nullptr);
         set_env_opt("KTQI_MOE_MODE", nullptr);
         if (rc_g != RAD_OK || y_on != y_off || hc_on != hc_off)
-            fail("W3 h_a8 ragged down_ragged_gather: default H_A8=1 != H_A8=0");
+            fail("h_a8 ragged down_ragged_gather: default H_A8=1 != H_A8=0");
 
         // 9b) WS default H_A8=1 vs H_A8=0 bit-exact parity (relu2 ungated + explicit UP_RW=128 vs default 64, silu gated, gelu_tanh gated).
         auto check_ws_ha8_uprw = [&](const char* tag, Case c, bool check_uprw) {
-            ++n_ha8_w3;
+            ++n_ha8_pair;
             c.h_rot = 1;
             set_env_opt("KTQI_MOE_MODE", "i8");
             set_env_opt("KTQI_MOE_FORM", "prefill");
@@ -3896,15 +3905,15 @@ static void test_flash422b_suite() {
         RNG = 0xFA800002ull;
         Case c_ws_up = make_case(48, 1792, 1536, 16, 4, 128, 1, 1, 2, 16, 2, true, true);
         c_ws_up.has_limit = 1; c_ws_up.limit = 16.0;
-        check_ws_ha8_uprw("W3 WS up relu2 H_A8 + UP_RW=128", c_ws_up, true);
+        check_ws_ha8_uprw("WS up relu2 H_A8 + UP_RW=128", c_ws_up, true);
         Case c_ws_silu = make_case(64, 512, 1024, 16, 4, 64, 1, 1, 2, 16, 2, true, false);
-        check_ws_ha8_uprw("W3 WS gate_up silu H_A8", c_ws_silu, false);
+        check_ws_ha8_uprw("WS gate_up silu H_A8", c_ws_silu, false);
         Case c_ws_gelu = make_case(48, 512, 1024, 16, 4, 64, 1, 1, 2, 16, 2, true, false);
         c_ws_gelu.glu = "gelu_tanh"; c_ws_gelu.has_limit = 1; c_ws_gelu.limit = 2.0;
-        check_ws_ha8_uprw("W3 WS gate_up gelu_tanh H_A8", c_ws_gelu, false);
+        check_ws_ha8_uprw("WS gate_up gelu_tanh H_A8", c_ws_gelu, false);
     }
 
-    // 10) PR-W3-2 is_rk decode K-split (ksn=2, plus ksn=4 stress) with W_e=128 (empty K-slice kps==0),
+    // 10) Ragged decode K-split (ksn=2, plus ksn=4 stress) with W_e=128 (empty K-slice kps==0),
     //     W_e=1664, 3712, 7168 across M=1 and M=4, chained and unchained, AUTO / DOT / F16.
     {
         const std::vector<int32_t> w_ks = { 128, 1664, 3712, 7168, 128, 256, 5120, 7168 };
@@ -4049,18 +4058,423 @@ static void test_flash422b_suite() {
             set_env_opt("KTQI_MOE_KSN", nullptr);
             set_env_opt("KTQI_MOE_MODE", nullptr);
         };
-        check_rk_ks("W3 rk KS D512 k4 M1 chain",  512,  4, 1);
-        check_rk_ks("W3 rk KS D512 k4 M4",        512,  4, 4);
-        check_rk_ks("W3 rk KS D1536 k10 M1",     1536, 10, 1);
-        check_rk_ks("W3 rk KS D1536 k10 M4",     1536, 10, 4);
+        check_rk_ks("rk KS D512 k4 M1 chain",  512,  4, 1);
+        check_rk_ks("rk KS D512 k4 M4",        512,  4, 4);
+        check_rk_ks("rk KS D1536 k10 M1",     1536, 10, 1);
+        check_rk_ks("rk KS D1536 k10 M4",     1536, 10, 4);
+    }
+
+    // 11) Persistent ragged prefill, EP4 ragged K-split, WS4 MT=6, and E=512 decode GPU parity checks:
+    //     11a) Persistent work-stealing ragged prefill (n_tiles > 192) + warm single-launch SSUH (reps=3)
+    //          + down_ragged BM=128 at T=40*E.
+    //     11b) Compact ragged decode (up_ragged + down_ragged) with EP4 world_size=4 M=4 K-split (ksn=2)
+    //          and per-expert skip across W_e < 2560 vs W_e >= 2560.
+    //     11c) WS4 up CBG=2 MT=6 (rw=96) + fractional RELU2 T_OUTER (m=36, 40, 48) + warm SSUH.
+    //     11d) WS4 E=512 1-WG decode unit table (exact nrows=16 and 17=16+1 boundary, chain=0 == chain=1).
+    long n_rk_ws4 = 0;
+    {
+        auto launch_ws = [&](const RadKernelInfo* row, const DevOp& d, int world_size) -> int {
+            RadArgs a{};
+            a.t = d.t.data();
+            a.n_t = (int)d.t.size();
+            a.p = d.p.data();
+            a.n_p = (int)d.p.size();
+            a.scratch = d.scratch;
+            a.scratch_bytes = d.scratch_bytes;
+            a.world_size = world_size;
+            return row->launch(&a, nullptr);
+        };
+        auto y_rms = [&](const std::vector<uint16_t>& va, const std::vector<uint16_t>& vb) {
+            double se = 0.0, sr = 0.0;
+            for (size_t i = 0; i < va.size(); ++i) {
+                const double x = bf2f(va[i]), y = bf2f(vb[i]);
+                if (!std::isfinite(x)) return 1e9;
+                se += (x - y) * (x - y);
+                sr += y * y;
+            }
+            return sr > 0.0 ? std::sqrt(se / sr) : std::sqrt(se);
+        };
+
+        // 11a) Persistent work-stealing ragged prefill (n_tiles > 192) + warm single-launch SSUH (reps=3).
+        {
+            ++n_rk_ws4;
+            const int64_t ne = 32, ce = 16, nc = 2, D = 1536, k = 10, M = 128, max_W = 3840;
+            std::vector<int32_t> wp((size_t)ne);
+            const int32_t w_pat[8] = { 128, 1664, 2432, 2560, 3712, 3840, 1792, 3840 };
+            for (int64_t e = 0; e < ne; ++e) wp[(size_t)e] = w_pat[e & 7];
+            RNG = 0x57EA1001ull;
+            const Routing rt = make_routing(M, k, ne, 1, 0, 0, 0);
+            const int64_t T = rt.T;
+            std::vector<uint16_t> a((size_t)(M * D));
+            for (auto& x : a) x = f2bf(rndn());
+            std::vector<Expert> ups((size_t)ne), dns((size_t)ne);
+            const float gs = 12.f / std::sqrt((float)D);
+            for (int64_t e = 0; e < ne; ++e) {
+                ups[(size_t)e] = make_expert(32, wp[(size_t)e], D, false, gs);
+                dns[(size_t)e] = make_expert(32, D, wp[(size_t)e], false, 12.f / std::sqrt((float)wp[(size_t)e]));
+                if (e > 0) ups[(size_t)e].suh = ups[0].suh;  // shared suh across all experts
+            }
+            std::vector<RkHostBuf> up_h((size_t)nc), dn_h((size_t)nc);
+            std::vector<int64_t> up_sh((size_t)(nc * 3)), dn_sh((size_t)(nc * 3));
+            for (int64_t ci = 0; ci < nc; ++ci) {
+                std::vector<int32_t> wc; std::vector<const Expert*> eu, ed;
+                for (int64_t el = 0; el < ce; ++el) {
+                    const int64_t e = ci * ce + el;
+                    wc.push_back(wp[(size_t)e]); eu.push_back(&ups[(size_t)e]); ed.push_back(&dns[(size_t)e]);
+                }
+                up_h[(size_t)ci] = pack_rk_chunk(1, D, 32, wc, eu, &up_sh[(size_t)(ci * 3)]);
+                dn_h[(size_t)ci] = pack_rk_chunk(0, D, 32, wc, ed, &dn_sh[(size_t)(ci * 3)]);
+            }
+            // Non-shared suh variant for warm verdict==1 single-launch non-SSUH check.
+            Expert up_mut = ups[1];
+            up_mut.suh[0] ^= 0x0400u;
+            std::vector<int32_t> wc0; std::vector<const Expert*> eu0;
+            for (int64_t el = 0; el < ce; ++el) {
+                wc0.push_back(wp[(size_t)el]);
+                eu0.push_back(el == 1 ? &up_mut : &ups[(size_t)el]);
+            }
+            int64_t mut0_sh[3];
+            RkHostBuf up_mut0 = pack_rk_chunk(1, D, 32, wc0, eu0, mut0_sh);
+
+            Arena ar;
+            void* d_a = ar.up(a.data(), a.size() * 2);
+            void* d_s = ar.up(rt.sorted.data(), (size_t)T * 4);
+            void* d_o = ar.up(rt.off.data(), (size_t)(ne + 1) * 4);
+            void* d_h = ar.get((size_t)(T * max_W) * 2);
+            void* d_y = ar.get((size_t)(T * D) * 2);
+            std::vector<void*> d_up((size_t)nc), d_dn((size_t)nc);
+            for (int64_t ci = 0; ci < nc; ++ci) {
+                d_up[(size_t)ci] = ar.up(up_h[(size_t)ci].ptr, up_h[(size_t)ci].bytes);
+                d_dn[(size_t)ci] = ar.up(dn_h[(size_t)ci].ptr, dn_h[(size_t)ci].bytes);
+            }
+            void* d_up_mut0 = ar.up(up_mut0.ptr, up_mut0.bytes);
+
+            DevOp du{}, dd{};
+            du.p = { RAD_INT("M", M), RAD_INT("N", max_W), RAD_INT("K", D), RAD_INT("n_expert", ne),
+                     RAD_INT("top_k", k), RAD_INT("chunk_exp", ce), RAD_STR("dtype", "2"),
+                     RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1), RAD_STR("act", "relu2"), RAD_F64("limit", 16.0) };
+            dd.p = { RAD_INT("M", M), RAD_INT("N", D), RAD_INT("K", max_W), RAD_INT("n_expert", ne),
+                     RAD_INT("top_k", k), RAD_INT("chunk_exp", ce), RAD_STR("dtype", "2"),
+                     RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1) };
+            du.t.assign(KTQI_UPRK_N_OPD, RadTensor{});
+            du.t[KTQI_UPRK_A] = mat_t(d_a, RAD_BF16, M, D);
+            du.t[KTQI_UPRK_SORTED] = vec_t(d_s, RAD_I32, T);
+            du.t[KTQI_UPRK_OFFSET] = vec_t(d_o, RAD_I32, ne + 1);
+            du.t[KTQI_UPRK_H] = mat_t(d_h, RAD_F16, T, max_W);
+            dd.t.assign(KTQI_DNRK_N_OPD, RadTensor{});
+            dd.t[KTQI_DNRK_H] = mat_t(d_h, RAD_F16, T, max_W);
+            dd.t[KTQI_DNRK_SORTED] = vec_t(d_s, RAD_I32, T);
+            dd.t[KTQI_DNRK_OFFSET] = vec_t(d_o, RAD_I32, ne + 1);
+            dd.t[KTQI_DNRK_Y] = mat_t(d_y, RAD_BF16, T, D);
+            for (int64_t ci = 0; ci < nc; ++ci) {
+                du.t[KTQI_UPRK_UP(ci)] = mk_rk_t(d_up[(size_t)ci], &up_sh[(size_t)(ci * 3)]);
+                du.t[KTQI_UPRK_DN(ci)] = mk_rk_t(d_dn[(size_t)ci], &dn_sh[(size_t)(ci * 3)]);
+                dd.t[KTQI_DNRK_DN0 + ci] = mk_rk_t(d_dn[(size_t)ci], &dn_sh[(size_t)(ci * 3)]);
+            }
+            set_env_opt("KTQI_MOE_MODE", "i8");
+            set_env_opt("KTQI_MOE_H_A8", "0");
+            {
+                RadArgs sa{}; sa.p = du.p.data(); sa.n_p = (int)du.p.size();
+                du.scratch_bytes = PI.up_rk->scratch(&sa); du.scratch = ar.get((size_t)du.scratch_bytes);
+                RadArgs sd{}; sd.p = dd.p.data(); sd.n_p = (int)dd.p.size();
+                dd.scratch_bytes = PI.dn_rk->scratch(&sd); dd.scratch = ar.get((size_t)dd.scratch_bytes);
+            }
+            set_env_opt("KTQI_MOE_H_A8", nullptr);
+            auto run_up_ws = [&](const DevOp& op, const char* rw_s, const char* ssuh_s, int reps,
+                                 std::vector<uint16_t>* oh) -> int {
+                set_env_opt("KTQI_MOE_MODE", "i8");
+                set_env_opt("KTQI_MOE_H_A8", "0");
+                set_env_opt("KTQI_MOE_UP_RW", rw_s);
+                set_env_opt("KTQI_MOE_SHARED_SUH", ssuh_s);
+                int rc = RAD_OK;
+                for (int r = 0; r < reps && rc == RAD_OK; ++r) {
+                    HIPCHECK(hipMemset(d_h, 0x5A, (size_t)(T * max_W) * 2));
+                    rc = launch(PI.up_rk, op);
+                    HIPCHECK(hipDeviceSynchronize());
+                }
+                oh->resize((size_t)(T * max_W));
+                HIPCHECK(hipMemcpy(oh->data(), d_h, oh->size() * 2, hipMemcpyDeviceToHost));
+                return rc;
+            };
+            auto cmp_owned_h = [&](const std::vector<uint16_t>& ha, const std::vector<uint16_t>& hb) -> long {
+                long bad = 0;
+                for (int64_t e = 0; e < ne; ++e)
+                    for (int64_t r = rt.off[(size_t)e]; r < rt.off[(size_t)e + 1]; ++r)
+                        for (int64_t col = 0; col < wp[(size_t)e]; ++col)
+                            bad += ha[(size_t)(r * max_W + col)] != hb[(size_t)(r * max_W + col)];
+                return bad;
+            };
+            std::vector<uint16_t> h64_no, h96_no, h128_no, h64_s, h96_s, h128_s, hm_no, hm_s;
+            int rc_ws = 0;
+            rc_ws |= run_up_ws(du, "64",  "0", 1, &h64_no);
+            rc_ws |= run_up_ws(du, "96",  "0", 1, &h96_no);
+            rc_ws |= run_up_ws(du, "128", "0", 1, &h128_no);
+            rc_ws |= run_up_ws(du, "64",  "1", 3, &h64_s);
+            rc_ws |= run_up_ws(du, "96",  "1", 3, &h96_s);
+            rc_ws |= run_up_ws(du, "128", "1", 3, &h128_s);
+            DevOp du_m = du;
+            du_m.t[KTQI_UPRK_UP(0)] = mk_rk_t(d_up_mut0, mut0_sh);
+            rc_ws |= run_up_ws(du_m, "96", "0", 1, &hm_no);
+            rc_ws |= run_up_ws(du_m, "96", "1", 3, &hm_s);
+            // down_ragged persistent work-stealing at T=1280 with KTQI_MOE_BM128_MULT=40 (BM=128) vs BM=64.
+            HIPCHECK(hipMemcpy(d_h, h64_no.data(), h64_no.size() * 2, hipMemcpyHostToDevice));
+            std::vector<uint16_t> y_bm128((size_t)(T * D)), y_bm64((size_t)(T * D));
+            set_env_opt("KTQI_MOE_MODE", "i8");
+            set_env_opt("KTQI_MOE_H_A8", "0");
+            set_env_opt("KTQI_MOE_BM128_MULT", "40");
+            HIPCHECK(hipMemset(d_y, 0x5A, (size_t)(T * D) * 2));
+            rc_ws |= launch(PI.dn_rk, dd);
+            HIPCHECK(hipDeviceSynchronize());
+            HIPCHECK(hipMemcpy(y_bm128.data(), d_y, y_bm128.size() * 2, hipMemcpyDeviceToHost));
+            set_env_opt("KTQI_MOE_BM128_MULT", "0");
+            HIPCHECK(hipMemset(d_y, 0xA5, (size_t)(T * D) * 2));
+            rc_ws |= launch(PI.dn_rk, dd);
+            HIPCHECK(hipDeviceSynchronize());
+            HIPCHECK(hipMemcpy(y_bm64.data(), d_y, y_bm64.size() * 2, hipMemcpyDeviceToHost));
+            set_env_opt("KTQI_MOE_BM128_MULT", nullptr);
+            set_env_opt("KTQI_MOE_SHARED_SUH", nullptr);
+            set_env_opt("KTQI_MOE_UP_RW", nullptr);
+            set_env_opt("KTQI_MOE_H_A8", nullptr);
+            set_env_opt("KTQI_MOE_MODE", nullptr);
+            if (rc_ws != RAD_OK) fail("11a persistent ragged prefill: launch failed");
+            if (cmp_owned_h(h64_no, h96_no) != 0) fail("11a persistent ragged: rw=64 != rw=96");
+            if (cmp_owned_h(h64_no, h128_no) != 0) fail("11a persistent ragged: rw=64 != rw=128");
+            if (cmp_owned_h(h64_no, h64_s) != 0) fail("11a warm SSUH rw=64 != non-SSUH");
+            if (cmp_owned_h(h96_no, h96_s) != 0) fail("11a warm SSUH rw=96 (CBG=2 MT=6) != non-SSUH");
+            if (cmp_owned_h(h128_no, h128_s) != 0) fail("11a warm SSUH rw=128 != non-SSUH");
+            if (cmp_owned_h(hm_no, hm_s) != 0) fail("11a warm non-SSUH fallback (verdict=1) failed");
+            if (y_bm128 != y_bm64) fail("11a down_ragged persistent BM=128 (T=40*E) != BM=64");
+        }
+
+        // 11b) Compact ragged decode + EP4 world_size=4 M=4 K-split with per-expert W_e<2560 skip.
+        {
+            ++n_rk_ws4;
+            const std::vector<int32_t> w_ep = {
+                128, 1664, 2432, 2560, 3712, 5120, 7168, 256,
+                128, 2432, 2560, 7168, 1664, 3712, 5120, 7168
+            };
+            const int64_t ne = (int64_t)w_ep.size(), ce = 8, nc = 2, D = 1536, k = 10, M = 4, max_W = 7168;
+            RNG = 0xE9040040ull;
+            const Routing rt = make_ep_routing(M, k, ne, 4, 0, 0);
+            const int64_t T = rt.T;
+            std::vector<uint16_t> a((size_t)(M * D));
+            for (auto& x : a) x = f2bf(rndn());
+            std::vector<Expert> ups((size_t)ne), dns((size_t)ne);
+            for (int64_t e = 0; e < ne; ++e) {
+                ups[(size_t)e] = make_expert(32, w_ep[(size_t)e], D, false, 12.f / std::sqrt((float)D));
+                dns[(size_t)e] = make_expert(32, D, w_ep[(size_t)e], false, 12.f / std::sqrt((float)w_ep[(size_t)e]));
+            }
+            std::vector<RkHostBuf> up_h((size_t)nc), dn_h((size_t)nc);
+            std::vector<int64_t> up_sh((size_t)(nc * 3)), dn_sh((size_t)(nc * 3));
+            for (int64_t ci = 0; ci < nc; ++ci) {
+                std::vector<int32_t> wc; std::vector<const Expert*> eu, ed;
+                for (int64_t el = 0; el < ce; ++el) {
+                    const int64_t e = ci * ce + el;
+                    wc.push_back(w_ep[(size_t)e]); eu.push_back(&ups[(size_t)e]); ed.push_back(&dns[(size_t)e]);
+                }
+                up_h[(size_t)ci] = pack_rk_chunk(1, D, 32, wc, eu, &up_sh[(size_t)(ci * 3)]);
+                dn_h[(size_t)ci] = pack_rk_chunk(0, D, 32, wc, ed, &dn_sh[(size_t)(ci * 3)]);
+            }
+            std::vector<RadParam> pu = {
+                RAD_INT("M", M), RAD_INT("N", max_W), RAD_INT("K", D), RAD_INT("n_expert", ne),
+                RAD_INT("top_k", k), RAD_INT("chunk_exp", ce), RAD_STR("dtype", "2"),
+                RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1), RAD_STR("act", "relu2"), RAD_F64("limit", 16.0)
+            };
+            std::vector<RadParam> pd = {
+                RAD_INT("M", M), RAD_INT("N", D), RAD_INT("K", max_W), RAD_INT("n_expert", ne),
+                RAD_INT("top_k", k), RAD_INT("chunk_exp", ce), RAD_STR("dtype", "2"),
+                RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1)
+            };
+            std::vector<uint16_t> h_ref((size_t)(T * max_W), 0), y_ref((size_t)(T * D), 0);
+            {
+                RadTensor ou[KTQI_UPRK_N_OPD] = {};
+                ou[KTQI_UPRK_A] = mat_t(a.data(), RAD_BF16, M, D);
+                ou[KTQI_UPRK_SORTED] = vec_t((void*)rt.sorted.data(), RAD_I32, T);
+                ou[KTQI_UPRK_OFFSET] = vec_t((void*)rt.off.data(), RAD_I32, ne + 1);
+                for (int64_t ci = 0; ci < nc; ++ci) {
+                    ou[KTQI_UPRK_UP(ci)] = mk_rk_t(up_h[(size_t)ci].ptr, &up_sh[(size_t)(ci * 3)]);
+                    ou[KTQI_UPRK_DN(ci)] = mk_rk_t(dn_h[(size_t)ci].ptr, &dn_sh[(size_t)(ci * 3)]);
+                }
+                ou[KTQI_UPRK_H] = mat_t(h_ref.data(), RAD_F16, T, max_W);
+                RadArgs au{}; au.p = pu.data(); au.n_p = (int)pu.size(); au.t = ou; au.n_t = KTQI_UPRK_N_OPD;
+                if (ktqi_moe_ref_up_rk(&au, nullptr) != RAD_OK) fail("11b: ref up failed");
+                RadTensor od[KTQI_DNRK_N_OPD] = {};
+                od[KTQI_DNRK_H] = mat_t(h_ref.data(), RAD_F16, T, max_W);
+                od[KTQI_DNRK_SORTED] = vec_t((void*)rt.sorted.data(), RAD_I32, T);
+                od[KTQI_DNRK_OFFSET] = vec_t((void*)rt.off.data(), RAD_I32, ne + 1);
+                for (int64_t ci = 0; ci < nc; ++ci)
+                    od[KTQI_DNRK_DN0 + ci] = mk_rk_t(dn_h[(size_t)ci].ptr, &dn_sh[(size_t)(ci * 3)]);
+                od[KTQI_DNRK_Y] = mat_t(y_ref.data(), RAD_BF16, T, D);
+                RadArgs ad{}; ad.p = pd.data(); ad.n_p = (int)pd.size(); ad.t = od; ad.n_t = KTQI_DNRK_N_OPD;
+                if (ktqi_moe_ref_dn_rk(&ad, nullptr) != RAD_OK) fail("11b: ref dn failed");
+            }
+            Arena ar;
+            void* d_a = ar.up(a.data(), a.size() * 2);
+            void* d_h = ar.get((size_t)(T * max_W) * 2);
+            void* d_s = ar.up(rt.sorted.data(), (size_t)T * 4);
+            void* d_o = ar.up(rt.off.data(), (size_t)(ne + 1) * 4);
+            void* d_y = ar.get((size_t)(T * D) * 2);
+            DevOp du{}, dd{};
+            du.p = pu; dd.p = pd;
+            du.t.assign(KTQI_UPRK_N_OPD, RadTensor{});
+            du.t[KTQI_UPRK_A] = mat_t(d_a, RAD_BF16, M, D);
+            du.t[KTQI_UPRK_SORTED] = vec_t(d_s, RAD_I32, T);
+            du.t[KTQI_UPRK_OFFSET] = vec_t(d_o, RAD_I32, ne + 1);
+            du.t[KTQI_UPRK_H] = mat_t(d_h, RAD_F16, T, max_W);
+            dd.t.assign(KTQI_DNRK_N_OPD, RadTensor{});
+            dd.t[KTQI_DNRK_H] = mat_t(d_h, RAD_F16, T, max_W);
+            dd.t[KTQI_DNRK_SORTED] = vec_t(d_s, RAD_I32, T);
+            dd.t[KTQI_DNRK_OFFSET] = vec_t(d_o, RAD_I32, ne + 1);
+            dd.t[KTQI_DNRK_Y] = mat_t(d_y, RAD_BF16, T, D);
+            for (int64_t ci = 0; ci < nc; ++ci) {
+                void* up_dev = ar.up(up_h[(size_t)ci].ptr, up_h[(size_t)ci].bytes);
+                void* dn_dev = ar.up(dn_h[(size_t)ci].ptr, dn_h[(size_t)ci].bytes);
+                du.t[KTQI_UPRK_UP(ci)] = mk_rk_t(up_dev, &up_sh[(size_t)(ci * 3)]);
+                du.t[KTQI_UPRK_DN(ci)] = mk_rk_t(dn_dev, &dn_sh[(size_t)(ci * 3)]);
+                dd.t[KTQI_DNRK_DN0 + ci] = mk_rk_t(dn_dev, &dn_sh[(size_t)(ci * 3)]);
+            }
+            {
+                RadArgs su{}; su.p = du.p.data(); su.n_p = (int)du.p.size(); su.world_size = 4;
+                set_env_opt("KTQI_MOE_MODE", "dot");
+                const int64_t su_dot = PI.up_rk->scratch(&su);
+                set_env_opt("KTQI_MOE_MODE", nullptr);
+                du.scratch_bytes = std::max(su_dot, PI.up_rk->scratch(&su));
+                du.scratch = ar.get((size_t)du.scratch_bytes);
+                RadArgs sd{}; sd.p = dd.p.data(); sd.n_p = (int)dd.p.size(); sd.world_size = 4;
+                set_env_opt("KTQI_MOE_MODE", "dot");
+                const int64_t sd_dot = PI.dn_rk->scratch(&sd);
+                set_env_opt("KTQI_MOE_MODE", nullptr);
+                dd.scratch_bytes = std::max(sd_dot, PI.dn_rk->scratch(&sd));
+                dd.scratch = ar.get((size_t)dd.scratch_bytes);
+            }
+            const char* ep_modes[] = { nullptr, "f16", "dot", "i8" };
+            for (const char* ms : ep_modes) {
+                auto run_ep_pair = [&](bool ch, const char* ksn_s, std::vector<uint16_t>* oy) -> int {
+                    set_env_opt("KTQI_MOE_MODE", ms);
+                    set_env_opt("KTQI_MOE_KSN", ksn_s);
+                    DevOp uop = du, dop = dd;
+                    if (ch) { uop.p.push_back(RAD_INT("chain", 1)); dop.p.push_back(RAD_INT("chain", 1)); }
+                    HIPCHECK(hipMemset(d_h, 0x5A, (size_t)(T * max_W) * 2));
+                    HIPCHECK(hipMemset(d_y, 0x5A, (size_t)(T * D) * 2));
+                    int rc = launch_ws(PI.up_rk, uop, 4);
+                    if (rc == RAD_OK) rc = launch_ws(PI.dn_rk, dop, 4);
+                    HIPCHECK(hipDeviceSynchronize());
+                    oy->resize((size_t)(T * D));
+                    HIPCHECK(hipMemcpy(oy->data(), d_y, oy->size() * 2, hipMemcpyDeviceToHost));
+                    return rc;
+                };
+                std::vector<uint16_t> y0, y1, y2, y_k1;
+                int rc = run_ep_pair(false, nullptr, &y0) |
+                         run_ep_pair(true,  nullptr, &y1) |
+                         run_ep_pair(true,  nullptr, &y2) |
+                         run_ep_pair(true,  "1",     &y_k1);
+                if (rc != RAD_OK) { fail(std::string("11b EP4 M4 ") + (ms ? ms : "auto") + ": rc"); continue; }
+                if (y0 != y1) fail(std::string("11b EP4 M4 ") + (ms ? ms : "auto") + ": chain=0 != chain=1");
+                if (y1 != y2) fail(std::string("11b EP4 M4 ") + (ms ? ms : "auto") + ": non-deterministic");
+                const double r_k1 = y_rms(y1, y_k1);
+                const double r_ref = y_rms(y1, y_ref);
+                if (r_k1 >= 4.0e-3 || r_ref >= 3.5e-2) {
+                    char s[200];
+                    std::snprintf(s, sizeof s, "11b EP4 M4 %s: vs ksn=1 %.3g, vs ref %.3g",
+                                  ms ? ms : "auto", r_k1, r_ref);
+                    fail(s);
+                }
+            }
+            set_env_opt("KTQI_MOE_KSN", nullptr);
+            set_env_opt("KTQI_MOE_MODE", nullptr);
+        }
+
+        // 11c) WS4 up CBG=2 MT=6 (rw=96) + fractional RELU2 T_OUTER (m=36, 40, 48) + warm SSUH (M=80 > 64).
+        for (int m_r : {36, 40, 48}) {
+            ++n_rk_ws4;
+            RNG = 0xCB620000ull ^ (uint64_t)(m_r * 131);
+            Case c = make_case(m_r, 1792, 1536, 16, 4, 80, 1, 1, 0, 0, 0, true, true);
+            c.has_limit = 1;
+            c.limit = 16.0;
+            for (size_t e = 1; e < c.gu.size(); ++e) c.gu[e].suh = c.gu[0].suh;
+            std::vector<uint16_t> h_ref, y_ref;
+            if (ref_pair(c, true, true, &h_ref, &y_ref) != RAD_OK) {
+                fail("11c: ref_pair failed");
+                continue;
+            }
+            set_env_opt("KTQI_MOE_MODE", "i8");
+            set_env_opt("KTQI_MOE_FORM", "prefill");
+            set_env_opt("KTQI_MOE_SHARED_SUH", "1");
+            set_env_opt("KTQI_MOE_UP_RW", "64");
+            const DevRun r64 = run_dev(c, true, true, nullptr, false, 0, 3);
+            set_env_opt("KTQI_MOE_UP_RW", "96");
+            const DevRun r96 = run_dev(c, true, true, nullptr, false, 0, 3);
+            set_env_opt("KTQI_MOE_UP_RW", "128");
+            const DevRun r128 = run_dev(c, true, true, nullptr, false, 0, 3);
+            set_env_opt("KTQI_MOE_SHARED_SUH", "0");
+            set_env_opt("KTQI_MOE_UP_RW", "96");
+            const DevRun r96_no = run_dev(c, true, true, nullptr, false, 0, 1);
+            set_env_opt("KTQI_MOE_UP_RW", nullptr);
+            set_env_opt("KTQI_MOE_SHARED_SUH", nullptr);
+            set_env_opt("KTQI_MOE_FORM", nullptr);
+            set_env_opt("KTQI_MOE_MODE", nullptr);
+            if (r64.rc != RAD_OK || r96.rc != RAD_OK || r128.rc != RAD_OK || r96_no.rc != RAD_OK) {
+                fail("11c WS4 up CBG=2 MT=6 / T_OUTER: launch failed");
+            } else {
+                if (r64.y != r96.y || r64.y != r128.y || r96.y != r96_no.y) {
+                    char s[160];
+                    std::snprintf(s, sizeof s, "11c m=%d: rw=64/96/128 or warm SSUH mismatch", m_r);
+                    fail(s);
+                }
+                const Err ey = cmp(r96.y, y_ref, c, c.D, true);
+                if (ey.zbad || ey.nbad || ey.rel_rms() >= 3.5e-2) {
+                    char s[160];
+                    std::snprintf(s, sizeof s, "11c m=%d: rel_rms %.3g zbad %ld nbad %ld",
+                                  m_r, ey.rel_rms(), ey.zbad, ey.nbad);
+                    fail(s);
+                }
+            }
+        }
+
+        // 11d) WS4 E=512 1-WG decode unit table (exact nrows=16 and 17=16+1 boundary, chain=0 == chain=1).
+        {
+            ++n_rk_ws4;
+            RNG = 0x512DEC00ull;
+            std::vector<int> lens(512, 0);
+            lens[0] = 1; lens[1] = 2; lens[63] = 1; lens[64] = 3;
+            lens[255] = 16; lens[256] = 1; lens[510] = 2; lens[511] = 17;
+            // protect=2, active=43, trail=3 -> T=48 <= 64 (engages 1-WG decode unit table).
+            Case c512 = make_custom_case(40, 256, 256, lens, 2, 3, {255, 511}, 1, true, true, 16.0, nullptr);
+            std::vector<uint16_t> h_ref, y_ref;
+            if (ref_pair(c512, false, false, &h_ref, &y_ref) != RAD_OK) {
+                fail("11d E=512 decode unit table: ref_pair failed");
+            } else {
+                const char* dec_modes[] = { nullptr, "f16", "dot", "i8" };
+                for (const char* ms : dec_modes) {
+                    set_env_opt("KTQI_MOE_MODE", ms);
+                    set_env_opt("KTQI_MOE_FORM", "decode");
+                    const DevRun d0 = run_dev(c512, false, false, nullptr, false);
+                    const DevRun d1 = run_dev(c512, false, false, nullptr, true);
+                    if (d0.rc != RAD_OK || d1.rc != RAD_OK) {
+                        fail(std::string("11d E=512 ") + (ms ? ms : "auto") + ": launch failed");
+                    } else {
+                        if (d0.y != d1.y) fail(std::string("11d E=512 ") + (ms ? ms : "auto") + ": chain=0 != chain=1");
+                        const Err ey = cmp(d1.y, y_ref, c512, c512.D, true);
+                        if (ey.zbad || ey.nbad || ey.rel_rms() >= 3.5e-2) {
+                            char s[160];
+                            std::snprintf(s, sizeof s, "11d E=512 %s: rel_rms %.3g zbad %ld nbad %ld",
+                                          ms ? ms : "auto", ey.rel_rms(), ey.zbad, ey.nbad);
+                            fail(s);
+                        }
+                    }
+                }
+                set_env_opt("KTQI_MOE_FORM", nullptr);
+                set_env_opt("KTQI_MOE_MODE", nullptr);
+            }
+        }
     }
 
     std::printf("F Flash-422B suite: %ld WS chain checks, %ld BM=128 K=896 check, %ld up_mod4 checks, "
                 "%ld ragged GPU checks, %ld EP4 ragged decode checks, %ld ragged prefill checks, "
                 "%ld down_ragged_gather checks, %ld compact worklist checks, %ld h_a8 pair checks, "
-                "%ld ragged KS checks; worst rel_rms h %.3g y %.3g\n",
-                n_chain, n_bm128, n_up4, n_rk, n_rk_ep, n_rk_pre, n_dn_rkg, n_rk_wl, n_ha8_w3, n_rk_ks,
-                worst_h_rms, worst_y_rms);
+                "%ld ragged KS checks, %ld ragged/WS4 parity checks; worst rel_rms h %.3g y %.3g\n",
+                n_chain, n_bm128, n_up4, n_rk, n_rk_ep, n_rk_pre, n_dn_rkg, n_rk_wl, n_ha8_pair, n_rk_ks,
+                n_rk_ws4, worst_h_rms, worst_y_rms);
 }
 
 static void bench_shape(const BenchShape& sh) {
@@ -4407,7 +4821,8 @@ static void bench_ragged_shape(const RkBenchShape& sh) {
             DevOp rkg{};
             rkg.p = { RAD_INT("n_expert", sh.ne), RAD_INT("n_chunks", nc), RAD_INT("chunk_exp", sh.chunk_exp),
                       RAD_INT("top_k", sh.k), RAD_INT("K", max_W), RAD_INT("N", sh.D), RAD_INT("m", sh.m_dn),
-                      RAD_INT("h_rot", sh.h_rot), RAD_INT("hc_n", 0), RAD_INT("gated", 0), RAD_INT("M", ntok) };
+                      RAD_STR("codebook", "mad"), RAD_INT("h_rot", sh.h_rot), RAD_INT("hc_n", 0),
+                      RAD_INT("gated", 0), RAD_INT("M", ntok) };
             rkg.t.assign(KTQI_DNRKG_N_OPD, RadTensor{});
             rkg.t[KTQI_DNRKG_X] = th; rkg.t[KTQI_DNRKG_SORTED] = ts; rkg.t[KTQI_DNRKG_OFF] = to;
             std::vector<float> ew_h((size_t)(ntok * sh.k), 0.1f);
@@ -4529,9 +4944,80 @@ static void run_bench() {
     }
 }
 
+static void test_cub_suite() {
+    std::printf("[CUB] testing KTQI_CB_CUB routed MoE (K4.5..K8.0, gated & ungated, lossless F16 decode & I8 prefill, chain=0/1)...\n");
+    for (int m : { 72, 80, 92, 128 }) {
+        for (bool ungated : { false, true }) {
+            for (int n_tok : { 1, 8, 48, 128 }) {
+                for (int h_rot : { 0, 1 }) {
+                    Case c = make_case(m, 256, 512, 8, 2, n_tok, h_rot, 1, 0, 16, 1, true, ungated);
+                    c.cb = KTQI_CB_CUB;
+                    std::vector<uint16_t> rh, ry;
+                    if (ref_pair(c, false, false, &rh, &ry) != RAD_OK) {
+                        fail("cub ref_pair failed");
+                        continue;
+                    }
+                    const DevRun d0 = run_dev(c, false, false, nullptr, false);
+                    if (d0.rc != RAD_OK) {
+                        fail(std::string("cub run_dev failed m=") + std::to_string(m) +
+                             " n_tok=" + std::to_string(n_tok) + " rc=" + std::to_string(d0.rc));
+                        continue;
+                    }
+                    const bool h_is_f16 = !case_uses_h_a8(c, "auto");
+                    const Err eh = h_is_f16 ? cmp(d0.h, rh, c, c.W, false) : Err{};
+                    const Err ey = cmp(d0.y, ry, c, c.D, true);
+                    /* Decode (n_tok <= 8) stays lossless F16 (<0.004/0.008); prefill (n_tok >= 48) uses
+                     * 1-pass fixed-grid cub->i8 (KTQI_CUB_A8_WS), matching mad I8 prefill tolerance.
+                     * When h_a8 is active (h_rot == 1 prefill), h holds packed int8+scales so only y is compared. */
+                    const double h_lim = n_tok <= 8 ? 0.004 : 0.04;
+                    const double y_lim = n_tok <= 8 ? 0.008 : 0.06;
+                    if ((h_is_f16 && (eh.nbad || eh.zbad || eh.rel_rms() > h_lim)) ||
+                        ey.nbad || ey.zbad || ey.rel_rms() > y_lim) {
+                        fail(std::string("cub parity mismatch vs moe_ref m=") + std::to_string(m) +
+                             " n_tok=" + std::to_string(n_tok) +
+                             " h_rot=" + std::to_string(h_rot) +
+                             " eh=" + std::to_string(eh.rel_rms()) +
+                             " ey=" + std::to_string(ey.rel_rms()));
+                    }
+                    if (n_tok <= 8) {
+                        const DevRun d1 = run_dev(c, false, false, nullptr, true);
+                        if (d1.rc != RAD_OK || d1.h != d0.h || d1.y != d0.y) {
+                            fail("cub chain=1 != chain=0");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /* Explicit KTQI_MOE_MODE=dot must be refused for cub with RAD_E_UNSUPPORTED. */
+    {
+        set_env_opt("KTQI_MOE_MODE", "dot");
+        Case c = make_case(80, 256, 512, 8, 2, 4, 1);
+        c.cb = KTQI_CB_CUB;
+        const DevRun d = run_dev(c, false, false, nullptr, false);
+        set_env_opt("KTQI_MOE_MODE", nullptr);
+        if (d.rc != RAD_E_UNSUPPORTED) fail("cub dot mode should return RAD_E_UNSUPPORTED");
+    }
+    /* K4.0 (m=64) cub must be refused with RAD_E_DTYPE. */
+    {
+        Case bad = make_case(64, 256, 512, 4, 2, 2, 1);
+        bad.cb = KTQI_CB_CUB;
+        Arena ar;
+        void* dx = ar.up(bad.a.data(), bad.a.size() * 2);
+        void* dh = ar.get((size_t)(bad.rt.T * bad.W * 2));
+        HostOp hg;
+        const RadTensor tx = mat_t(dx, RAD_BF16, bad.rt.n_tok, bad.D);
+        const RadTensor th = mat_t(dh, RAD_F16, bad.rt.T, bad.W);
+        build_op(bad, KTQI_MOE_GATE_UP, false, false, tx, th, &hg);
+        RadArgs a = args_of(hg);
+        if (PI.gu->scratch(&a) >= 0) fail("cub K4.0 scratch should return < 0");
+        if (PI.gu->launch(&a, nullptr) != RAD_E_DTYPE) fail("cub K4.0 launch should return RAD_E_DTYPE");
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: test_moe KTQI.so [--bench [--shapes SUBSTR,..] [--tokens N,..] [--rate K] [--cold N]] [--mode <f16|auto|dot|i8>]\n");
+        std::fprintf(stderr, "usage: test_moe KTQI.so [--bench [--shapes SUBSTR,..] [--tokens N,..] [--rate K] [--cold N] [--shared-suh]] [--mode <f16|auto|dot|i8>]\n");
         return 2;
     }
     bool bench_mode = false;
@@ -4618,6 +5104,7 @@ int main(int argc, char** argv) {
         test_i8_wide_units();
         test_shared_suh_suite();
         test_down_gather_suite();
+        test_cub_suite();
     }
 
     set_env_opt("KTQI_MOE_MODE", orig_mode.empty() ? nullptr : orig_mode.c_str());

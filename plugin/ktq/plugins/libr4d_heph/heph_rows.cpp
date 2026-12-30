@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Hero422
-/* heph_rows.cpp -- op schemas, kernel rows, operand shapes, argument checks and Plugin ABI 53 exports of libr4d_heph. Host C++, no HIP: heph_dev.h names the launchers. */
+// Modified for Brilliance on Windows (LLP64: `long` is int64_t).
+/* heph_rows.cpp -- op schemas, kernel rows, operand shapes, argument checks and Plugin ABI 53 exports of libr4d_heph (upstream ktqi_heph). Host C++, no HIP: heph_dev.h names the launchers. */
 #include "heph_dev.h"
 #include "r4d_args.h"
 #include "rad_abi_layout.h"
 
 #include <climits>
+#include <cstring>
 
 #ifndef HEPH_PROBE      /* the schema probe has no kernels, and no dispatch log */
 const void** r4d_dispatch_log = nullptr;
@@ -31,9 +33,23 @@ int table(const RadTensor* t, uint32_t dtype, int64_t n, int64_t rows, int64_t c
     *p = t->data; *step = (int)(t->stride[0] * b); *row = (int)(t->stride[1] * b);
     return RAD_OK;
 }
+/* The exponents of K columns. The core describes a weight to a launch by its DECLARED shape, also where the layout hook stored something else: a piece narrower than its segment (relayout_down) comes as
+ * rows of the whole segment's bytes, and what the pointers lead to are rows of heph_exp_bytes(K) bytes without a gap. */
+int exps_table(const RadTensor* t, int64_t n, int64_t rows, int64_t K, int64_t seg, const void** p, int* step, int* row) {
+    if (!heph_seg_ok(seg)) return RAD_E_INVAL;
+    if (!t || t->rank != 3 || t->shape[2] == heph_exp_bytes(K)) return table(t, RAD_U8, n, rows, heph_exp_bytes(K), p, step, row);
+    const int64_t src_cols = heph_exp_src_cols_seg(t->shape[2], seg);
+    if (src_cols <= 0 || K >= src_cols || (HEPH_SEG % K != 0 && heph_dev_seg(K) == HEPH_SEG)) return RAD_E_SHAPE;
+    const int rc = table(t, RAD_U8, n, rows, t->shape[2], p, step, row);
+    if (rc == RAD_OK && *step) return RAD_E_STRIDE;      /* stored pieces are found by pointers only */
+    *row = (int)(HEPH_SEG % K == 0 ? heph_exp_bytes(K) : heph_dev_exp_bytes(K));
+    return rc;
+}
 int weights(const RadArgs* a, int first, bool up, HephMeta* m) {
     static const char* const kR4[HEPH_TABLES] = { "r4", "r4_1", "r4_2", "r4_3", "r4_4", "r4_5", "r4_6", "r4_7" };
     const int ring = (int)r4d_geti_or(a, "ring", 0);
+    const int64_t seg = up ? HEPH_SEG : r4d_geti_or(a, "seg", HEPH_SEG);
+    if (!heph_seg_ok(seg)) return RAD_E_INVAL;
     m->rcost = 12;      /* the best split of single launches: up a column of weights costs a row on it, down three */
     for (int t = 0; t < HEPH_TABLES; ++t) {
         const int at = heph_table_at(m->experts, t), n = heph_table_at(m->experts, t + 1) - at, r4 = (int)r4d_geti_or(a, kR4[t], 0);
@@ -43,7 +59,7 @@ int weights(const RadArgs* a, int first, bool up, HephMeta* m) {
         if (r4 != HEPH_RAW && ring != (up ? HEPH_UP_RING : HEPH_DOWN_RING)) return RAD_E_UNSUPPORTED;
         int wrow = 0, erow = 0;
         int rc = table(operand(a, first + 2 * t), RAD_U32, n, m->N, heph_row_words(m->K, r4), &m->w[t], &m->wstep[t], &wrow);
-        if (rc == RAD_OK) rc = table(operand(a, first + 2 * t + 1), RAD_U8, n, m->N, heph_exp_bytes(m->K), &m->e[t], &m->estep[t], &erow);
+        if (rc == RAD_OK) rc = exps_table(operand(a, first + 2 * t + 1), n, m->N, m->K, seg, &m->e[t], &m->estep[t], &erow);
         if (rc != RAD_OK) return rc;
         if (m->runs == 0 || m->r4[m->runs - 1] != r4) {
             if (m->runs == HEPH_RUNS) return RAD_E_UNSUPPORTED;
@@ -73,7 +89,7 @@ int launch_up(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < HEPH_UP_N) return R4D_NO(RAD_E_INVAL);
     HephMeta m{};
     int rc = geometry(a, HEPH_UP_SORTED, &m);
-    if (rc == RAD_OK && m.K != HEPH_UP_K) rc = RAD_E_SHAPE;
+    if (rc == RAD_OK && !heph_up_k_ok(m.K)) rc = RAD_E_SHAPE;
     if (rc == RAD_OK) rc = weights(a, HEPH_UP_W0, true, &m);
     if (rc != RAD_OK) return R4D_NO(rc);
     const bool decode = m.M <= HEPH_X_ROWS;
@@ -92,7 +108,7 @@ int launch_up(const RadArgs* a, RadStream s) {
     } else {
         if (!matrix(q8, RAD_F8E4M3, m.M, m.K, 16) || !matrix(as, RAD_F32, m.M, m.K / 32, 16)) return R4D_NO(RAD_E_SHAPE);
         m.ar = q8->stride[0]; m.asr = as->stride[0];
-        if (m.ar > 4096) return R4D_NO(RAD_E_STRIDE);
+        if (m.ar > 8192 || (uint64_t)m.M * (uint64_t)m.ar >= (1ULL << 32)) return R4D_NO(RAD_E_STRIDE);
         rc = heph_launch_prefill(true, (const uint8_t*)q8->data, (const float*)as->data, (const int32_t*)so->data, (const int32_t*)of->data, q->data, (float*)qs->data, m, s);
     }
     return rc == RAD_OK ? rc : R4D_NO(rc);
@@ -101,13 +117,13 @@ int launch_down(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < HEPH_DN_N) return R4D_NO(RAD_E_INVAL);
     HephMeta m{};
     int rc = geometry(a, HEPH_DN_SORTED, &m);
-    if (rc == RAD_OK && m.K != 2048 && m.K != 4096) rc = RAD_E_SHAPE;
+    if (rc == RAD_OK && !heph_down_k_ok(m.K)) rc = RAD_E_SHAPE;
     if (rc == RAD_OK) rc = weights(a, HEPH_DN_W0, false, &m);
     if (rc != RAD_OK) return R4D_NO(rc);
     const RadTensor *q = operand(a, HEPH_DN_A), *as = operand(a, HEPH_DN_AS), *so = operand(a, HEPH_DN_SORTED), *of = operand(a, HEPH_DN_OFFSET), *y = operand(a, HEPH_DN_Y);
     if (!vector_i32(so, m.T) || !vector_i32(of, m.experts + 1) || !matrix(q, RAD_F8E4M3, m.T, m.K, 16) || !matrix(as, RAD_F32, m.T, m.K / 32, 16) || !matrix(y, RAD_BF16, m.T, m.N, 16)) return R4D_NO(RAD_E_SHAPE);
     m.ar = q->stride[0]; m.asr = as->stride[0]; m.yr = y->stride[0];
-    if (m.ar > 4096) return R4D_NO(RAD_E_STRIDE);
+    if (m.ar > 8192 || (m.M > HEPH_X_ROWS && (uint64_t)m.T * (uint64_t)m.ar >= (1ULL << 32))) return R4D_NO(RAD_E_STRIDE);
     rc = m.M <= HEPH_X_ROWS ? heph_launch_down((const uint8_t*)q->data, (const float*)as->data, (const int32_t*)so->data, (const int32_t*)of->data, (uint16_t*)y->data, m, r4d_geti_or(a, "chain", 0) != 0, s)
                             : heph_launch_prefill(false, (const uint8_t*)q->data, (const float*)as->data, (const int32_t*)so->data, (const int32_t*)of->data, y->data, nullptr, m, s);
     return rc == RAD_OK ? rc : R4D_NO(rc);
@@ -165,6 +181,39 @@ int shape_down(const RadParam* p, int n, int i, RadOpdDesc* out) {
     return RAD_E_SHAPE;
 }
 
+/* ---- stored weights: as the file has them, but for the exponents of a piece narrower than their segment or straddling 2048-column segments */
+bool cut_exps(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel, const RadTensor* planes, int n_planes, int64_t* K, int64_t* col, int64_t* src_cols, int64_t* seg) {
+    if (operand < HEPH_DN_W0 || operand >= HEPH_DN_Y || (operand - HEPH_DN_W0) % 2 == 0 || !enc || !sel || !planes || n_planes != 1 || std::strcmp(enc->plane[sel[0]].role, "exps")) return false;
+    *K = rad_param_getdim(p, n_p, "K", 0); *col = rad_param_getdim(p, n_p, "col", 0);
+    *seg = rad_param_getdim(p, n_p, "seg", HEPH_SEG);   /* source record's segment; default e2s2048 */
+    if (*K <= 0 || !heph_down_k_ok(*K) || !heph_seg_ok(*seg) || planes[0].rank != 2 || planes[0].dtype != RAD_U8) return false;
+    *src_cols = heph_exp_src_cols_seg(planes[0].shape[1], *seg);
+    return *src_cols > *K && (*src_cols % *seg == 0 || heph_exp_bytes_seg(*src_cols, *seg) == planes[0].shape[1]) && (HEPH_SEG % *K == 0 || heph_dev_seg(*K) < HEPH_SEG);
+}
+int layout_down(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel, const RadTensor* planes, int n_planes, RadLayout* out) {
+    int64_t K, col, src_cols, seg;
+    if (!cut_exps(p, n_p, operand, enc, sel, planes, n_planes, &K, &col, &src_cols, &seg)) return RAD_E_UNSUPPORTED;      /* as it is */
+    if (col < 0 || col % K || col + K > src_cols || !out) return RAD_E_SHAPE;
+    const int64_t row_b = HEPH_SEG % K == 0 ? heph_exp_bytes(K) : heph_dev_exp_bytes(K);
+    *out = RadLayout{};
+    out->tag = HEPH_SEG % K == 0 ? "heph.exps.piece" : "heph.exps.subseg";
+    out->dtype = RAD_U8; out->rank = 2; out->align = 256;
+    out->shape[0] = planes[0].shape[0]; out->shape[1] = row_b; out->bytes = out->shape[0] * out->shape[1];
+    return RAD_OK;
+}
+int relayout_down(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel, const RadTensor* planes, int n_planes, void* dst, int64_t dst_bytes) {
+    int64_t K, col, src_cols, seg;
+    if (!cut_exps(p, n_p, operand, enc, sel, planes, n_planes, &K, &col, &src_cols, &seg)) return RAD_E_UNSUPPORTED;
+    if (col < 0 || col % K || col + K > src_cols) return RAD_E_SHAPE;
+    const int64_t row_b = HEPH_SEG % K == 0 ? heph_exp_bytes(K) : heph_dev_exp_bytes(K);
+    if (!dst || !planes[0].data || dst_bytes < planes[0].shape[0] * row_b) return RAD_E_INVAL;
+    /* Device layout is always e2s2048 (or dev sub-seg); any source seg converts here. */
+    const int rc = HEPH_SEG % K == 0
+                       ? heph_exps_slice_seg(planes[0].shape[0], src_cols, seg, col, K, (const uint8_t*)planes[0].data, (uint8_t*)dst)
+                       : heph_exps_subseg_slice_seg(planes[0].shape[0], src_cols, seg, col, K, (const uint8_t*)planes[0].data, (uint8_t*)dst);
+    return rc ? RAD_E_SHAPE : RAD_OK;
+}
+
 /* ---- tables */
 #define COMMON { "M", RAD_P_INT, RAD_REQUIRED }, { "N", RAD_P_INT, RAD_REQUIRED }, { "K", RAD_P_INT, RAD_REQUIRED }, { "n_expert", RAD_P_INT, RAD_REQUIRED }, { "top_k", RAD_P_INT, RAD_REQUIRED }, \
                { "ring", RAD_P_INT, RAD_REQUIRED }, { "r4", RAD_P_INT, RAD_REQUIRED }, { "r4_1", RAD_P_INT, RAD_REQUIRED }, { "r4_2", RAD_P_INT, RAD_REQUIRED }, { "r4_3", RAD_P_INT, RAD_REQUIRED }, \
@@ -172,7 +221,7 @@ int shape_down(const RadParam* p, int n, int i, RadOpdDesc* out) {
 #define TABLE(t) { "labels" t, RAD_OPD_WTAB, 0 }, { "exps" t, RAD_OPD_WTAB, 0 }
 #define WEIGHTS TABLE(""), TABLE(".1"), TABLE(".2"), TABLE(".3"), TABLE(".4"), TABLE(".5"), TABLE(".6"), TABLE(".7")
 const RadParamSpec pUp[] = { COMMON, { "limit", RAD_P_F64, RAD_REQUIRED }, { "round", RAD_P_INT, RAD_OPTIONAL } };
-const RadParamSpec pDown[] = { COMMON };
+const RadParamSpec pDown[] = { COMMON, { "col", RAD_P_INT, RAD_OPTIONAL }, { "seg", RAD_P_INT, RAD_OPTIONAL } };
 const RadOperandSpec oUp[] = { { "x", RAD_OPD_IN, 1 }, { "a", RAD_OPD_IN, 1 }, { "a_scale", RAD_OPD_IN, 1 }, { "sorted", RAD_OPD_IN, 0 }, { "offset", RAD_OPD_IN, 0 }, WEIGHTS, { "q", RAD_OPD_OUT, 0 }, { "scale", RAD_OPD_OUT, 0 } };
 const RadOperandSpec oDown[] = { { "a", RAD_OPD_IN, 0 }, { "a_scale", RAD_OPD_IN, 0 }, { "sorted", RAD_OPD_IN, 0 }, { "offset", RAD_OPD_IN, 0 }, WEIGHTS, { "y", RAD_OPD_OUT, 0 } };
 #define ROW(a) (a), (int)(sizeof(a) / sizeof((a)[0]))
@@ -182,20 +231,20 @@ const RadOpSchema kSchemas[] = {
     { HEPH_OP_DOWN, ROW(pDown), ROW(oDown), "routed expert GEMM on trellis-coded MXFP4 weights (heph record), activations in sorted order, bf16 out; a rate a table" },
 };
 #define GEO(...) RAD_CGE("M", 1), RAD_CGE("N", 128), RAD_CDIV("N", 128), RAD_CGE("n_expert", HEPH_TABLES), RAD_CLE("n_expert", 512), RAD_CGE("top_k", 1), RAD_CLE("top_k", 32), RAD_CGE("r4", 8), RAD_CLE("r4", 16), __VA_ARGS__
-const RadConstraint cUp[] = { GEO(RAD_CEQ("K", HEPH_UP_K)) };
-const RadConstraint cDown[] = { GEO(RAD_CGE("K", 2048), RAD_CLE("K", 4096), RAD_CDIV("K", 2048)) };
+const RadConstraint cUp[] = { GEO(RAD_CIN("K", HEPH_UP_KS)) };
+const RadConstraint cDown[] = { GEO(RAD_CIN("K", HEPH_DOWN_K)) };
 const RadKernelInfo kKernels[] = {
     { "heph_up_relu2_fp8", HEPH_OP_UP, "moe", "up to 64 rows: weights decoded in registers, chained; above: radiance's staged WMMA GEMM with the decode on the way into LDS, a launch a run of one rate",
-      "K 768, N % 128 == 0, rings of 4 rows; the rates of HEPH_UP_SETS", "MXFP4 as trellis labels, bf16 (to 64 rows) or E4M3 in, E4M3 out", RAD_DOMAIN_DEVICE, 50, ROW(cUp), nullptr, 0, nullptr, nullptr, nullptr, launch_up, nullptr, nullptr,
+      "K 768 or 1536, N % 128 == 0, rings of 4 rows; the rates of HEPH_UP_SETS", "MXFP4 as trellis labels, bf16 (to 64 rows) or E4M3 in, E4M3 out", RAD_DOMAIN_DEVICE, 50, ROW(cUp), nullptr, 0, nullptr, nullptr, nullptr, launch_up, nullptr, nullptr,
       nullptr, shape_up, nullptr, nullptr, 0 },
     { "heph_down", HEPH_OP_DOWN, "moe", "up to 64 rows: weights decoded in registers, chained; above: radiance's staged WMMA GEMM with the decode on the way into LDS, a launch a run of one rate",
-      "K 2048 or 4096, N % 128 == 0, rings of 2 rows; the rates of HEPH_DOWN_SETS", "MXFP4 as trellis labels, E4M3 in, bf16 out", RAD_DOMAIN_DEVICE, 50, ROW(cDown), nullptr, 0, nullptr, nullptr, nullptr, launch_down, nullptr, nullptr,
-      nullptr, shape_down, nullptr, nullptr, 0 },
+      "K 896, 1024, 1792, 2048, 3584, 4096 or 7168, N % 128 == 0, rings of 2 rows; the rates of HEPH_DOWN_SETS", "MXFP4 as trellis labels, E4M3 in, bf16 out", RAD_DOMAIN_DEVICE, 50, ROW(cDown), nullptr, 0, nullptr, nullptr, nullptr, launch_down, nullptr, layout_down,
+      relayout_down, shape_down, nullptr, nullptr, 0 },
 };
 #ifndef HEPH_BUILD_TARGET
 #define HEPH_BUILD_TARGET "host"
 #endif
-const RadPluginInfo kInfo = { RAD_PLUGIN_KERNEL, "libr4d_heph", "0.1.0-draft1", "RDNA4 routed expert GEMMs on trellis-coded MXFP4 weights (heph record, draft 1)", HEPH_BUILD_TARGET };
+const RadPluginInfo kInfo = { RAD_PLUGIN_KERNEL, "libr4d_heph", "0.1.0", "RDNA4 (gfx1201) routed expert GEMMs on trellis-coded MXFP4 weights (record heph.d1)", HEPH_BUILD_TARGET };
 }  // namespace
 
 extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }

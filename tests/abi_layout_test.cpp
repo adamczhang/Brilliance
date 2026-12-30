@@ -10,7 +10,7 @@
  *
  * Checked: a C translation unit (abi_c_test.c, strict C11) lays every struct out as C++ does; every
  * struct's listed fields account for its size, so the list in rad_abi_layout_rows.h is complete; and
- * the layout agrees with the table below, taken at RAD_ABI_VERSION 38 and RAD_FORMAT_VER 2. Under
+ * the layout agrees with the table below, taken at RAD_ABI_VERSION 54 and RAD_FORMAT_VER 2. Under
  * those versions a listed field may not move or change size, an ABI struct may only grow by fields
  * past its old end, and an on-disk struct may not change at all. The table is a snapshot of the
  * headers: nothing else states the layout. When it disagrees the test prints the live table.
@@ -21,6 +21,7 @@
 #include "rad_builder.h"
 #include "rad_device.h"
 #include "rad_encoding.h"
+#include "rad_expert_split.h"
 #include "rad_format.h"
 #include "rad_philox.h"
 #include "rad_planes.h"
@@ -62,8 +63,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 53 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 53, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 54 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 54, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -84,8 +85,8 @@ void print_table(const std::vector<Row>& rows) {
 
 #if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
 TEST(the_windows_loader_requires_the_current_abi_fingerprint) {
-    CHECK_EQ(RAD_ABI_VERSION, 53u);
-    CHECK_EQ(rad_abi_layout(), 0x5488a4a0ed44592aull);
+    CHECK_EQ(RAD_ABI_VERSION, 54u);
+    CHECK_EQ(rad_abi_layout(), 0xf1388a94613a4442ull);
     CHECK_EQ(rad_plugin_abi_layout(), rad_abi_layout());
     CHECK(!rad::plugin_abi_layout_matches(0xf522516bd1b5d30bull));
     CHECK(!rad::plugin_abi_layout_matches(0x9590ed9d8b3fea05ull));
@@ -95,11 +96,13 @@ TEST(the_windows_loader_requires_the_current_abi_fingerprint) {
     CHECK(!rad::plugin_abi_layout_matches(0x9a22f6fcbbdfb824ull));  /* ABI 51 (Radiance 2.10.1) */
     CHECK(!rad::plugin_abi_layout_matches(0x93378f09242847a1ull));  /* ABI 52 (Radiance 2.11.0) */
     CHECK(!rad::plugin_abi_layout_matches(0x22b3adddab06a1cfull));  /* ABI 52 (Radiance 2.12.1) */
+    CHECK(!rad::plugin_abi_layout_matches(0x5488a4a0ed44592aull));  /* ABI 53 (Radiance 2.13.0) */
+    CHECK(!rad::plugin_abi_layout_matches(0xed75eaf9bb5fc7f8ull));  /* stock Radiance ABI 54 */
 }
 
 TEST(the_windows_sdk_descriptor_is_bounded_and_identical_in_c_and_cpp) {
-    const uint8_t expected[] = { 'B','R','L','1', 28,0,0,0, 2,0,0,0, 53,0,0,0,
-                                 216,0,0,0, 240,0,0,0, 64,2,0,0 };
+    const uint8_t expected[] = { 'B','R','L','1', 28,0,0,0, 2,0,0,0, 54,0,0,0,
+                                 232,0,0,0, 0,1,0,0, 64,2,0,0 };
     for (auto query : { brl_plugin_sdk_v1, brl_write_plugin_sdk_v1 }) {
         uint8_t bytes[30];
         std::memset(bytes, 0xab, sizeof bytes);
@@ -146,6 +149,8 @@ TEST(the_first_bad_export_stops_the_windows_abi_check) {
     check(AbiFailure::missing_version, 1, 0, "rad_plugin_abi_version");
     check(AbiFailure::version, 1, 1);
     baseline = 53;
+    check(AbiFailure::version, 1, 1);
+    baseline = RAD_ABI_VERSION;
     check(AbiFailure::missing_sdk, 2, 1, "brl_plugin_sdk_v1");
     corrupt = 0;
     for (uint32_t bad : { 0u, 12u, 29u, UINT32_MAX }) {
@@ -320,7 +325,9 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
     CHECK_EQ(offsetof(RadBuildCtx, expert_split), (size_t)208);
     CHECK_EQ(offsetof(RadBuildCtx, dspark_walk), (size_t)216);
     CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)224);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)240);
+    CHECK_EQ(offsetof(RadBuildCtx, gen_max_frames), (size_t)240);   /* ABI 54 */
+    CHECK_EQ(offsetof(RadBuildCtx, gen_max_steps), (size_t)248);    /* ABI 54 */
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)256);
 }
 
 /* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape;
@@ -332,7 +339,9 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, step_rows), (size_t)192);   /* after ABI 50 */
     CHECK_EQ(offsetof(RadArchProbe, slice_layers_ok), (size_t)200);      /* Brilliance */
     CHECK_EQ(offsetof(RadArchProbe, control_vector_glp), (size_t)208);   /* after ABI 52 */
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)216);
+    CHECK_EQ(offsetof(RadArchProbe, gen_max_frames), (size_t)216);       /* ABI 54 */
+    CHECK_EQ(offsetof(RadArchProbe, gen_max_steps), (size_t)224);        /* ABI 54 */
+    CHECK_EQ(sizeof(RadArchProbe), (size_t)232);
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
 }
@@ -342,18 +351,18 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
  * upstream's fields, including ABI 49's image-filter fields. The build context's slice set uses the
  * tail padding behind dspark_walk (kv_host_tokens is 8-aligned at 224; 2.6.0's trunk_shard and
  * attn_shard follow it), and the batch's tail mirror and layer range past ABI 46's mm_aux -- all
- * read at these offsets by a plugin built against these headers, and none moves an upstream
- * field. */
+ * read at these offsets by a plugin built against these headers. Later upstream fields follow
+ * the Brilliance extensions. */
 TEST(the_slice_layer_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, ar_slots_bounded), (size_t)184);
     CHECK_EQ(offsetof(RadArchProbe, gen_filter), (size_t)188);
     CHECK_EQ(offsetof(RadArchProbe, slice_layers_ok), (size_t)200);
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)216);
+    CHECK_EQ(sizeof(RadArchProbe), (size_t)232);
     CHECK_EQ(offsetof(RadBuildCtx, dspark_walk), (size_t)216);
     CHECK_EQ(offsetof(RadBuildCtx, layer_slices), (size_t)220);
     CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)224);
     CHECK_EQ(offsetof(RadBuildCtx, trunk_shard), (size_t)232);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)240);
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)256);
     CHECK_EQ(offsetof(RadBatch, vl_mask), (size_t)496);
     CHECK_EQ(offsetof(RadBatch, n_mm_aux), (size_t)504);
     CHECK_EQ(offsetof(RadBatch, mm_aux), (size_t)512);
@@ -429,6 +438,19 @@ TEST(kv_stream_covered_is_appended_past_the_abi50_end) {
     CHECK_EQ(sizeof(RadKVStream), (size_t)80);
 }
 
+/* The CPU tail's expert format and the sort's inverse sit past RadCpuTail's old 104-byte end. The
+ * struct is in rad_abi_layout_rows.h, so the fingerprint moved with them and a plugin that passes
+ * the shorter struct is refused instead of read past its end. */
+TEST(the_cpu_tails_format_fields_are_appended_and_in_the_fingerprint) {
+    CHECK_EQ(offsetof(RadCpuTail, as), (size_t)100);
+    CHECK_EQ(offsetof(RadCpuTail, format), (size_t)104);
+    CHECK_EQ(offsetof(RadCpuTail, inv), (size_t)108);
+    CHECK_EQ(sizeof(RadCpuTail), (size_t)112);
+    int listed = 0;
+    for (const Row& r : cpp_rows()) listed += r.type == "RadCpuTail" && !r.field.empty();
+    CHECK_EQ(listed, 17);
+}
+
 /* What sharding a model's replicated trunk trades, and what it answers with: the plugin's shard
  * fields take the probe's bytes past its old 128 (so a plugin built without them leaves the
  * engine's zeroed probe saying it declares no shard), the build context's flag for the engine's
@@ -450,20 +472,78 @@ TEST(the_trunk_shard_trade_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadDeviceProps, mem_bw_bytes_per_s), (size_t)216);
 }
 
+TEST(abi_inline_helpers_guard_edge_cases) {
+    /* rad_args_geti / rad_args_gets handle null parameter table and null keys safely. */
+    RadArgs null_args{};
+    null_args.p = nullptr;
+    null_args.n_p = 3;
+    long long iv = 99;
+    CHECK_EQ(rad_args_geti(&null_args, "M", &iv), 0);
+    CHECK_EQ(iv, 99LL);
+    CHECK(rad_args_gets(&null_args, "dtype") == nullptr);
+
+    RadParam ps[2] = {};
+    ps[0].key = nullptr;
+    ps[0].kind = RAD_P_INT;
+    ps[0].ival = 7;
+    ps[1].key = "ok";
+    ps[1].kind = RAD_P_STR;
+    ps[1].sval = "bf16";
+    RadArgs a{};
+    a.p = ps;
+    a.n_p = 2;
+    CHECK_EQ(rad_args_geti(&a, "ok", &iv), 0);
+    CHECK(rad_args_gets(&a, "ok") != nullptr);
+    CHECK_EQ(std::string(rad_args_gets(&a, "ok")), std::string("bf16"));
+    CHECK(rad_args_gets(&a, nullptr) == nullptr);
+
+    /* rad_dtype_bytes / rad_tensor_numel / rad_tensor_is_contiguous guard overflow and rank. */
+    CHECK_EQ(rad_dtype_bytes(RAD_F32, 0), (int64_t)0);
+    CHECK_EQ(rad_dtype_bytes(RAD_F32, -4), (int64_t)0);
+    CHECK_EQ(rad_dtype_bytes(RAD_F32, INT64_MAX / 4), (int64_t)0);
+
+    RadTensor bad_rank{};
+    bad_rank.rank = RAD_MAX_RANK + 1;
+    CHECK_EQ(rad_tensor_numel(&bad_rank), (int64_t)0);
+    CHECK_EQ(rad_tensor_is_contiguous(&bad_rank), 0);
+
+    RadTensor ovf{};
+    ovf.rank = 2;
+    ovf.shape[0] = (int64_t)1 << 40;
+    ovf.shape[1] = (int64_t)1 << 40;
+    ovf.stride[0] = ovf.shape[1];
+    ovf.stride[1] = 1;
+    CHECK_EQ(rad_tensor_numel(&ovf), (int64_t)0);
+    CHECK_EQ(rad_tensor_is_contiguous(&ovf), 0);
+
+    /* rad_expert_split rejects trailing commas, leading spaces, ERANGE, and sum overflow. */
+    int64_t n = 0, base = 0;
+    bool given = false;
+    CHECK(!rad_expert_split(16, 2, 0, 2, "8,8,", &n, &base, &given));
+    CHECK(!rad_expert_split(16, 2, 0, 2, " 8,8", &n, &base, &given));
+    CHECK(!rad_expert_split(16, 2, 0, 2, "99999999999999999999,8", &n, &base, &given));
+    CHECK(!rad_expert_split(16, 2, 0, 2, "4611686018427387904,4611686018427387904",
+                            &n, &base, &given));
+    CHECK(rad_expert_split(16, 2, 1, 2, "10,6", &n, &base, &given));
+    CHECK(given);
+    CHECK_EQ(n, (int64_t)6);
+    CHECK_EQ(base, (int64_t)10);
+}
+
 RAD_TEST_MAIN()
 
 /* Brilliance (draft-042b, --draft-hybrid-max): the head's depth reaches a plugin as the model
- * metadata key RAD_META_DRAFT_HEAD_SPEC. RadBuildCtx keeps its 240 bytes and its rows.
+ * metadata key RAD_META_DRAFT_HEAD_SPEC. RadBuildCtx keeps its ABI 54 layout.
  * A plugin that ignores the key declares max_spec. */
 TEST(the_draft_head_spec_key_leaves_the_build_ctx_layout_alone) {
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)240);
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)256);
     CHECK_EQ(offsetof(RadBuildCtx, attn_shard), (size_t)236);
     size_t rows = 0;
     for (const Row& r : cpp_rows()) {
         if (r.type != "RadBuildCtx") continue;
         ++rows;
         CHECK(r.field.find("head_spec") == std::string::npos);
-        if (r.field.empty()) CHECK_EQ(r.size, (size_t)240);
+        if (r.field.empty()) CHECK_EQ(r.size, (size_t)256);
     }
     CHECK(rows > 1);
     CHECK_EQ(std::string(RAD_META_DRAFT_HEAD_SPEC), std::string("brilliance.draft_head_spec"));

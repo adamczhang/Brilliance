@@ -1,3 +1,4 @@
+// Modified for Brilliance on Windows (LLP64: `long` is int64_t).
 /* SPDX-License-Identifier: Apache-2.0
  * SPDX-FileCopyrightText: Copyright 2026 Hero422 */
 /* heph_code.h -- the codes of the HEPH weight record (heph_record.h). Header-only C; the kernels compile the same table (C++: constexpr).
@@ -153,7 +154,7 @@ static inline int heph_code_parse(const char* s, HephCode* c) {
             for (op = 0; op < HEPH_OPS; ++op) { n = (int)strlen(heph_op_name(op)); if (!strncmp(q, heph_op_name(op), n) && q[n] == '.') break; }
             if (op == HEPH_OPS) return -1;
             p->g[p->ng][0] = (uint8_t)op;
-            for (i = 0, q = strchr(q, '.'); i < heph_op_args(op); ++i) { long v; if (!q) return -1; v = strtol(q + 1, 0, 10); if (v < 0 || v >= ns) return -1; p->g[p->ng][1 + i] = (uint8_t)v; q = strchr(q + 1, '.'); }
+            for (i = 0, q = strchr(q, '.'); i < heph_op_args(op); ++i) { int64_t v; if (!q) return -1; v = strtol(q + 1, 0, 10); if (v < 0 || v >= ns) return -1; p->g[p->ng][1 + i] = (uint8_t)v; q = strchr(q + 1, '.'); }
             ++p->ng; ++ns;
         }
         for (i = 0; i < 4; ++i) { if (o[i] < 0 || o[i] >= ns) return -1; p->o[i] = (uint8_t)o[i]; }

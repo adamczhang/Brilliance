@@ -107,6 +107,9 @@ TEST(exports_match_abi_and_plugin_info) {
 TEST(kfd_topology_line_parser_handles_cpu_gfx12_and_non_gfx12) {
     namespace fs = std::filesystem;
 
+#if defined(_WIN32)
+    CHECK(radtest::program().find_first_of("/\\:") == std::string::npos);
+#endif
     /* Missing directory stays loaded (host tools and build checks). */
     CHECK_EQ(r4d_bailing_check_kfd_topology(radtest::tmp_path("no-such-kfd-dir").c_str()), RAD_OK);
 

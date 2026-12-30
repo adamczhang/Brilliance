@@ -41,6 +41,8 @@ int r4d_rad_muse_attn_paged_gqa16_bf16(const RadArgs*, RadStream) { return RAD_E
 int r4d_rad_muse_attn_paged_gqa16_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_attn_paged_gqa8_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_attn_paged_gqa8_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_attn_paged_gqa4_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_attn_paged_gqa4_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 
 int r4d_rad_muse_logit_softcap(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_logits_gemm_softcap(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }

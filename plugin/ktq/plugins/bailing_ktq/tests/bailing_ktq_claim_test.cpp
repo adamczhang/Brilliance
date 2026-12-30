@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* bailing_ktq_claim_test.cpp -- verify ABI 52 claim exports and probe() for bailing_ktq.so via dlopen. */
+/* bailing_ktq_claim_test.cpp -- verify ABI 53 claim exports and probe() for bailing_ktq.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <string>
 
@@ -40,6 +41,7 @@ void check_probe(void* h) {
     check(probe_fn(&base, &p_text) == RAD_OK && p_text.shape_probe_ok == 1 &&
           p_text.control_vector_ok == 1 && p_text.chain_pays == RAD_CHAIN_ALWAYS &&
           p_text.ckpt_snap_ok == 1 && p_text.state_f16_ok == 1 &&
+          p_text.ar_slots_bounded == 1 &&
           p_text.kv_stream_ok == 0 && p_text.draft_depth == 0 && p_text.draft_depth_fixed == 0 &&
           p_text.enc_merge == 0,
           "rad_arch_probe text-only fields");
@@ -53,6 +55,7 @@ void check_probe(void* h) {
     RadArchProbe p_mtp{};
     check(probe_fn(&mtp, &p_mtp) == RAD_OK && p_mtp.shape_probe_ok == 1 &&
           p_mtp.control_vector_ok == 1 && p_mtp.chain_pays == RAD_CHAIN_ALWAYS &&
+          p_mtp.ar_slots_bounded == 1 &&
           p_mtp.kv_stream_ok == 0 && p_mtp.draft_depth == 3 && p_mtp.draft_depth_fixed == 0 &&
           p_mtp.enc_merge == 0,
           "rad_arch_probe MTP fields");
@@ -67,6 +70,7 @@ void check_probe(void* h) {
     RadArchProbe p_vl{};
     check(probe_fn(&vl, &p_vl) == RAD_OK && p_vl.shape_probe_ok == 1 &&
           p_vl.control_vector_ok == 1 && p_vl.chain_pays == RAD_CHAIN_ALWAYS &&
+          p_vl.ar_slots_bounded == 1 &&
           p_vl.kv_stream_ok == 0 && p_vl.draft_depth == 3 && p_vl.draft_depth_fixed == 0 &&
           p_vl.enc_merge == 4,
           "rad_arch_probe VL+MTP fields");
@@ -102,6 +106,21 @@ void claims(const std::string& so, const char* want_id, const char* want_quant) 
     check(dlsym(h, "rad_plugin_info") != nullptr, "rad_plugin_info");
     check(dlsym(h, "rad_arch_declare") != nullptr, "rad_arch_declare");
     check(dlsym(h, "rad_arch_step") != nullptr, "rad_arch_step");
+    const auto opt_cnt = reinterpret_cast<int (*)()>(dlsym(h, "rad_plugin_option_count"));
+    const auto opt_at =
+        reinterpret_cast<const RadOptionSpec* (*)(int)>(dlsym(h, "rad_plugin_option_at"));
+    check(opt_cnt != nullptr && opt_at != nullptr, "rad_plugin_option_{count,at} present");
+    if (opt_cnt && opt_at) {
+        const int nopt = opt_cnt();
+        check(nopt == 1, "rad_plugin_option_count == 1");
+        const RadOptionSpec* os = opt_at(0);
+        check(os != nullptr && os->key && std::strcmp(os->key, "int8-verify") == 0 &&
+              os->type == RAD_OPT_ENUM && os->deflt && std::strcmp(os->deflt, "auto") == 0 &&
+              os->n_values == 3 && os->help != nullptr,
+              "int8-verify option spec valid (enum auto|on|off)");
+        check(opt_at(-1) == nullptr && opt_at(nopt) == nullptr,
+              "rad_plugin_option_at out-of-range == nullptr");
+    }
     check_probe(h);
     dlclose(h);
 }

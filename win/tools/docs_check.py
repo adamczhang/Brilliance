@@ -9,6 +9,8 @@ repository's README.md. For each one this checks:
 
   - every relative Markdown link resolves to a file in the repository, and its #anchor to a
     heading of the target;
+  - shared guides use relative links where they work in every edition, or give the local
+    package path alongside a labelled online link when layouts or edition contents differ;
   - every backticked package path (bin/, profiles/, tools/, libexec/, share/, the root files)
     names something the package carries, and every backticked source path (win/..., docs/...)
     exists;
@@ -17,10 +19,11 @@ repository's README.md. For each one this checks:
   - no internal material: PLAN.md, spec.md, artifacts/, win/investigations/, the ledger,
     UPSTREAM-UPDATE.md, the build machine's name, run or stage keys;
   - that every document package.ps1 copies is in this list, so a new one is not missed;
-  - that every known-issue row in SUPPORT.md has an Owner, a link to evidence, a recognized
+  - that every known-issue row in TROUBLESHOOTING.md has an Owner, a link to evidence, a recognized
     Status and a Next check;
   - that REFERENCE.md lists every setting the code reads (environment variables, YAML keys, the
-    command-line flags of radiance, rad-convert and rad-export, the Windows scripts' parameters, a
+    command-line flags of radiance, rad-convert and rad-export, the Python launcher's switches,
+    the Windows scripts' parameters, a
     profile's marked comment lines) and nothing the code no longer reads, each with a `file:line`
     that names it (settings_in_code, reference_findings). --fix-reference-lines rewrites the cited
     lines that have moved.
@@ -28,13 +31,14 @@ repository's README.md. For each one this checks:
     KTQ and NemoSand notices cover the DLLs named in the package manifest;
   - with --release (release step 2): no `<!-- FILL -->` placeholder is left, and the release version
     (BRILLIANCE_VERSION in win/cmake/RadWindows.cmake) is a ship date, YYYY.MM.DD after 0.4.6, that
-    README's first "What's new in" heading, README's Status line and PREVIEW's title all name
+    HISTORY's first "What's new in" heading, README's Status line and PREVIEW's title all name
     (win/tools/set-version.py --check makes the same check).
 
 Errors exit 1; warnings are printed and exit 0. Reads files only: no GPU, no network. Lowers its
 own priority to below normal on Windows. Standard library only.
 """
 import argparse
+import ast
 import functools
 import importlib.util
 import os
@@ -46,12 +50,14 @@ BS = chr(92)
 # (path in the repository, path in the package or None for the repository only, links checked)
 RELEASE_DOCS = [
     ("README.md", None),
+    ("HISTORY.md", None),
+    ("LICENSING.md", None),
     ("win/app/README.txt", "README.txt"),
     ("REFERENCE.md", "docs/REFERENCE.md"),
     ("win/PREVIEW.md", "docs/PREVIEW.md"),
-    ("win/MEMORY.md", "docs/MEMORY.md"),
+    ("win/PERFORMANCE.md", "docs/PERFORMANCE.md"),
     ("win/SUPPORT.md", "docs/SUPPORT.md"),
-    ("win/SUPPORT-UPLOADS.md", "docs/SUPPORT-UPLOADS.md"),
+    ("win/TROUBLESHOOTING.md", "docs/TROUBLESHOOTING.md"),
     ("win/SERVICE.md", "docs/SERVICE.md"),
     ("win/DASHBOARD.md", "docs/DASHBOARD.md"),
     ("win/AGENT-INSTRUCTIONS.md", "docs/AGENT-INSTRUCTIONS.md"),
@@ -59,15 +65,12 @@ RELEASE_DOCS = [
     ("win/rdna4/VALIDATE-GFX1200.md", "docs/VALIDATE-GFX1200.md"),   # the 0.4.5 name: points at VALIDATE-RDNA4.md
     ("win/SERVER.md", "docs/SERVER.md"),
     ("win/TERMS-OF-USE.md", "docs/TERMS-OF-USE.md"),
-    ("docs/GGUF-CODER.md", "docs/GGUF-CODER.md"),
     ("docs/NEMOCHONK.md", "docs/NEMOCHONK.md"),
     ("docs/LOOP.md", "docs/LOOP.md"),
     ("docs/HC-CASCADE.md", "docs/HC-CASCADE.md"),
-    ("docs/DEEPSEEK-COMPUTER-USE.md", "docs/DEEPSEEK-COMPUTER-USE.md"),
     ("win/model-licenses/index.md", "share/doc/radiance/model-licenses/index.md"),
     ("win/tools/stacks/README.md", "tools/STACKS.md"),
     ("win/licenses/THIRD-PARTY.md", "share/doc/radiance/third_party/THIRD-PARTY.md"),
-    ("win/licenses/gguf-on-radiance.THIRD_PARTY.md", "share/doc/radiance/third_party/gguf-on-radiance.THIRD_PARTY.md"),
     ("win/profiles/DeepSeek-1214-NOTICE.txt", "profiles/DeepSeek-1214-NOTICE.txt"),
     ("NOTICE", "share/doc/radiance/NOTICE"),
 ]
@@ -83,11 +86,8 @@ PROFILE_DIR = "win/profiles"          # shipped as profiles/; their comments are
 PACKAGE_FILES = {
     "serve.ps1": "win/serve.ps1",
     "Brilliance Desktop.exe": None,
+    "Updater.exe": None,
     "Brilliance Server.cmd": "win/app/Brilliance Server.cmd",
-    "tools/gguf-coder/q4g_stub.dll": None,
-    **{"tools/gguf-coder/" + name: "plugin/gguf-on-radiance/tools/" + name for name in
-       ("pack_windows.py", "gguflib.py", "skeleton.py", "tokenizer.py", "vision.py", "drafter.py",
-        "check_pack.py")},
     "tools/dashboard.ps1": "win/dashboard.ps1",
     **{pkg: source for source, pkg in RELEASE_DOCS if pkg},
     "MANIFEST.json": None,
@@ -101,16 +101,20 @@ PACKAGE_FILES = {
     # and its 0.4.5 name, which runs it with the same arguments.
     "tools/validate-rdna4.ps1": "win/rdna4/validate-rdna4.ps1",
     "tools/validate-gfx1200.ps1": "win/rdna4/validate-gfx1200.ps1",
-    "tools/goose/LICENSE.txt": None,
-    "tools/goose/goose-acp.exe": None,
-    "tools/goose/goose.exe": None,  # legacy updater compatibility stub
-    "tools/goose": None,
+    "tools/upi/LICENSE.txt": None,
+    "tools/upi/upi.exe": None,
+    "tools/upi": None,
+    "libexec": None,
+    "libexec/brilliance/verified-models.json": "win/libexec/verified-models.json",
     "dashboard": "win/dashboard",
+    "engine": "win/engine",
+    "engine/manage.py": "win/engine/manage.py",
+    "runtime": None,
     "runtime/python": None,
     "runtime/python/python.exe": None,
+    "runtime/python/LICENSE.txt": None,
     "runtime/brt": None,
     "runtime/brt/radiance.exe": None,
-    "libexec/brilliance/activation.ps1": "win/libexec/activation.ps1",
     "libexec/brilliance/native-local.yaml": "win/libexec/native-local.yaml",
     "libexec/brilliance/package.tsv": "win/cmake/package.tsv",
     "libexec/brilliance/support-v1.json": "win/support/contract/v1/policy.json",
@@ -121,6 +125,7 @@ PACKAGE_FILES = {
     "libexec/brilliance/recommended.json": None,
     "libexec/brilliance/resolve-stacks.py": "win/tools/stacks/resolve-stacks.py",
     "libexec/brilliance/tekken_to_hf.py": "tools/tekken_to_hf.py",
+    "share": None,
     "share/doc/radiance": None,
     "share/doc/radiance/LICENSE": "LICENSE",
     "share/doc/radiance/third_party": "win/licenses",
@@ -128,7 +133,7 @@ PACKAGE_FILES = {
     "share/radiance": None,
     "share/radiance/chat-templates/mistrallarge5.jinja": "deploy/chat-templates/mistrallarge5.jinja",
     "share/radiance/recipes": None,
-    "share/radiance-q4g": None,
+    "share/radiance-ktq": None,
     "share/radiance-looper": None,
     # ERNIE-5.5's plugin home (plugin/ernie55): libr4d_ernie55, from the build.
     "share/radiance-ernie55": None,
@@ -182,13 +187,16 @@ README_ALLOWED_LINKS = {"RADIANCE-README.md", "LICENSE", "NOTICE", "docs/", "doc
                         "win/setup.ps1", "win/ffmpeg/", "win/licenses/", "docs/img/banner.png"}
 
 LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)\)")
+SOURCE_LINK = "https://github.com/adamczhang/Brilliance/blob/main/"
 TICK_RE = re.compile(r"`([^`\n]+)`")
 VAR_RE = re.compile(r"\bBRILLIANCE_[A-Z0-9_]+\b")
 # A profile name may hold a dot (ltx-2.5-1card) but not end in one: "serve.ps1 x." ends a sentence.
-PROFILE_RE = re.compile(r'(?:serve\.ps1|Brilliance Server\.cmd")\s+((?:experimental/)?[a-z0-9](?:[a-z0-9-]|\.(?=[a-z0-9]))*)'
+PROFILE_RE = re.compile(r'(?:serve\.(?:ps1|cmd)|Brilliance Server\.cmd"|manage\.py (?:serve|pipeline))\s+(?:-Profile\s+)?'
+                        r'((?:experimental/)?[a-z0-9](?:[a-z0-9-]|\.(?=[a-z0-9]))*)'
                         r"|profiles[/\x5c]([a-z0-9][a-z0-9.-]*)\.yaml")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-KNOWN_ISSUES_DOC = "win/SUPPORT.md"
+MODELS_DOC = "win/SUPPORT.md"
+KNOWN_ISSUES_DOC = "win/TROUBLESHOOTING.md"
 KNOWN_ISSUE_COLUMNS = ["Issue or limit", "Owner", "Evidence", "Status", "Next check"]
 KNOWN_ISSUE_STATUSES = {"open", "preview", "not supported", "explained"}
 TABLE_PIPE_RE = re.compile(r"(?<!\\)\|")
@@ -250,11 +258,29 @@ def norm(p):
     return p.replace(BS, "/")
 
 
-def check_link(root, doc, n, target, rep):
-    if re.match(r"^[a-z]+:", target) or target.startswith("mailto:"):
-        return
-    path, _, frag = target.partition("#")
+@functools.lru_cache(maxsize=4)
+def guide_editions(root):
+    """Use the same exclusions as package_audit.check_docs. Full carries every guide."""
+    spec = importlib.util.spec_from_file_location("components", os.path.join(root, "win/engine/components.py"))
+    policy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(policy)
+    exclusions = {"Server": policy.SERVER_EXCLUDE, "Desktop": policy.PRODUCT_DIAGNOSTICS}
+    return {doc: {"Full"} | {edition for edition, pattern in exclusions.items() if not re.search(pattern, path, re.I)}
+            for doc, path in PACKAGE_DOC_PATHS.items()}
+
+
+def check_link(root, doc, n, target, rep, *, line=""):
     where = "%s:%d" % (doc, n)
+    path, _, frag = target.partition("#")
+    online = doc in PACKAGE_DOC_PATHS and target.startswith(SOURCE_LINK)
+    if online:
+        rel = path[len(SOURCE_LINK):]
+        if rel not in PACKAGE_DOC_PATHS:
+            return
+        # Check the source heading even when the two layouts require different paths.
+        path = norm(os.path.relpath(rel, os.path.dirname(doc) or "."))
+    elif re.match(r"^[a-z]+:", target) or target.startswith("mailto:"):
+        return
     if not path:
         dest = os.path.join(root, doc)
     else:
@@ -269,8 +295,20 @@ def check_link(root, doc, n, target, rep):
         pkg_dest = norm(os.path.normpath(os.path.join(os.path.dirname(pkg_doc), path)))
         if not path:
             pkg_dest = pkg_doc
-        if PACKAGE_DOC_PATHS.get(rel) != pkg_dest:
+        shipped = PACKAGE_DOC_PATHS.get(rel)
+        editions = guide_editions(root)
+        missing = editions[doc] - editions.get(rel, set())
+        if online:
+            if shipped == pkg_dest and not missing:
+                rep.err(where, "use a relative link to %s instead of GitHub" % path)
+            elif "`%s`" % shipped not in norm(line) or not re.search(r"\bonline\b", line, re.I):
+                rep.err(where, "give the offline path `%s` and label the online link" % shipped)
+        elif shipped and shipped != pkg_dest:
+            rep.err(where, "link %s would miss %s in the package" % (target, shipped))
+        elif not shipped:
             rep.warn(where, "link %s does not resolve to the same document in the package" % target)
+        elif missing:
+            rep.err(where, "link %s is unavailable in %s" % (target, ", ".join(sorted(missing))))
     elif doc == "README.md" and \
             not any(rel == a.rstrip("/") or rel.startswith(a) for a in README_ALLOWED_LINKS) and \
             rel not in {d for d, _ in RELEASE_DOCS}:
@@ -281,10 +319,6 @@ def check_link(root, doc, n, target, rep):
 
 def check_tick(root, doc, n, tok, rep):
     t = norm(tok.strip())
-    # This verbatim upstream notice describes paths in the converter's own source
-    # tree. They aren't instructions to run tools from the Brilliance ZIP.
-    if doc == "win/licenses/gguf-on-radiance.THIRD_PARTY.md" and t.startswith("tools/"):
-        return
     if " " in t or "<" in t or "*" in t or t.startswith("-") or t.startswith("$"):
         return
     t = t[2:] if t.startswith("./") else t
@@ -303,8 +337,7 @@ def check_tick(root, doc, n, tok, rep):
         return
     if t.startswith("share/radiance/") and not t.startswith("share/radiance/recipes"):
         return
-    if t.startswith(("share/radiance-q4g/", "share/radiance-looper/", "share/radiance-ernie55/", "share/radiance-qwen4/", "share/radiance-opencast/",
-                     "share/radiance-tp4lab/", "share/radiance-mesh/")):
+    if t.startswith("share/radiance-") and "/".join(t.split("/")[:2]) in PACKAGE_FILES:
         return
     if t.startswith("share/radiance/recipes/"):
         # The build installs data/recipes as share/radiance/recipes (win/cmake/RadWindows.cmake),
@@ -313,7 +346,7 @@ def check_tick(root, doc, n, tok, rep):
         if name and not os.path.exists(os.path.join(root, "data/recipes", name)):
             rep.err(where, "`%s`: no such recipe in data/recipes" % tok)
         return
-    if first in ("profiles", "tools", "libexec", "share") or t in PACKAGE_FILES:
+    if first in ("profiles", "tools", "libexec", "share", "engine", "runtime") or t in PACKAGE_FILES:
         key = t.rstrip("/")
         if key in PACKAGE_FILES:
             return
@@ -384,9 +417,9 @@ SCRIPTS = {
     "support-report.ps1": "win/tools/support-report.ps1",
     "dashboard.ps1": "win/dashboard.ps1",
 }
-# serve.ps1's own libraries (-Update and the notice; user/settings.json and -Setup): their parameters
-# are serve.ps1's, but the variables they read are listed like the scripts'.
-ENV_PS_FILES = tuple(SCRIPTS.values()) + ("win/env.ps1", "win/libexec/update.ps1", "win/libexec/settings.ps1")
+# Include the legacy helpers and independent recovery path as well as the Python implementation.
+ENV_PS_FILES = tuple(SCRIPTS.values()) + ("win/env.ps1", "win/libexec/update.ps1", "win/libexec/settings.ps1",
+                                          "win/engine/forward.ps1")
 ENV_CMAKE = ("CMakeLists.txt", "cmake", "win/cmake")
 ENV_PY_FILES = ("tools/rad-export", "win/tools/stacks/resolve-stacks.py")
 
@@ -396,7 +429,7 @@ C_EXT = (".cpp", ".h", ".hpp", ".c", ".hip", ".cc")
 # how a table of names (`for (k : {"GPU_MAX_HW_QUEUES", ...}) getenv(k)`) is read.
 ENV_CALL_RE = re.compile(r"\b(\w*env\w*)\s*\(\s*L?\"([A-Za-z_][A-Za-z0-9_]*)\"", re.I)
 ENV_NOT_READERS = {"_putenv_s", "putenv", "_putenv", "setenv", "_wputenv_s", "unsetenv"}
-ENV_PREFIX_RE = re.compile(r"\"((?:BRILLIANCE|RADIANCE|Q4G|R4D|R3D|HALO|GPU|AMD|PAL|HIP|HSA|ROCR)_[A-Z0-9_]*[A-Z0-9])\"")
+ENV_PREFIX_RE = re.compile(r"\"((?:BRILLIANCE|RADIANCE|R4D|R3D|HALO|GPU|AMD|PAL|HIP|HSA|ROCR)_[A-Z0-9_]*[A-Z0-9])\"")
 # Literals of that shape that are not variable names.
 ENV_NOT_NAMES = {
     "RADIANCE_VALUE_PROBE",   # core/text/chatfmt.cpp: a sentinel value rendered through a chat template
@@ -498,11 +531,18 @@ def env_reads(root):
             text = _strip_hash_comments(_read(root, rel))
             for m in CMAKE_ENV_RE.finditer(text):
                 _add(out, "env", m.group(1), rel, text, m.start(1))
-    for rel in ENV_PY_FILES:
+    for rel in (*ENV_PY_FILES, *_walk(root, "win/engine", (".py",))):
         text = _strip_hash_comments(_read(root, rel))
         for m in PY_ENV_RE.finditer(text):
             name = m.group(1) or m.group(2) or m.group(3)
             _add(out, "env", name, rel, text, m.start())
+        # Management also reads the child environment, consumes one-shot inputs with pop
+        # and names some keys via constants.
+        for m in re.finditer(r"""\b(?:env\.get|os\.environ\.pop)\(\s*['"](\w+)['"]""", text):
+            _add(out, "env", m[1], rel, text, m.start(1))
+        for m in re.finditer(r"""(?m)^([A-Z_]\w*)\s*=\s*['"](\w+)['"]""", text):
+            if re.search(r"os\.(?:environ\.(?:get|pop)|getenv)\(\s*" + re.escape(m[1]) + r"\b", text):
+                _add(out, "env", m[2], rel, text, m.start(2))
     # Names spelled in the source as a case-insensitive Windows variable ($env:Path) are one setting.
     return out
 
@@ -559,11 +599,25 @@ def cli_flags(root):
         text = _strip_hash_comments(_read(root, rel))
         for name, pos in _ps_params(text):
             _add(out, "ps:" + kind, "-" + name, rel, text, pos)
+    for rel in SCRIPTS.values():
+        text = _strip_hash_comments(_read(root, rel))
         # The marked comment lines a profile carries for the launcher (`# brilliance-env: ...`),
         # as the script's code matches them.
         for m in re.finditer(r"#\\s\*(brilliance-[a-z]+(?:-[a-z]+)*)(?:\\s\*)?:", text):
             _add(out, "profile-comment", "# " + m.group(1) + ":", rel, text, m.start(1))
-    # Desktop also reads profile annotations that serve.ps1 does not consume.
+        for m in re.finditer(r"#\\s\*brilliance-fetch-\(([a-z|]+)\)\\s\*:", text):
+            for suffix in m.group(1).split("|"):
+                _add(out, "profile-comment", "# brilliance-fetch-" + suffix + ":", rel, text, m.start())
+    # Match Python profile regexes, including the optional named suffix of brilliance-fetch.
+    space = r"(?:\\s\*|\[ \\t\]\*)?"
+    directive = re.compile("#" + space + r"(brilliance-[a-z-]+)"
+                           r"(?:\(\?P<kind>(-[a-z]+(?:\|-[a-z]+)*)\)\?)?" + space + ":")
+    for rel in _walk(root, "win/engine", (".py",)):
+        text = _read(root, rel)
+        for m in directive.finditer(text):
+            for suffix in [""] + (m[2].split("|") if m[2] else []):
+                _add(out, "profile-comment", "# " + m[1] + suffix + ":", rel, text, m.start(1))
+    # Desktop also reads profile annotations the launcher does not consume.
     rel = "win/dashboard/catalog.py"
     text = _read(root, rel)
     for m in re.finditer(r"\^# (brilliance-[a-z-]+):", text):
@@ -680,14 +734,18 @@ def reference_findings(doc, lines, code, read):
                 continue
             src = text.split("\n")
             want = [_bare(x) for x in names]
-            if not any(_names_line(text, b) for b in want):
+            hits = [l for x in names for f, l in code.get(kind, {}).get(x, []) if f == rel]
+            # A grouped profile regex spells the common prefix and suffixes separately.
+            # Only a match for this exact expanded directive in this source qualifies.
+            directive = kind == "profile-comment"
+            if not (hits if directive else any(_names_line(text, b) for b in want)):
                 errors.append((where, "%s: cites %s, which does not name it" % (names[0], rel)))
                 continue
-            if 1 <= ln <= len(src) and any(_names_line(src[ln - 1], b) for b in want):
+            if (ln in hits if directive else
+                    1 <= ln <= len(src) and any(_names_line(src[ln - 1], b) for b in want)):
                 continue
             # The line moved: the nearest place the scan found it read in that file is the fix, else
             # the nearest line that names it.
-            hits = [l for x in names for f, l in code.get(kind, {}).get(x, []) if f == rel]
             hits = hits or [i + 1 for i, t in enumerate(src) if any(_names_line(t, b) for b in want)]
             best = min(hits, key=lambda i: abs(i - ln))
             warnings.append((where, "%s: %s:%d no longer names it; it is at line %d (--fix-reference-lines)"
@@ -704,6 +762,32 @@ def reference_findings(doc, lines, code, read):
     return errors, warnings, fixes
 
 
+def check_serve_options(root, code, rep):
+    """The serve table covers both parsers. Check their agreement without importing the launcher."""
+    rel = "win/engine/serve.py"
+    text = _read(root, rel)
+    options = set()
+    try:
+        tree = ast.parse(text, filename=rel)
+    except SyntaxError as exc:
+        rep.err(rel, str(exc))
+        return
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or not any(
+                isinstance(t, ast.Name) and t.id in ("FLAGS", "VALUES", "INTS") for t in node.targets):
+            continue
+        for part in ast.walk(node.value):
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                options.update("-" + word.lstrip("-") for word in part.value.split())
+    shim = set(code.get("ps:serve.ps1", {}))
+    if not options:
+        rep.err(rel, "no serve options found in FLAGS, VALUES or INTS")
+    for option in sorted(options - shim):
+        rep.err(rel, "%s is missing from win/serve.ps1 and its reference table" % option)
+    for option in sorted(shim - options):
+        rep.err(rel, "win/serve.ps1 exposes %s but the Python launcher does not" % option)
+
+
 def check_reference(root, rep, fix_lines=False):
     path = os.path.join(root, REFERENCE_DOC)
     if not os.path.exists(path):
@@ -717,7 +801,9 @@ def check_reference(root, rep, fix_lines=False):
         p = os.path.join(root, rel)
         return _read(root, rel) if os.path.isfile(p) else None
 
-    errors, warnings, fixes = reference_findings(REFERENCE_DOC, lines, settings_in_code(root), read)
+    code = settings_in_code(root)
+    check_serve_options(root, code, rep)
+    errors, warnings, fixes = reference_findings(REFERENCE_DOC, lines, code, read)
     if fix_lines and fixes:
         for n, old, new in fixes:
             lines[n - 1] = lines[n - 1].replace(old, new)
@@ -754,7 +840,7 @@ def lines_of(root, doc, comments_only=False):
 
 
 def check_known_issues(lines, rep):
-    """Check the Markdown table directly under SUPPORT.md's Known issues heading."""
+    """Check the Markdown table directly under TROUBLESHOOTING.md's Known issues heading."""
     section = []
     heading_line = None
     in_code = False
@@ -858,7 +944,7 @@ def check_profile_examples(lines, profiles, rep):
         if not in_table or cells[0].startswith("---"):
             continue
         name = cells[0].strip("`")
-        where = "%s:%d" % (KNOWN_ISSUES_DOC, n)
+        where = "%s:%d" % (MODELS_DOC, n)
         if name not in profiles:
             rep.err(where, "unknown profile in sizing table: " + name)
             continue
@@ -893,19 +979,20 @@ def check_ktq_versions(support, notices, rep):
     bundle = next((line for line in support.splitlines() if line.startswith("| radiance-ktq ")), "")
     tag = re.search(r"`(ktq-[\d.]+-r[\d.]+)`", bundle)
     if not tag:
-        rep.err(KNOWN_ISSUES_DOC, "missing stable KTQ release tag in Bundled plugins")
+        rep.err(MODELS_DOC, "missing stable KTQ release tag in Bundled plugins")
         return
     for doc, text in notices.items():
         if not re.search(r"(?<![\w.-])" + re.escape(tag[1]) + r"(?![\w.-])", text):
             rep.err(doc, "missing current KTQ tag " + tag[1])
 
 
-def check_recommendations(preview, rows, rep):
-    badges = {line.split("`")[1] for line in preview.splitlines()
-              if line.startswith("| `") and "**recommended**" in line.lower()}
+def check_recommendations(readme, rows, rep):
+    """Setup reads the recommendations. Check its choices against the support labels too."""
+    table = readme.partition("\n## Supported models\n")[2].split("\n## ", 1)[0]
+    badges = set(re.findall(r"`([\w.-]+)` \(\d+[^()\n]*\brecommended\b[^()\n]*\)", table))
     recommended = {row["recommended"] for row in rows}
     if badges != recommended:
-        rep.err("win/PREVIEW.md", "recommendations disagree with README: " +
+        rep.err("README.md", "supported model labels disagree with Setup: " +
                 ", ".join(sorted(badges ^ recommended)))
 
 
@@ -969,7 +1056,7 @@ def main():
                     help="rewrite REFERENCE.md's Read at lines that have moved, then check")
     ap.add_argument("--release", action="store_true",
                     help="also refuse every <!-- FILL --> placeholder in the release documents, and check that "
-                         "README and PREVIEW name the release's ship-date version (release step 2)")
+                         "HISTORY, README and PREVIEW name the release's ship-date version (release step 2)")
     a = ap.parse_args()
     lower_priority()
     root = os.path.abspath(a.root)
@@ -983,7 +1070,9 @@ def main():
     profile_names = {f[:-5] for f in profiles}
     # Every variable the code names, and those the settings scan finds read (the test trees too).
     vars_in_code = code_vars(root) | set(settings_in_code(root).get("env", {}))
-    docs = [(d, False) for d, _ in RELEASE_DOCS] + \
+    docs = [(d, False) for d, _ in RELEASE_DOCS] + [("win/app/README-server.txt", False),
+                                                      ("win/app/README-desktop.txt", False),
+                                                      ("win/MEMORY.md", False), ("win/SUPPORT-UPLOADS.md", False)] + \
         [("%s/%s" % (PROFILE_DIR, f), True) for f in profiles]
     pending_seen = set()
 
@@ -1013,7 +1102,7 @@ def main():
                         rep.err("%s:%d" % (doc, n), msg)
             if md and not in_code:
                 for m in LINK_RE.finditer(line):
-                    check_link(root, doc, n, m.group(1), rep)
+                    check_link(root, doc, n, m.group(1), rep, line=line)
             if doc != "NOTICE":
                 for m in TICK_RE.finditer(line):
                     check_tick(root, doc, n, m.group(1), rep)
@@ -1029,11 +1118,12 @@ def main():
 
     if os.path.isfile(os.path.join(root, KNOWN_ISSUES_DOC)):
         check_known_issues(lines_of(root, KNOWN_ISSUES_DOC), rep)
-        check_profile_examples(lines_of(root, KNOWN_ISSUES_DOC),
+    if os.path.isfile(os.path.join(root, MODELS_DOC)):
+        check_profile_examples(lines_of(root, MODELS_DOC),
                                {p: _read(root, PROFILE_DIR + "/" + p + ".yaml") for p in profile_names}, rep)
     notices = {doc: _read(root, doc) for doc in ("win/licenses/THIRD-PARTY.md", "NOTICE")}
     check_plugin_notices(_read(root, "win/cmake/package.tsv"), notices["win/licenses/THIRD-PARTY.md"], rep)
-    check_ktq_versions(_read(root, KNOWN_ISSUES_DOC), notices, rep)
+    check_ktq_versions(_read(root, MODELS_DOC), notices, rep)
     check_reference(root, rep, fix_lines=a.fix_reference_lines)
     check_size_caps(root, rep)
     if a.release:
@@ -1047,7 +1137,7 @@ def main():
         rq = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(rq)
         rows, problems = rq.readme_smokes(root)
-        check_recommendations(_read(root, "win/PREVIEW.md"), rows, rep)
+        check_recommendations(_read(root, "README.md"), rows, rep)
         for pr in problems:
             rep.err("README.md (%s)" % rq.SECTION.lstrip("# "), pr)
 
