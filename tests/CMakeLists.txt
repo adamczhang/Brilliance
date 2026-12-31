@@ -2140,3 +2140,31 @@ endforeach()
 if(TEST vision_cache_test)
   set_property(TEST vision_cache_test APPEND PROPERTY ENVIRONMENT "RADIANCE_DS41_VISION_MIB=16")
 endif()
+
+# SoloKV shared-KV math PoC and plugin checks.
+if(RAD_HIP_FOUND)
+  add_executable(solokv_bf16_poc solokv_bf16_poc.hip ../plugin/solokv/solokv_weights.cpp)
+  target_include_directories(solokv_bf16_poc PRIVATE ../plugin/solokv)
+  target_link_libraries(solokv_bf16_poc PRIVATE ${RAD_HIP_RUNTIME})
+  target_compile_options(solokv_bf16_poc PRIVATE -ffp-contract=off)
+endif()
+
+add_executable(solokv_loader_check solokv_loader_check.cpp ../plugin/solokv/solokv_weights.cpp)
+target_include_directories(solokv_loader_check PRIVATE ../plugin/solokv)
+target_compile_options(solokv_loader_check PRIVATE -ffp-contract=off)
+set_target_properties(solokv_loader_check PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+
+add_executable(solokv_sidecar_check solokv_sidecar_check.cpp
+               ../plugin/solokv/solokv_weights.cpp ../plugin/solokv/solokv_sidecar.cpp
+               ../plugin/solokv/solokv_sidecar_dev.cpp)
+target_include_directories(solokv_sidecar_check PRIVATE ../plugin/solokv ${CMAKE_SOURCE_DIR}/abi)
+target_link_libraries(solokv_sidecar_check PRIVATE radiance::abi ${RAD_HIP_RUNTIME})
+target_compile_options(solokv_sidecar_check PRIVATE -ffp-contract=off)
+set_target_properties(solokv_sidecar_check PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+
+if(RAD_HIP_FOUND)
+  add_executable(solokv_ops_check solokv_ops_check.cpp)
+  target_link_libraries(solokv_ops_check PRIVATE radiance::abi ${RAD_HIP_RUNTIME})
+  target_include_directories(solokv_ops_check PRIVATE ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/abi)
+  target_compile_options(solokv_ops_check PRIVATE -ffp-contract=off)
+endif()
