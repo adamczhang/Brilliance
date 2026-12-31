@@ -816,7 +816,8 @@ int launch_paged(const SolokvAttnPagedCall& c, hipStream_t s) {
             c.q, c.d_k_rope, c.d_k_nope, c.far, qfull, (long long)c.q_ld, c.scale);
     }
     const char* wd = std::getenv("RADIANCE_SOLOKV_WMMA_DECODE");
-    if (wd && wd[0] == '1') {
+    const bool wmma_decode = !wd || wd[0] != '0';
+    if (wmma_decode) {
         SolokvWmmaCbarCall wc{};
         wc.qfull = qfull; wc.kv = c.kv; wc.bt = c.block_table; wc.seqused = c.seqused;
         wc.cu = nullptr; wc.part = part;
@@ -842,7 +843,7 @@ int launch_paged(const SolokvAttnPagedCall& c, hipStream_t s) {
     }
     const char* wcenv = std::getenv("RADIANCE_SOLOKV_WMMA_COMBINE");
     const bool wmma_combine = !wcenv || wcenv[0] != '0';
-    if (wd && wd[0] == '1' && wmma_combine && c.M == 1 && splits <= 64)
+    if (wmma_decode && wmma_combine && c.M == 1 && splits <= 64)
         combine_wmma_kernel<DA><<<dim3((unsigned)c.M, G), 512, 0, s>>>(
             part, c.q, c.k, c.v, c.d_v, c.out, (long long)c.q_ld, (long long)c.k_ld,
             (long long)c.v_ld, splits, c.scale, c.sel, c.nsel, c.seqused,

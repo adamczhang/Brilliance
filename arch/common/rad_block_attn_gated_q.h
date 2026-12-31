@@ -1286,7 +1286,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                 batch->max_q_len >= 32 &&
                 !([] {
                     const char* e = std::getenv("RADIANCE_SOLOKV_NATIVE_PREFILL");
-                    return !(e && e[0] == '1');
+                    return e && e[0] == '0';
                 }());
             static const bool sk_mtrace = [] {
                 const char* e = std::getenv("RADIANCE_SOLOKV_TRACE");
