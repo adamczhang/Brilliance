@@ -8,9 +8,11 @@
 # Brilliance
 
 > [!IMPORTANT]
-> **Keep your existing installation while you set up Brilliance.**
-> Choose your GPU below before downloading. Use a new, empty folder.
-> You can reuse your models. [Back up settings and custom profiles before updating](#updating).
+> **This release establishes a new stable baseline for Brilliance.**
+>
+> Upgrades from previous versions are not supported. Please select your GPU below
+> and install Brilliance in a new, empty folder. You can continue using your
+> existing models. Back up any custom profiles and settings before installation.
 
 Run AI models on Windows 11 x64 with AMD Radeon GPUs. Chat in **Desktop**, connect an
 API client, or run a **Server** for other machines on your network. Inference stays on
