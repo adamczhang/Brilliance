@@ -6,6 +6,7 @@
  * load, since a later error after a misread key would only mislead.
  */
 #include "fleet/config.h"
+#include "hf_model.h"
 #if defined(_WIN32)
 #include "os/provider_home.h"
 #endif
@@ -41,6 +42,39 @@ namespace {
 
 /* The largest size in MiB that is still a whole number of bytes in an int64. */
 constexpr int64_t kMaxMib = INT64_MAX / (1 << 20);
+
+/* Brilliance: component rules for the part after "brl://hf/" in a portable local reference.
+ * Kept identical to win/engine/model_files.py's _relative + win/engine/model_store.py's
+ * safe_remote_file (the table in win/SERVER.md, "Portable model references"); only the roots
+ * each reader searches differ. Relative paths use '/' separators and must name at least
+ * owner/repository; every component must be a legal Windows filename. */
+bool valid_portable_relative(const std::string& relative) {
+    if (relative.empty()) return false;
+    for (unsigned char ch : relative) {
+        if (ch < 0x20 || ch == '\\' || ch == ':' || ch == '<' || ch == '>' || ch == '"' ||
+            ch == '|' || ch == '?' || ch == '*' || ch == '#')
+            return false;
+    }
+    if (relative.find('/') == std::string::npos) return false;
+    size_t start = 0;
+    while (true) {
+        const size_t slash = relative.find('/', start);
+        const std::string part =
+            relative.substr(start, slash == std::string::npos ? slash : slash - start);
+        if (part.empty() || part.back() == ' ' || part.back() == '.') return false;
+        std::string stem = part.substr(0, part.find('.'));
+        for (char& ch : stem) ch = (char)std::toupper((unsigned char)ch);
+        if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" ||
+            stem == "COM1" || stem == "COM2" || stem == "COM3" || stem == "COM4" ||
+            stem == "COM5" || stem == "COM6" || stem == "COM7" || stem == "COM8" ||
+            stem == "COM9" || stem == "LPT1" || stem == "LPT2" || stem == "LPT3" ||
+            stem == "LPT4" || stem == "LPT5" || stem == "LPT6" || stem == "LPT7" ||
+            stem == "LPT8" || stem == "LPT9")
+            return false;
+        if (slash == std::string::npos) return true;
+        start = slash + 1;
+    }
+}
 
 /* ------------------------------------------------------------------ levels */
 
@@ -197,6 +231,7 @@ private:
     std::map<std::string, std::string> shared_given_;   /* flag (with dashes) -> YAML path */
     PluginOptionSettings               server_plugin_options_;   /* the top-level plugin-options: */
     std::string model_path_for_;                         /* the model BRILLIANCE_MODEL_PATH replaces */
+    std::map<std::string, std::string> local_paths_;     /* discovered exceptions in a multi-model file */
     std::map<std::string, std::string> draft_for_;       /* model -> BRILLIANCE_MODEL_DRAFT's off or file */
     std::map<std::string, std::string> sidecar_for_;     /* model -> BRILLIANCE_MODEL_SIDECAR's off or file */
     std::map<std::string, std::string> template_for_;    /* model -> BRILLIANCE_MODEL_TEMPLATE's off or file */
@@ -600,6 +635,8 @@ int Reader::model_target(const Item& models, const std::vector<Item>& entries) {
  * with one model, a bare off or FILE. A name that is not a model, an empty value, or a bare item beside
  * several models is refused rather than guessed at. */
 int Reader::draft_target(const Item& models, const std::vector<Item>& entries) {
+    if (int s = per_model_files("BRILLIANCE_MODEL_PATHS", "a local model", models, entries, &local_paths_); s < 0)
+        return s;
     if (int s = per_model_files("BRILLIANCE_MODEL_DRAFT", "a drafter file", models, entries, &draft_for_); s < 0)
         return s;
     if (int s = per_model_files("BRILLIANCE_MODEL_SIDECAR", "a weight sidecar", models, entries, &sidecar_for_); s < 0)
@@ -711,6 +748,9 @@ void Reader::model_overrides(const std::string& name, std::vector<std::string>* 
     if (!model_path_for_.empty() && name == model_path_for_) {
         drop("--model-revision");
         set("--model", env_text("BRILLIANCE_MODEL_PATH"), "BRILLIANCE_MODEL_PATH");
+    } else if (const auto p = local_paths_.find(name); p != local_paths_.end()) {
+        drop("--model-revision");
+        set("--model", p->second, "BRILLIANCE_MODEL_PATHS");
     }
 }
 
@@ -1299,6 +1339,32 @@ int Reader::build_model(const std::string& name, Node at, const std::vector<Item
                             "sets no looper-adapter: under plugin-options to replace");
     }
 
+    // A built-in reference is local only. Resolve after overrides, including
+    // for direct --config launches and models loaded later from Sandbox.
+    auto portable = [&](std::string& value) -> int {
+        constexpr char prefix[] = "brl://hf/";
+        if (value.rfind(prefix, 0) != 0) return RAD_OK;
+        const auto relative = value.substr(sizeof(prefix) - 1);
+        const auto root = hf_default_download_dir();
+        /* A direct launch has one cache root (hf_default_download_dir) and no manager settings,
+         * aliases or fallback roots. The manager resolves the same syntax over its stores before
+         * handing concrete paths to the engine. */
+        if (root.empty() || !valid_portable_relative(relative))
+            return fail(at, "Invalid local model reference or missing BRILLIANCE_HF_CACHE for " + value);
+        value = root + "/" + relative;
+        return RAD_OK;
+    };
+    for (size_t i = 1; i < args.size(); ++i) {
+        const auto& flag = args[i - 1];
+        if (flag == "--model" || flag == "--draft-model" || flag == "--weight-sidecar" ||
+            flag == "--override-chat-template") {
+            if (int s = portable(args[i]); s < 0) return s;
+        }
+    }
+    for (auto& [plugin, opts] : e->cfg.plugin_options) {
+        if (auto it = opts.find("looper-adapter"); it != opts.end())
+            if (int s = portable(it->second.value); s < 0) return s;
+    }
     std::vector<std::string> argv_store{ "radiance" };
     argv_store.insert(argv_store.end(), args.begin(), args.end());
     std::vector<char*> argv;

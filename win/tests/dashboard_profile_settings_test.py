@@ -30,6 +30,8 @@ REPO = "davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2"
 def connected_engine(options, win, user=None):
     """Inert fixture roots stand in for a connected engine; production validation stays strict."""
     root = Path(win)
+    (root / "bin").mkdir(exist_ok=True)
+    (root / "bin/radiance.exe").touch()
     return {"connected": True, "root": str(root),
             "exe": str(getattr(options, "exe", None) or root / "bin/radiance.exe"),
             "selection": None, "installation": str(root), "source": "packaged", "reason": "", "detail": ""}
@@ -392,7 +394,8 @@ class DashboardTests(unittest.TestCase):
 
     def test_recommended_inkling_uses_the_same_layout_as_local_files(self):
         full = entry("inkling2-mini-iqr-v4-1card", download_gib=14.43)
-        small = entry("inkling2-mini-iqr-v4-1card-16g", placement="expert_tiered", cap=14336, recommended=False)
+        small = entry("inkling2-mini-iqr-v4-1card-16g", placement="expert_tiered", cap=14336,
+                      host_bytes=16 * GIB, recommended=False)
         self.adapters = [RX9060]
         data = {"profiles": [full, small], "local_models": [{"name": FILE, "path": str(self.win / FILE)}]}
         with patch.object(self.app.catalog, "list", return_value=data):

@@ -17,7 +17,7 @@ scheduler:
   load-timeout: 1200s
 models:
   nemochonk-flash:
-    model: D:/models/hf/EuLocal-Ai/NemoChonk-Flash-422B-A24B-IQ8R-Radiance/nemochonk-flash-422b-a24b-preview-iq8r.rad
+    model: brl://hf/EuLocal-Ai/NemoChonk-Flash-422B-A24B-IQ8R-Radiance/nemochonk-flash-422b-a24b-preview-iq8r.rad
     tp: 4
     tp-wire: exact
     p2p: off

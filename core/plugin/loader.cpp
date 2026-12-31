@@ -2,6 +2,7 @@
  * plugin's schemas and kernel rows. spec.md §2, §18.
  */
 #include "registry.h"
+#include "../gpu_family.h"
 #include "../device/device.h"
 #include "../format/encoding.h"
 #include "plugin_abi_check.h"
@@ -108,15 +109,9 @@ std::string missing_host_imports(void* handle) {
 #endif
 
 /* Whether a plugin's declared build target list (separated by spaces, commas or semicolons)
- * names this device's architecture. */
+ * names this device's architecture, including Windows gfx11-generic on exact gfx1100..gfx1102. */
 bool target_covers(const std::string& declared, const char* arch) {
-    for (size_t i = 0; i < declared.size(); ) {
-        size_t e = declared.find_first_of(" ,;", i);
-        if (e == std::string::npos) e = declared.size();
-        if (e > i && declared.compare(i, e - i, arch) == 0) return true;
-        i = e + 1;
-    }
-    return false;
+    return brl_target_covers(declared, arch);
 }
 
 const char* param_req_name(int r) {

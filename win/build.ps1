@@ -44,8 +44,11 @@
   Keep building past failures (ninja -k 0), to collect every error in one pass.
 .PARAMETER GpuTargets
   hip only: build device code for these targets instead of the toolchain's (win\setup.ps1
-  -GpuTarget), for example -GpuTargets gfx1201 for a faster one-chip developer build. A list may be
-  comma or semicolon separated. A package (win\package.ps1) needs the toolchain's full list.
+  -GpuTarget), for example -GpuTargets gfx1201 for a faster one-chip developer build. On a
+  separate RDNA3 toolchain (a concrete gfx1100, gfx1101 or gfx1102 wheel installed by setup)
+  use -GpuTargets gfx1102 for an exact-chip build or -GpuTargets gfx11-generic for the RDNA3
+  baseline code object. A list may be comma or semicolon separated. RDNA3 and RDNA4 cannot be
+  mixed in one build; a package (win\package.ps1) needs the toolchain's full RDNA4 list.
 #>
 [CmdletBinding()]
 param(
@@ -105,7 +108,7 @@ if ($GpuTargets) {
 function Assert-KernelFamily([string[]]$Chips, [string]$Kernels) {
   # CMake does not remove DLLs belonging to targets omitted by a later configure.
   # The engine would still discover those kernels when loading the source tree.
-  $rdna3 = $Chips -match '^gfx110[01]$'
+  $rdna3 = $Chips -match '^(gfx110[012]|gfx11-generic)$'
   $rdna4 = $Chips -match '^gfx12'
   if ($rdna3 -and $rdna4) { throw 'Build RDNA3 and RDNA4 in separate checkouts.' }
   if ((-not $rdna3 -and (Test-Path -LiteralPath (Join-Path $Kernels 'libr3d.dll'))) -or

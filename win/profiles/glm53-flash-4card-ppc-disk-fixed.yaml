@@ -15,7 +15,7 @@ scheduler:
   load-timeout: 1200s
 models:
   glm-5.3-flash:
-    model: D:/models/hf/animusnull/glm-5.3-flash-iqr-v4/glm53-flash-iqr-v4.rad
+    model: brl://hf/animusnull/glm-5.3-flash-iqr-v4/glm53-flash-iqr-v4.rad
     tp: 4
     tp-wire: exact
     p2p: off

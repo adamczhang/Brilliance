@@ -4,6 +4,35 @@ Use the installation the user named. Read the task and local operating rules
 before starting a model. Record which processes you start and leave other
 people's servers alone. The [Server guide](SERVER.md) covers interactive use.
 
+## Check the GPU before choosing a download
+
+Identify the intended adapter by model and PCI bus. Confirm with the user if
+the choice is unclear. Full and Server ship RDNA 4 GPU kernels (`gfx1200` and
+`gfx1201`). For an RX 7000 desktop GPU, stop before installing either package
+for GPU use, downloading weights or starting a model.
+
+- Check the [card list and build steps](https://github.com/adamczhang/Brilliance/blob/v2026.12.31/README.md#rdna-3-on-windows).
+  RX 7900 XTX, XT or GRE uses `gfx1100`. RX 7800 XT or 7700 XT uses `gfx1101`.
+  RX 7600, 7600 XT or 7650 GRE uses `gfx1102`. Do not guess a target for an
+  unlisted GPU, integrated graphics or a mixed-card setup.
+- RDNA 3 is experimental on one card. Ask before downloading tools or building.
+  Use the matching release source in a separate folder. From that folder use
+  `.\win\serve.cmd -ListProfiles` and `-ProfileInfo`. The package commands below
+  apply only to a packaged installation. Never copy DLLs between builds.
+- Confirm the profile's kernel requirements and VRAM budget. A profile listing
+  alone is not proof of GPU execution. Verify the selected device, `libr3d`
+  and an actual model response before reporting success. Ask before switching
+  to CPU mode if GPU operation is unavailable.
+
+## Choose the release asset
+
+For a manual RDNA 4 install, use `-win64-full.zip` for Desktop or
+`-win64-server.zip` for a server without Desktop. Check the matching
+`.sha256` before extracting into a new folder. The plain `-win64.zip`
+is reserved for the Brilliance 2 updater in this release. GitHub's
+source archives require compilation. For RDNA 3 follow the source
+instructions above, even if the user wants to serve an API.
+
 ## Find the active package
 
 Open PowerShell in the installation root. Both editions have `Brilliance Server.cmd`,

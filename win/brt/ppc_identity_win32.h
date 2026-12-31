@@ -130,6 +130,18 @@ inline wstring module_path(HMODULE module) {
     return n && n < kPath ? absolute(wstring(buf, n)) : wstring{};
 }
 
+// Disallow redirects in the complete path including each directory ancestor.
+inline bool direct(const std::wstring& path) {
+    if (!local(path)) return false;
+    for (size_t i = 3;; ++i) {
+        i = path.find(L'\\', i);
+        const DWORD attrs = GetFileAttributesW(path.substr(0, i).c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        if (i == path.npos) return !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+        if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    }
+}
+
 struct Close { void operator()(HANDLE h) const noexcept { CloseHandle(h); } };
 using Handle = std::unique_ptr<void, Close>;
 inline Handle open(const wstring& p) {
@@ -139,12 +151,41 @@ inline Handle open(const wstring& p) {
 }
 
 enum class Role : uint64_t { Exe = 1, Hip, Kernel, Architecture, Quantizer, Adjacent,
-                             Profile, Model, Template, MatrixModel, BakonModel };
+                             Profile, Model, Template, MatrixModel, BakonModel, Engine, Private };
+inline constexpr wchar_t kEngine[] = L"brl_engine.dll";
+// Sorted as scan() enumerates bin. The staged regression exercises every
+// name in win/cmake/rank-modules.txt independently of this table.
+inline constexpr const wchar_t* kRankDlls[] = {
+    L"brl_diagnostics.dll", kEngine, L"brl_service.dll"
+};
+inline bool rank_dll(wstring_view name) {
+    return std::any_of(std::begin(kRankDlls), std::end(kRankDlls),
+                       [&](auto dll) { return equal(name, dll); });
+}
+inline Role bin_role(wstring_view name) {
+    if (equal(name, kEngine)) return Role::Engine;
+    return rank_dll(name) ? Role::Private : Role::Adjacent;
+}
+inline bool rank_dll(Role role) { return role == Role::Engine || role == Role::Private; }
+inline bool plugin(Role role) {
+    return role == Role::Kernel || role == Role::Architecture || role == Role::Quantizer;
+}
+
+// The rank runs this code inside the engine. Bind that image, even if a
+// different module with the expected basename also appears in the loader.
+inline HMODULE engine_module() noexcept {
+    static wchar_t anchor;
+    HMODULE base{};
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              &anchor, &base) ? base : nullptr;
+}
 inline bool is_model(Role role) {
     return role == Role::Model || role == Role::MatrixModel || role == Role::BakonModel;
 }
 inline bool acceptable(Role role, const Stamp& s) {
     if (!s.valid()) return false;
+    if (rank_dll(role) && s.links != 1) return false;
     if (role == Role::Model) return static_cast<uint64_t>(s.bytes) == kModelBytes;
     if (role == Role::BakonModel) return static_cast<uint64_t>(s.bytes) == kBakonBytes;
     if (role == Role::MatrixModel) return s.bytes > 0;
@@ -164,10 +205,10 @@ struct File {
         return handle && Native{}.read(reader, s) && s == stamp;
     }
     bool stable() const {
-        return matches(handle.get()) && matches(open(name).get());
+        return (!rank_dll(role) || direct(name)) && matches(handle.get()) && matches(open(name).get());
     }
     bool acquire(Role r, const wstring& p, uint64_t& left, std::string* bytes = nullptr) {
-        if (handle) return false;
+        if (handle || (rank_dll(r) && !direct(p))) return false;
         role = r;
         name = p;
         handle = open(name);
@@ -210,7 +251,7 @@ struct File {
     // Borrow a live image base from the loader/registry. Confirm both the loader
     // name and the memory manager's mapped NT name against the guarded file.
     bool mapped(HMODULE module) const {
-        if (!module || !handle) return false;
+        if (!module || !handle || (role == Role::Engine && module != engine_module())) return false;
         MEMORY_BASIC_INFORMATION info{};
         if (!VirtualQuery(module, &info, sizeof info) || info.Type != MEM_IMAGE ||
             info.AllocationBase != module) return false;
@@ -259,19 +300,83 @@ inline bool scan(Inventory& files, Role role, const wstring& dir) {
     return true;
 }
 
+// A bounded local snapshot checks the specific guarded build. It cannot
+// authenticate the launch itself or prove continuity between observations.
+struct Module {
+    HMODULE base{};
+    std::wstring path;
+};
+inline constexpr size_t max_modules = 2048;
+
+inline bool local_modules(std::vector<Module>& out) {
+    if (!out.empty()) return false;
+    HMODULE before[max_modules], after[max_modules];
+    DWORD bytes{}, again{};
+    const auto proc = GetCurrentProcess();
+    if (!EnumProcessModules(proc, before, sizeof before, &bytes) ||
+        !bytes || bytes > sizeof before || bytes % sizeof(HMODULE)) return false;
+    const size_t count = bytes / sizeof(HMODULE);
+    out.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (!before[i]) return false;
+        auto path = module_path(before[i]);
+        if (path.empty()) return false;
+        out.push_back({before[i], std::move(path)});
+    }
+    return EnumProcessModules(proc, after, sizeof after, &again) && again == bytes &&
+           std::equal(before, before + count, after);
+}
+
+// All rank DLLs must be mapped once from the guarded bin directory. Bind
+// each handle to its own file, including the anchor in the running engine.
+template<class Verify>
+inline bool rank_modules(const Inventory& list, const std::vector<Module>& loaded, Verify verify) {
+    size_t count = 0;
+    for (size_t i = 0; i < list.size(); ++i) {
+        const auto& f = list[i];
+        if (!rank_dll(f.role)) continue;
+        HMODULE base{};
+        for (const auto& m : loaded) {
+            if (!equal(leaf(m.path), leaf(f.name))) continue;
+            if (base || !m.base || !equal(m.path, f.name)) return false;
+            base = m.base;
+        }
+        if (!base || !verify(i, base)) return false;
+        ++count;
+    }
+    return count == std::size(kRankDlls);
+}
+
 // Baseline DS1214 names libr4d,libref. Registry::load_dirs inserts libgeneric
 // after its importer libr4d. With DSpark, dspark_layout also binds spechub's
 // position. Preserve one inventory order independent of the selected subset.
 inline constexpr wstring_view kKernelOrder[] = {L"libr4d.dll", L"libgeneric.dll", L"libref.dll"};
 
+// The separate, statically linked threaded observer has its own pinned set.
+enum class Program { Radiance, Threaded };
+inline bool scan_bin(Inventory& files, const wstring& bin, Program program) {
+    if (!scan(files, Role::Adjacent, bin)) return false;
+    size_t found = 0;
+    for (auto& f : files) {
+        const auto role = bin_role(leaf(f.name));
+        if (!rank_dll(role)) continue;
+        if (program != Program::Radiance || f.role != Role::Adjacent) return false;
+        f.role = role;
+        ++found;
+    }
+    // scan rejects duplicate basenames across all directories.
+    return program == Program::Threaded || found == std::size(kRankDlls);
+}
+
 // Include every DLL in the digest, even kernels filtered out after staging.
-inline bool inventory(const wstring& home, const wstring& bin, Inventory& out, bool draft = false) {
+inline bool inventory(const wstring& home, const wstring& bin, Inventory& out, bool draft = false,
+                      Program program = Program::Radiance) {
     if (!local(home) || !local(bin)) return false;
     Inventory files;
     if (!scan(files, Role::Kernel, home + L"\\kernels") ||
         !scan(files, Role::Architecture, home + L"\\architectures") ||
         !scan(files, Role::Quantizer, home + L"\\quantizers") ||
-        !scan(files, Role::Adjacent, bin)) return false;
+        !scan_bin(files, bin, program)) return false;
     const auto find = [&](Role r, wstring_view n) {
         return std::find_if(files.begin(), files.end(), [&](const Entry& f) {
             return f.role == r && equal(leaf(f.name), n);
@@ -659,7 +764,8 @@ inline bool registration(const std::vector<File>& images, const Plugins& plugins
     for (const auto& f : images) {
         if (i < std::size(kKernelOrder)) {
             if (f.role != Role::Kernel || !equal(leaf(f.name), kKernelOrder[i])) return false;
-        } else if (f.role == Role::Hip || f.role == Role::Adjacent || f.role == Role::Kernel) {
+        } else if (f.role == Role::Hip || f.role == Role::Adjacent || rank_dll(f.role) ||
+                   f.role == Role::Kernel) {
             continue;
         }
         if (i >= plugins.size()) return false;
@@ -724,9 +830,11 @@ class Frozen final {
         for (const auto& e : list_) {
             auto& f = images_.emplace_back();
             if (!f.acquire(e.role, e.name, left_))
-                return e.role == Role::Hip ? Error::Runtime : Error::Plugin;
+                return e.role == Role::Hip || detail::rank_dll(e.role) ? Error::Runtime : Error::Plugin;
             if (e.role == Role::Hip) ids_.runtime = f.sha;
         }
+        std::vector<detail::Module> loaded;
+        if (!detail::local_modules(loaded) || !rank_modules(loaded)) return Error::Module;
         ids_.executable = exe_.sha;
         if (!detail::manifest(images_, env_.home, ids_.plugins) ||
             !detail::configuration(exe_, profile_, model_, chat_, effective_, ids_.config, &companions_))
@@ -736,23 +844,25 @@ class Frozen final {
         return Error::Ok;
     }
 
-    // Inspect only the local process. No GetModuleHandle by basename: a
-    // search-path copy or duplicate HIP image must not satisfy the check.
+    bool rank_modules(const std::vector<detail::Module>& loaded) const {
+        return detail::rank_modules(list_, loaded, [&](size_t i, HMODULE base) {
+            return images_[i].mapped(base);
+        });
+    }
+
+    // Inspect only the local process. No GetModuleHandle by basename.
     bool modules(HMODULE hip) const {
-        if (!hip || !exe_.mapped(GetModuleHandleW(nullptr))) return false;
-        HMODULE loaded[2048];
-        DWORD bytes = 0;
-        if (!EnumProcessModules(GetCurrentProcess(), loaded, sizeof loaded, &bytes) ||
-            !bytes || bytes > sizeof loaded || bytes % sizeof(HMODULE)) return false;
+        std::vector<detail::Module> loaded;
+        if (!hip || !exe_.mapped(GetModuleHandleW(nullptr)) ||
+            !detail::local_modules(loaded) || !rank_modules(loaded)) return false;
         bool seen = false;
-        for (size_t i = 0; i < bytes / sizeof(HMODULE); ++i) {
-            const auto p = detail::module_path(loaded[i]);
-            if (p.empty()) return false;
+        for (const auto& m : loaded) {
             for (const auto& f : images_) {
-                if (!detail::equal(detail::leaf(p), detail::leaf(f.name))) continue;
-                if (!f.mapped(loaded[i])) return false;
+                if (detail::rank_dll(f.role) || !detail::equal(detail::leaf(m.path), detail::leaf(f.name)))
+                    continue;
+                if (!f.mapped(m.base)) return false;
                 if (f.role == Role::Hip) {
-                    if (seen || loaded[i] != hip) return false;
+                    if (seen || m.base != hip) return false;
                     seen = true;
                 }
             }
@@ -848,7 +958,7 @@ public:
         if (module) {
             const auto p = detail::module_path(module);
             for (const auto& f : images_)
-                if (f.role != Role::Adjacent && f.role != Role::Hip &&
+                if (detail::plugin(f.role) &&
                     detail::equal(p, f.name) && f.mapped(module)) return Error::Ok;
         }
         return Error::Module;

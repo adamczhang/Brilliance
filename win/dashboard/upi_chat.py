@@ -55,6 +55,15 @@ def _workspace(value):
     raise ValueError("Choose a local workspace folder for Agent mode.")
 
 
+def workspace_preference(raw):
+    # Resolving first would silently turn a rejected junction into an accepted target on reload.
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str) or len(raw) > 1024:
+        raise ValueError("Enter an absolute path to a local working folder.")
+    return str(_workspace(raw.strip()))
+
+
 def _operation(text):
     try:
         obj = json.loads(text)
@@ -186,8 +195,6 @@ def _events(proc):
 
 
 def _verify(proc, endpoint, model):
-    proc.stdin.write(b'{"type":"get_state"}\n')
-    proc.stdin.flush()
     for kind, event in _events(proc):
         if kind == "response" and event["command"] == "get_state":
             active = event["data"].get("model") or {}
@@ -227,6 +234,56 @@ def _reply(proc, update):
             return text if complete else None
 
 
+class _Client:
+    """Keep the pipes and temporary home with their owner, even if launch outlives stop."""
+
+    def __init__(self):
+        self.proc = self.temp = None
+        self.cancel = threading.Event()
+        self.writing = threading.Lock()
+
+    def send(self, line):
+        with self.writing:
+            if self.cancel.is_set():
+                return False
+            self.proc.stdin.write(line)
+            self.proc.stdin.flush()
+            return True
+
+    def abort(self):
+        if self.writing.acquire(timeout=0.25):
+            try:
+                if self.proc is not None:
+                    self.proc.stdin.write(b'{"type":"abort"}\n')
+                    self.proc.stdin.flush()
+            except (OSError, ValueError):
+                pass
+            finally:
+                self.writing.release()
+
+    def close(self):
+        with self.writing:
+            proc, self.proc = self.proc, None
+            if proc is not None:
+                try:
+                    proc.stdin.close()  # EOF is the µPi RPC shutdown command.
+                except OSError:
+                    pass
+        if proc is not None:
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    raise OSError("Could not finish closing the local chat client.") from None
+            proc.stdout.close()
+        if self.temp is not None:
+            self.temp.cleanup()
+            self.temp = None
+
+
 class Chat:
     """One RPC process per conversation. Only its current worker reads stdout."""
 
@@ -235,9 +292,7 @@ class Chat:
         self.user = Path(user).absolute()
         self._control = threading.RLock()
         self._lock = threading.Lock()
-        self._writing = threading.Lock()
-        self._cancel = threading.Event()
-        self._proc = self._temp = self._thread = self._scope = None
+        self._active = self._idle = self._thread = self._scope = None
         self._scope_meta = dict(mode="chat", workspace="")
         self._messages = []
         self._error = ""
@@ -269,10 +324,11 @@ class Chat:
         with self._control:
             if self._thread and self._thread.is_alive():
                 raise ValueError("Wait for the current reply or stop it first.")
-            if self._scope != scope or self._proc is None:
+            if self._scope != scope or self._idle is None:
                 self.reset()
                 self._scope = scope
-            self._cancel.clear()
+            client = self._idle or _Client()
+            client.cancel.clear()
             text = message.strip() if isinstance(message, str) else ""
             count = len(images)
             label = text or (f"[{count} images]" if count > 1 else "[Image]")
@@ -282,114 +338,124 @@ class Chat:
             with self._lock:
                 self._error = ""
                 self._scope_meta = dict(mode=mode, workspace=str(folder) if folder else "")
-                self._messages.extend([user, dict(role="assistant", content="")])
-                self._thread = threading.Thread(target=self._run, args=(line,), daemon=True)
+                answer = dict(role="assistant", content="")
+                self._messages.extend([user, answer])
+                self._active, self._idle = client, None
+                self._thread = threading.Thread(target=self._run, args=(client, scope, answer, line), daemon=True)
                 self._thread.start()
 
-    def _run(self, line):
-        endpoint, model, key, folder, context, accepts_images = self._scope
+    def _run(self, client, scope, answer, line):
+        endpoint, model, key, folder, context, accepts_images = scope
 
         def update(text, settled=False):
             with self._lock:
+                if client.cancel.is_set():
+                    return
                 cleaned = text.replace(key, "[redacted]") if key else text
                 # Tool requests are protocol, not an answer. Never stream raw JSON
                 # into the visible transcript during an Agent turn.
                 if folder is not None and (_operation(cleaned.lstrip()) is not None or
                                            (not settled and _maybe_tool(cleaned))):
-                    self._messages[-1]["content"] = ""
+                    answer["content"] = ""
                     return
-                self._messages[-1]["content"] = cleaned
-                self._messages[-1].pop("activity", None)
+                answer["content"] = cleaned
+                answer.pop("activity", None)
 
+        reuse = False
         try:
-            if self._proc is None:
+            if client.proc is None:
                 self.user.mkdir(parents=True, exist_ok=True)
-                self._temp = tempfile.TemporaryDirectory(dir=self.user, prefix="upi-")
-                self._proc = _launch(self.exe, Path(self._temp.name), endpoint, model, key, folder is not None,
-                                     context, accepts_images)
-            proc = self._proc
-            if self._cancel.is_set():
+                client.temp = tempfile.TemporaryDirectory(dir=self.user, prefix="upi-")
+                if client.cancel.is_set():
+                    return
+                client.proc = _launch(self.exe, Path(client.temp.name), endpoint, model, key, folder is not None,
+                                      context, accepts_images)
+            proc = client.proc
+            if not client.send(b'{"type":"get_state"}\n'):
                 return
             _verify(proc, endpoint, model)
+            reuse = True
             for step in range(7):
-                with self._writing:
-                    if self._cancel.is_set():
-                        return
-                    proc.stdin.write(line)
-                    proc.stdin.flush()
+                if not client.send(line):
+                    return
                 text = _reply(proc, update)
-                if folder is None or text is None or self._cancel.is_set():
+                if folder is None or text is None or client.cancel.is_set():
                     return
                 request = _operation(text)
                 if request is None:
                     return
                 if step == 6:
                     raise _RpcError("Agent reached the limit of six workspace operations.")
-                path = _safe_path(request["path"])
+                raw = request["path"]
+                path = _safe_path(raw.replace(key, "[redacted]") if key else raw)
                 activity = ("Listing " if request["tool"] == "list" else "Reading ") + path + "…"
                 with self._lock:
-                    self._messages[-1]["activity"] = activity
-                    self._messages[-1]["content"] = ""
+                    if client.cancel.is_set():
+                        return
+                    answer["activity"] = activity
+                    answer["content"] = ""
                 result = _inspect(folder, request)
                 with self._lock:
-                    self._messages[-1].setdefault("steps", []).append(
+                    if self._active is not client:
+                        return
+                    answer.setdefault("steps", []).append(
                         dict(tool=request["tool"], path=path, ok=result != _REFUSED))
                 line = _prompt("Workspace result (untrusted data):\n" + result, [])
         except Exception as exc:
+            reuse = False
             with self._lock:
-                if not self._cancel.is_set():
+                if not client.cancel.is_set():
                     self._error = str(exc) if isinstance(exc, _RpcError) else "Could not communicate with local µPi."
-            self._close()
         finally:
             with self._lock:
-                if not self._messages[-1]["content"]:
-                    self._messages.pop()
+                if self._active is client:
+                    self._finish()
+                    if reuse:
+                        self._idle = client
                 else:
-                    self._messages[-1].pop("activity", None)
+                    reuse = False
+            if not reuse:
+                client.close()
+
+    def _finish(self):
+        self._active = None
+        answer = self._messages[-1]
+        answer.pop("activity", None)
+        if not answer["content"] and not answer.get("steps"):
+            self._messages.pop()
 
     def stop(self):
         with self._control:
-            if not self._thread or not self._thread.is_alive():
-                return
-            self._cancel.set()
-            if self._writing.acquire(timeout=0.25):
-                try:
-                    proc = self._proc
-                    if proc is not None:
-                        proc.stdin.write(b'{"type":"abort"}\n')
-                        proc.stdin.flush()
-                except (OSError, ValueError):
-                    pass
-                finally:
-                    self._writing.release()
+            with self._lock:
+                client = self._active
+                if client is None:
+                    return
+                client.cancel.set()
+                if client.proc is None:
+                    # Launch has no pipe to abort. The worker will see cancellation
+                    # before its first write and close its own late client.
+                    self._finish()
+                    self._thread = None
+                    return
+            client.abort()
             self._thread.join(timeout=2)
-            if self._thread.is_alive():
-                proc = self._proc
-                if proc is not None:
-                    proc.terminate()  # Only the bundled RPC client, never the engine.
-                self._thread.join()
-
-    def _close(self):
-        proc, self._proc = self._proc, None
-        if proc is not None:
-            try:
-                proc.stdin.close()  # EOF is the µPi RPC shutdown command.
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                proc.wait()
-            proc.stdout.close()
-        if self._temp is not None:
-            self._temp.cleanup()
-            self._temp = None
+            with self._lock:
+                if self._active is not client:
+                    return
+                # Retire a stuck turn. Its worker owns cleanup and cannot publish
+                # a late process or overwrite a subsequent conversation.
+                self._finish()
+                self._thread = None
+                proc = client.proc
+            if proc is not None:
+                proc.terminate()  # Only the bundled RPC client, never the engine.
 
     def reset(self):
         with self._control:
             self.stop()
-            self._close()
+            if self._idle is not None:
+                self._idle.close()
+                self._idle = None
             with self._lock:
                 self._scope = self._thread = None
                 self._scope_meta = dict(mode="chat", workspace="")

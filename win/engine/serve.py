@@ -102,6 +102,8 @@ def executable(root, args):
         return candidate
     if args.exe:
         raise ValueError(f"-Exe {args.exe}: no such file")
+    if not processes.is_source_tree(root):
+        raise FileNotFoundError(f"The installed engine is unavailable at {candidate}. Check the installation.")
     raise FileNotFoundError(r"no radiance.exe beside this script (bin\) or in build-win\hip\bin")
 
 
@@ -163,7 +165,7 @@ def environment(lines, leaf, overrides):
                 raise ValueError(prefix + "choose the cards with -Bus (PCI buses) or -Device (HIP indices)")
             if key.startswith("BRILLIANCE_SERVER_"):
                 raise ValueError(prefix + "the listener and key come from the profile's server: block, or -Listen, -Port and -ApiKey")
-            if key in {"BRILLIANCE_DEVICE", "BRILLIANCE_MODEL_PATH", "BRILLIANCE_MODEL_NAME", "BRILLIANCE_MODEL_SPECULATION"}:
+            if key in {"BRILLIANCE_DEVICE", "BRILLIANCE_MODEL_PATH", "BRILLIANCE_MODEL_PATHS", "BRILLIANCE_MODEL_NAME", "BRILLIANCE_MODEL_SPECULATION"}:
                 raise ValueError(prefix + "-Cpu, -Model, -Fetch and -ModelName set it")
             reserved = {"DRAFT": "the drafter check", "SIDECAR": "-Sidecar and the sidecar check set it",
                         "ADAPTER": "the Looper adapter check", "TEMPLATE": "the chat template check"}
@@ -209,7 +211,7 @@ def server_options(a, config, lines):
     sources = {"BRILLIANCE_" + name: "-" + switch for name, switch in [
         ("SERVER_HOST", "Listen"), ("SERVER_PORT", "Port"), ("SERVER_API_KEY", "ApiKey"),
         ("DEVICE", "Cpu"), ("SERVER_KERNELS", "Cpu"), ("MODEL_SPECULATION", "Cpu"),
-        ("MODEL_PATH", "Model"), ("MODEL_NAME", "ModelName"), ("PPC", "Ppc"),
+        ("MODEL_PATH", "Model"), ("MODEL_PATHS", "ModelDir"), ("MODEL_NAME", "ModelName"), ("PPC", "Ppc"),
         ("MODEL_DRAFT", "Draft"), ("MODEL_SIDECAR", "Sidecar"), ("MODEL_TEMPLATE", "Template"),
         ("MODEL_ADAPTER", "Adapter")]}
     env = dict.fromkeys(sources)
@@ -231,6 +233,16 @@ def server_options(a, config, lines):
         env["BRILLIANCE_HF_CACHE"] = str(config.settings_hf_cache)
     sources.update(config.sources)
     return env, sources
+
+
+def resolution_report(files, route):
+    """Describe the chosen paths without repeating discovery or exposing the full environment."""
+    for entry in files.served:
+        yield f"serve: model {entry.name} = {entry.model} (from {entry.source or 'profile'})"
+    if route.provider:
+        yield f"serve: provider {route.provider} (model plugin {route.plugin or 'auto'})"
+    elif files.served:
+        yield "serve: provider chosen by the engine for each model"
 
 
 def plan(root, a, config, exe):
@@ -262,6 +274,10 @@ def plan(root, a, config, exe):
     if not server.get("BRILLIANCE_MODEL_PATH"):
         server["BRILLIANCE_MODEL_NAME"] = None
     report = details + ["serve: " + text for text in selection.card_lines]
+    # The same report reaches -WhatIf, the foreground console and Desktop's startup log.
+    for line in resolution_report(files, route):
+        print(line)
+        report.append(line)
     report.extend(f"serve: environment {k}={v}" for k, v in extra.items() if v)
     for key, value in server.items():
         if value:

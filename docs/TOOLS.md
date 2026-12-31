@@ -1,6 +1,6 @@
 # CLI Tools & Recipe Syntax
 
-Radiance installs **8 C++ binaries** (plus optional `rad-pdf` when built with `RAD_PDFIUM_DIR`) and the `rad-export` Python helper script, and builds 2 additional test/dev tools. Run `<tool> --help` for full option lists.
+This table covers Radiance source installations. The Brilliance Windows editions ship a subset of these tools. Run `<tool> --help` for full option lists.
 
 ## Installed Tools
 
@@ -9,7 +9,7 @@ Radiance installs **8 C++ binaries** (plus optional `rad-pdf` when built with `R
 | `rad-info` | Inspect `.rad` container metadata, tensors, vocab, recipes, unreferenced holes, or loaded plugins and their options (`--plugins`) |
 | `rad-convert` | Convert and quantise Hugging Face / GGUF checkpoints (plus vision towers & drafters) into `.rad` containers |
 | `rad-sidecar` | Quantise selected plain weights of an existing `.rad` into a sidecar `.rad` (`weight-sidecar`) |
-| `rad-drafter` | Write a Mistral-format EAGLE draft head as a drafter `.rad` of its own, served beside the model with `draft-model` |
+| `rad-drafter` | Write a Mistral-format EAGLE draft head as a drafter `.rad` of its own, served beside the model with `draft-model`. Omitted from Windows installations. |
 | `rad-kbench` | Verify kernel correctness against `libref` and benchmark throughput/bandwidth (`--bench`, `--report`) |
 | `rad-tune` | Auto-tune kernel `RadTunable` axes for a model's declared shapes on the local GPU |
 | `rad-schemas` | Print and diff op schemas declared by kernel `.so` plugins |
@@ -110,6 +110,8 @@ rad-sidecar model.rad -o adapter.rad --add extra.safetensors   # tensors the con
 ---
 
 ## `rad-drafter`
+
+On Windows, use the Mistral profile's `-Fetch` option to download the preconverted EAGLE companion, or choose the profile with embedded EAGLE weights. Neither Windows edition includes the converter. The following example applies to source installations that include it.
 
 Writes a Mistral-format EAGLE draft head (`params.json` and `consolidated.safetensors`, FP8 with one scale a tensor) as a drafter container of its own: every entry under `draft.`, the linears as llama.cpp blocks (`--type`, q8_0 by default), the norms f32. The model container is only read, for the target it names. Serve it with `draft-model:` beside the model's `model:`:
 

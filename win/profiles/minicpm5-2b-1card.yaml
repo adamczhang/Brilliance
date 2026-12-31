@@ -37,7 +37,7 @@ server:
   port: 8000
 models:
   minicpm5-2b:
-    model: D:/models/hf/StillDeadcode/minicpm5-2b-iq8r/minicpm5-2b-iq8r.rad
+    model: brl://hf/StillDeadcode/minicpm5-2b-iq8r/minicpm5-2b-iq8r.rad
     tp: 1
     # max-num-seqs 4 -> 8 (0.4.2; the 0.4.1 speed card's check, 2026-12-06, bus 6): eight requests at
     # once raised the total 70% over four (1,669 against 982 tok/s), with no refusal, and the KV cache

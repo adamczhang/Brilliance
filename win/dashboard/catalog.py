@@ -14,7 +14,7 @@ from pathlib import Path, PureWindowsPath
 import repo_aliases  # Establish Desktop's trusted engine package before importing its resolver.
 from engine import profile_index
 from engine.model_files import (
-    BUILTIN_BYTES, CATALOG_VERSION, COMPANIONS, FETCH, MODEL_CATALOG_SCHEMA, MODEL_ENTRY, MODEL_PROVIDERS,
+    BUILTIN_BYTES, CATALOG_VERSION, COMPANIONS, FETCH, MODEL_CATALOG_SCHEMA, MODEL_ENTRY, MODEL_PROVIDERS, PORTABLE,
     SETTING, VARIANT_WORDS, VERSIONED_LOCAL, ModelCatalog, canonical_profile, canonical_profile_map, companion_plan,
     deepseek_tp4_ram, download_info, download_target, load_model_catalog, local_path, models_in, parse_model_catalog,
     pipeline_required, profile_downloads, profile_providers, profile_sources, repo_names, safe_local_dir,
@@ -438,6 +438,8 @@ class Profile:
                        if (m := SETTING.fullmatch(s))}
             target = options.get("model", "")
             selected = None
+            if target.startswith(PORTABLE) and not target.lower().endswith(".rad"):
+                selected = select_local_model(target, roots, win)
             if target.lower().endswith(".rad"):
                 filename = target.replace("\\", "/").rsplit("/", 1)[-1]
                 if primary is None and self.source == "Built-in":
@@ -454,7 +456,7 @@ class Profile:
                 selected = select_local_model(target, roots, win, primary, metadata)
             model = MODEL_ENTRY.fullmatch(lines[start])[1].strip("\"'")
             try:
-                detected_bytes = selected.stat().st_size if selected is not None else None
+                detected_bytes = selected.stat().st_size if selected is not None and selected.is_file() else None
             except OSError:
                 selected, detected_bytes = None, None
             entries.append({
@@ -553,9 +555,15 @@ class Profile:
         prefix = (0 if options.get("no-prefix-cache", "").lower() == "true"
                   else int(options.get("prefix-cache-mib", 0)))
         handoff = int(options.get("handoff-pool-mib", 0))
-        pinned = (pool + prefix + handoff) << 20
-        ppc = self._split(source, options, ranks, pinned)
+        # auto.cpp chooses the process layout from the one-process request, even
+        # if the handoff pool will be inactive without a host prefix tier.
+        ppc = self._split(source, options, ranks, (pool + prefix + handoff) << 20)
         followers = ranks - 1 if ppc else 0
+        if not prefix:
+            handoff = 0
+        # engine_kv.cpp opens a whole parcel pool in each process. Count the logical
+        # prefix tier once here. profile_fit also checks the cost of replicated KV.
+        pinned = (pool + prefix + (1 + followers) * handoff) << 20
         if self.budget is None:
             floor = HOST_RAM_FLOOR_MIB << 20
             misc = (HOST_MISC_MIB + followers * PPC_FOLLOWER_MISC_MIB) << 20
@@ -638,7 +646,7 @@ def preset_display(data):
 
 
 class Catalog:
-    def __init__(self, win, user, configured_dirs=(), desktop=False, exe=None, *, checkout=None):
+    def __init__(self, win, user, configured_dirs=(), desktop=False, exe=None, *, checkout=None, desktop_user=None):
         self.win = win
         self.checkout = not (win / "MANIFEST.json").exists() if checkout is None else checkout
         self.model_metadata = load_model_catalog(win)
@@ -654,10 +662,12 @@ class Catalog:
         values = effective(settings)
         self.default_profile = values["profile_default"][0]
         store, source = values["model_dir"]
-        # Desktop's portable default is the only difference from CLI precedence.
-        self.download_root = str(user / "models") if desktop and source == "default" else store or ""
+        # Server owns settings and custom profiles. Keep Desktop's portable downloads discoverable
+        # when switching engines, including after a store is configured.
+        portable_models = str((desktop_user or user) / "models")
+        self.download_root = portable_models if desktop and source == "default" else store or ""
         self.configured_dirs = (*configured_dirs, self.download_root, default_model_dir(),
-                                str(user / "models"), str(win / "models"))
+                                str(user / "models"), portable_models, str(win / "models"))
         self.user = user
         self.stores = {}
         # The machine reading: "unread", "reading", "read", "failed" (retry_at says when, None for never) or

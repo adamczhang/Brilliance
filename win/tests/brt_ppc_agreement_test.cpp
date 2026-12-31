@@ -154,7 +154,7 @@ struct Fixture {
         e.binding.fill(86);
         a.inputs = e.binding;
         a.files.binding.fill(87);
-        approved.resize(overlay ? 76 : 75);
+        approved.resize(ag::detail::plugins(family) + std::size(images::detail::adjacent) + 1);
         for (std::size_t i = 0; i < approved.size(); ++i)
             approved[i].fill(static_cast<std::uint8_t>(i + 1));
         a.files.bytes = approved;
@@ -555,6 +555,9 @@ TEST(w6_fail_before_inspection_on_stale_or_unwitnessed_inputs) {
     reject([](auto& f) { f.a.files.binding = {}; });
     reject([](auto& f) { f.approved.pop_back(); });
     reject([](auto& f) { f.approved[0][0] ^= 1; });
+    for (size_t i = 0; i < std::size(images::detail::adjacent); ++i)
+        if (images::detail::id::rank_dll(images::detail::adjacent[i]))
+            reject([i](auto& f) { f.approved[f.local.trace.count + i][0] ^= 1; });
     reject([](auto& f) { f.a.files.bytes[2] = f.approved[2] = {}; });
     reject([](auto& f) { f.a.files.bytes[1][4] ^= 1; f.approved = f.a.files.bytes; });
     reject([](auto& f) { f.local.use.rank = 2; });

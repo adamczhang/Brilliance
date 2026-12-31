@@ -22,6 +22,8 @@ SHA = "a" * 40
 def connected_engine(options, win, user=None):
     """Inert fixture roots stand in for a connected engine; production validation stays strict."""
     root = Path(win)
+    (root / "bin").mkdir(exist_ok=True)
+    (root / "bin/radiance.exe").touch()
     return {"connected": True, "root": str(root),
             "exe": str(getattr(options, "exe", None) or root / "bin/radiance.exe"),
             "selection": None, "installation": str(root), "source": "packaged", "reason": "", "detail": ""}
@@ -75,6 +77,9 @@ class LocalProfileTests(unittest.TestCase):
         self.assertEqual((item["host_pool_mib"], item["prefix_cache_mib"]), (18432, 8192))
         item.update(pin_room=12 * GIB, pin_ranks=2)
         self.assertIn("13312 MiB", profile_fit(item, CARDS)["reason"])
+        # An even KV split would fit in 13 GiB. Replicated groups can push a rank up to 17 GiB.
+        self.assertEqual(profile_fit(dict(item, pin_room=13 * GIB), CARDS, 128 * GIB)["state"], "unknown")
+        self.assertEqual(profile_fit(dict(item, pin_room=17 * GIB), CARDS, 128 * GIB)["state"], "fits")
 
 
     def test_fit_counts_only_usable_model_cards(self):
@@ -283,7 +288,7 @@ class DashboardProfileTests(DashboardFixture):
         win = Path(__file__).resolve().parents[1]
         source = (win / f"profiles/{name}.yaml").read_text(encoding="utf-8")
         package = self.root / "package"
-        (package / f"profiles/{name}.yaml").write_text(source.replace("D:/models/hf/", "absent/hf/"), encoding="utf-8")
+        (package / f"profiles/{name}.yaml").write_text(source.replace("brl://hf/", "absent/hf/"), encoding="utf-8")
         (package / "share/radiance/architectures/relicy2k.dll").touch()
         profiles = self.app.catalog_view()["profiles"]
         item = next(p for p in profiles if p["profile"] == name)
@@ -317,7 +322,7 @@ class DashboardProfileTests(DashboardFixture):
         win = Path(__file__).resolve().parents[1]
         source = (win / f"profiles/{name}.yaml").read_text(encoding="utf-8")
         package = self.root / "package"
-        (package / f"profiles/{name}.yaml").write_text(source.replace("D:/models/hf/", "absent/"), encoding="utf-8")
+        (package / f"profiles/{name}.yaml").write_text(source.replace("brl://hf/", "absent/"), encoding="utf-8")
         (package / "share/radiance/architectures/mistrallarge5.dll").touch()
         profiles = self.app.catalog_view()["profiles"]
         item = next(p for p in profiles if p["profile"] == name)
@@ -373,12 +378,12 @@ class DashboardProfileTests(DashboardFixture):
                                       f"num-speculative-tokens: {depth}\n    draft-window: {window}")
             self.assertEqual(mtp.split("server:", 1)[1], expected.split("server:", 1)[1])
             self.assertIn(digest, mtp)
-            (package / mtp_file).write_text(mtp.replace("D:/models/hf/", "absent/"), encoding="utf-8")
+            (package / mtp_file).write_text(mtp.replace("brl://hf/", "absent/"), encoding="utf-8")
             for key, value in (("process-per-card", "false"), ("tp-wire", "exact"),
                                ("num-speculative-tokens", "0"),
                                ("mm-max-patches", "12100" if arch == "nemochonk_ktq" else "0")):
                 self.assertRegex(source, rf"(?m)^ +{key}: +{value}[ \t]*(?:#.*)?$")
-            (package / relative).write_text(source.replace("D:/models/hf/", "absent/"), encoding="utf-8")
+            (package / relative).write_text(source.replace("brl://hf/", "absent/"), encoding="utf-8")
             (package / f"share/radiance/architectures/{arch}.dll").touch()
             profiles = self.app.catalog_view()["profiles"]
             item = next(p for p in profiles if p["profile"] == name)
@@ -417,7 +422,7 @@ class DashboardProfileTests(DashboardFixture):
             with self.subTest(profile=name):
                 source = (Path(__file__).resolve().parents[1] / f"profiles/{name}.yaml").read_text(encoding="utf-8")
                 profile_path = self.root / f"package/profiles/{name}.yaml"
-                profile_path.write_text(source.replace("D:/models/hf/", "absent/"), encoding="utf-8")
+                profile_path.write_text(source.replace("brl://hf/", "absent/"), encoding="utf-8")
                 profiles = self.app.catalog_view()["profiles"]
                 item = next(item for item in profiles if item["profile"] == name)
                 self.assertIsNone(item["entries"][0]["detected"])
@@ -464,7 +469,7 @@ class DashboardProfileTests(DashboardFixture):
         for name in names:
             relative = f"profiles/{name}.yaml"
             source = (win / relative).read_text(encoding="utf-8")
-            (package / relative).write_text(source.replace("D:/models/hf/", "absent/"), encoding="utf-8")
+            (package / relative).write_text(source.replace("brl://hf/", "absent/"), encoding="utf-8")
             download, = catalog.profile_downloads(source, "Built-in")
             local = self.root / "store" / download["repo"] / download["file"]
             local.parent.mkdir(parents=True)
@@ -489,7 +494,7 @@ class DashboardProfileTests(DashboardFixture):
         for name in (base, newer):
             relative = f"profiles/{name}.yaml"
             source = (win / relative).read_text(encoding="utf-8")
-            (package / relative).write_text(source.replace("D:/models/hf/", "absent/"), encoding="utf-8")
+            (package / relative).write_text(source.replace("brl://hf/", "absent/"), encoding="utf-8")
         folder = self.root / "store" / ModelCatalogMetadataTests.REPO
         local = folder / "v2.3" / ModelCatalogMetadataTests.FILE
         local.parent.mkdir(parents=True)

@@ -61,7 +61,7 @@ class Owner final {
         std::vector<modules::Module> loaded;
         auto exe = GetModuleHandleW(nullptr);
         return stable() && executable_.mapped(exe) && modules::local_modules(loaded) &&
-            modules::match_modules(ordered_, bin_, exe, live_, loaded, [&](size_t i, HMODULE h) {
+            modules::match_modules<id::Program::Threaded>(ordered_, bin_, exe, live_, loaded, [&](size_t i, HMODULE h) {
                 auto* f = i+1 == ordered_.size() ? &executable_ : find(ordered_[i].name);
                 return f && f->mapped(h);
             });
@@ -80,7 +80,8 @@ public:
         bin_ = exe.substr(0, exe.rfind(L'\\'));
         uint64_t left = id::kTotal;
         if (!executable_.acquire(Role::Exe, exe, left) || executable_.stamp.links != 1 ||
-            !id::inventory(home_, bin_, inventory_) || inventory_.size() != 74) return refuse();
+            !id::inventory(home_, bin_, inventory_, false, id::Program::Threaded) ||
+            inventory_.size() != 74) return refuse();
         files_.reserve(inventory_.size());
         for (const auto& e : inventory_) {
             auto& f = files_.emplace_back();
@@ -91,7 +92,7 @@ public:
             if (e.role != Role::Hip && e.role != Role::Adjacent) ordered_.push_back(e);
         }
         if (!detail::approved(files_) || ordered_.size() != live_.size()) return refuse();
-        for (auto leaf : modules::adjacent) {
+        for (auto leaf : modules::threaded_adjacent) {
             auto* f = find(bin_ + L"\\" + leaf);
             if (!f) return refuse();
             ordered_.push_back({f->role, f->name});
@@ -104,7 +105,7 @@ public:
     [[nodiscard]] bool stable() const {
         id::Inventory now;
         if (!held_ || finished_ || failed_ || !executable_.stable() ||
-            !id::inventory(home_, bin_, now) || now != inventory_) return false;
+            !id::inventory(home_, bin_, now, false, id::Program::Threaded) || now != inventory_) return false;
         for (const auto& f : files_) if (!f.stable()) return false;
         return true;
     }

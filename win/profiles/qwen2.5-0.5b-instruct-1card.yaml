@@ -1,13 +1,13 @@
 # Brilliance profile: Qwen2.5 0.5B Instruct on one Radeon AI PRO R9700.
 # BF16 checkpoint for chat and tools. One request at a time, up to 8,192 tokens.
 # Use a local checkpoint folder containing the weights, configuration and tokenizer.
-#   .\serve.ps1 qwen2.5-0.5b-instruct-1card -Bus 3 -Model D:/models/hf/Qwen/Qwen2.5-0.5B-Instruct
+#   .\serve.ps1 qwen2.5-0.5b-instruct-1card -Bus 3 -Model .\models/Qwen/Qwen2.5-0.5B-Instruct
 server:
   host: 127.0.0.1
   port: 8000
 models:
   q25:
-    model: D:/models/hf/Qwen/Qwen2.5-0.5B-Instruct
+    model: brl://hf/Qwen/Qwen2.5-0.5B-Instruct
     tp: 1
     max-num-seqs: 1
     max-model-len: 8192

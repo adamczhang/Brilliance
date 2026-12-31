@@ -10,12 +10,14 @@
 
   Pass -Toolchain, -WebView2Sdk, -UpiExe and -UpiLicense when the pinned local inputs
   are outside their default locations. -UpiLicense defaults beside -UpiExe.
+  Use -DeveloperInputs for a local stage with discovered CRT and an unverified SDK.
 #>
 [CmdletBinding()]
 param(
   [string]$OutDir = '',
   [string]$StageDir = '',
   [string]$Toolchain = '',
+  [switch]$DeveloperInputs,
   [string]$WebView2Sdk = '',
   [string]$UpiExe = '',
   [string]$UpiLicense = ''
@@ -28,14 +30,14 @@ if (-not $Toolchain) { $Toolchain = Join-Path $repo '.toolchain\toolchain.json' 
 if (-not $WebView2Sdk) { $WebView2Sdk = Join-Path $repo '.toolchain\webview2' }
 if (-not $UpiExe) { $UpiExe = Join-Path $repo '.toolchain\upi\upi.exe' }
 if (-not $OutDir) { $OutDir = Join-Path $repo 'dist\desktop-stage' }
-$OutDir = [IO.Path]::GetFullPath($OutDir)
+$OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
 if (-not $StageDir) { $StageDir = Join-Path $OutDir 'stage' }
-$StageDir = [IO.Path]::GetFullPath($StageDir)
+$StageDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StageDir)
 $desktopBuild = Join-Path $OutDir 'dashboard-app'
 
 $desktopStage = & (Join-Path $PSScriptRoot 'stage-desktop.ps1') `
   -StageDir $StageDir -DesktopBuildDir $desktopBuild -Toolchain $Toolchain `
-  -WebView2Sdk $WebView2Sdk -UpiExe $UpiExe -UpiLicense $UpiLicense -Standalone
+  -WebView2Sdk $WebView2Sdk -UpiExe $UpiExe -UpiLicense $UpiLicense -Standalone -DeveloperInputs:$DeveloperInputs
 if (-not $?) { throw 'win/app/stage-desktop.ps1 failed' }
 
 # The staged private Python runs the same stdlib audit the full package uses.
@@ -45,6 +47,7 @@ if ($LASTEXITCODE -ne 0) { throw "package_audit.py failed on $StageDir (exit $LA
 Write-Host "== stage-only Desktop: $StageDir"
 Write-Host '== entrypoint: "Brilliance Desktop.exe" in that folder (standalone)'
 return [ordered]@{
+  developerInputs = [bool]$DeveloperInputs
   stageDir        = $StageDir
   desktopBuildDir = $desktopStage.desktopBuildDir
 }

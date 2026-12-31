@@ -31,5 +31,5 @@ server:
   port: 8000
 models:
   sdxl:
-    model: D:/models/hf/stabilityai/stable-diffusion-xl-base-1.0/sdxl-base-1.0-bf16.rad
+    model: brl://hf/stabilityai/stable-diffusion-xl-base-1.0/sdxl-base-1.0-bf16.rad
     tp: 1

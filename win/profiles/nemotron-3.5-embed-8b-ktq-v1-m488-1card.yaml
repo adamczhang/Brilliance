@@ -9,7 +9,7 @@ server:
   port: 8000
 models:
   nemotron-3.5-embed-8b-ktq-v1-m488:
-    model: D:/models/hf/ktquant/nemotron-3.5-embed-8b-ktq/nemotron-3.5-embed-8b-ktq-v1-m488.rad
+    model: brl://hf/ktquant/nemotron-3.5-embed-8b-ktq/nemotron-3.5-embed-8b-ktq-v1-m488.rad
     tp: 1
     max-model-len: 8192
     max-num-seqs: 4

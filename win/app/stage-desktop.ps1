@@ -19,6 +19,7 @@ param(
   [Parameter(Mandatory)][string]$WebView2Sdk,
   [Parameter(Mandatory)][string]$UpiExe,
   [string]$UpiLicense = '',
+  [switch]$DeveloperInputs,
   [switch]$Standalone
 )
 
@@ -31,7 +32,7 @@ $repo = Split-Path -Parent $win
 function Resolve-LocalInput([string]$path, [string]$label) {
   if (-not $path) { throw "$label is required" }
   if (-not (Test-Path -LiteralPath $path)) { throw "$label not found: $path" }
-  return (Resolve-Path -LiteralPath $path).Path
+  return (Resolve-Path -LiteralPath $path).ProviderPath
 }
 function Assert-LocalFile([string]$path, [string]$label) {
   if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "$label not found: $path" }
@@ -59,6 +60,8 @@ function Get-CrtRedistDir([object]$tool) {
   throw 'the VC++ runtime DLLs (Microsoft.VC*.CRT) were not found under VCToolsRedistDir or the toolchain VS root'
 }
 
+. (Join-Path $win 'package-inputs.ps1')
+if (!$DeveloperInputs) { $pins = Read-ReleaseLock }
 $Toolchain = Resolve-LocalInput $Toolchain 'toolchain.json'
 $WebView2Sdk = Resolve-LocalInput $WebView2Sdk 'WebView2 SDK'
 Assert-LocalFile $UpiExe 'microPi executable'
@@ -78,8 +81,8 @@ function Assert-UpiFiles([string]$exe, [string]$license) {
   }
 }
 Assert-UpiFiles $UpiExe $UpiLicense
-$StageDir = [IO.Path]::GetFullPath($StageDir)
-$DesktopBuildDir = [IO.Path]::GetFullPath($DesktopBuildDir)
+$StageDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StageDir)
+$DesktopBuildDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DesktopBuildDir)
 if ($Standalone) {
   # Keep compiler scratch and unselected build outputs outside the standalone payload.
   $buildPath = $DesktopBuildDir.TrimEnd('\') + '\'
@@ -93,6 +96,11 @@ if ($Standalone) {
   }
 }
 New-StageDir $StageDir | Out-Null
+if (!$DeveloperInputs) {
+  $null = Get-DirectInputPath $StageDir
+  New-StageDir $DesktopBuildDir | Out-Null
+  $null = Get-DirectInputPath $DesktopBuildDir
+}
 
 $webview2SdkVersion = '1.0.2903.40'
 foreach ($sdkFile in 'LICENSE.txt', 'NOTICE.txt', 'build\native\include\WebView2.h',
@@ -103,6 +111,18 @@ if (-not $Standalone) {
   Assert-LocalFile (Join-Path $StageDir 'runtime\python\python.exe') 'shared Python runtime (stage-python.ps1 -Server)'
 }
 
+$handles = [Collections.Generic.List[IO.Stream]]::new()
+# The standalone Python stage also rereads toolchain.json. Hold the checked
+# inputs until that stage and both WebView2 notice copies have completed.
+try {
+  if (!$DeveloperInputs) {
+    $handles.Add([IO.File]::Open($Toolchain, 'Open', 'Read', 'Read'))
+    $tool = [IO.File]::ReadAllText($Toolchain) | ConvertFrom-Json
+    $crtDir = Resolve-ReleaseCrt $tool $pins
+    Assert-ReleaseSdk $WebView2Sdk $pins $handles
+    # webview.cpp uses a quoted include, so the source directory wins over /imsvc.
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'WebView2.h')) { throw 'Local header shadows WebView2 SDK' }
+  }
 Write-Host '== Desktop: building native host (win/app/build.ps1)'
 try {
   & (Join-Path $PSScriptRoot 'build.ps1') -Toolchain $Toolchain -WebView2Sdk $WebView2Sdk -OutDir $DesktopBuildDir | Out-Host
@@ -122,11 +142,15 @@ Copy-Item -LiteralPath (Join-Path $DesktopBuildDir 'bin\BrillianceDashboard.exe'
 
 if ($Standalone) {
   # Full already has the CRT in bin\.
-  $tool = Get-Content -LiteralPath $Toolchain -Raw -Encoding UTF8 | ConvertFrom-Json
-  $crtDir = Get-CrtRedistDir $tool
-  foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+  if ($DeveloperInputs) {
+    $tool = Get-Content -LiteralPath $Toolchain -Raw -Encoding UTF8 | ConvertFrom-Json
+    $crtDir = Get-CrtRedistDir $tool
+  }
+  $desktopDlls = 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
+  foreach ($dll in $desktopDlls) {
     Assert-LocalFile (Join-Path $crtDir $dll) "VC++ CRT's $dll"
-    Copy-Item -LiteralPath (Join-Path $crtDir $dll) -Destination $bin
+    if ($DeveloperInputs) { Copy-Item -LiteralPath (Join-Path $crtDir $dll) -Destination $bin }
+    else { Copy-PinnedFile (Join-Path $crtDir $dll) (Join-Path $bin $dll) $pins.dlls.$dll }
   }
   & (Join-Path $PSScriptRoot 'stage-python.ps1') -Server -Standalone -StageDir $StageDir -Toolchain $Toolchain | Out-Null
   if (-not $?) { throw 'win/app/stage-python.ps1 failed' }
@@ -137,6 +161,9 @@ New-StageDir $thirdParty | Out-Null
 # These two rules are also in win/package.ps1, where win/tools/gate_checks/runtime_licences.py reads them.
 Copy-Item -LiteralPath (Join-Path $WebView2Sdk 'LICENSE.txt') -Destination (Join-Path $thirdParty 'WebView2.LICENSE.txt')
 Copy-Item -LiteralPath (Join-Path $WebView2Sdk 'NOTICE.txt') -Destination (Join-Path $thirdParty 'WebView2.NOTICE.txt')
+} finally {
+  foreach ($handle in $handles) { $handle.Dispose() }
+}
 
 $upiDir = Join-Path $StageDir 'tools\upi'
 New-StageDir $upiDir | Out-Null
@@ -202,7 +229,14 @@ if ($Standalone) {
   }
 }
 
+if (!$DeveloperInputs) {
+  Assert-ReleaseSdk $WebView2Sdk $pins
+  Assert-StagedSdk $StageDir $pins
+  if ($Standalone) { Assert-StagedCrt $StageDir $pins -Standalone }
+}
+
 return [ordered]@{
+  developerInputs = [bool]$DeveloperInputs
   desktopBuildDir = $DesktopBuildDir
   upi = $upi
 }

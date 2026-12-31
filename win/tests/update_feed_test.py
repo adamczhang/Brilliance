@@ -54,6 +54,9 @@ class ReleaseSelection(unittest.TestCase):
         self.assertEqual(v.text, "2026.12.18-r2")
         self.assertEqual(feed.compare(v, feed.version("2026.12.18")), 0)
         self.assertEqual(feed.installed_version("2026.12.19-r2").pre, "r2")
+        hotfix = feed.installed_version("2026.12.30-r2")
+        self.assertEqual(feed.compare(hotfix, feed.version("2026.12.30")), 0)
+        self.assertLess(feed.compare(hotfix, feed.version("2026.12.31")), 0)
         for bad in (None, 5, {}, "v", "1.2", "v1.2.3/other", "1.2.3+build"):
             self.assertIsNone(feed.version(bad))
 

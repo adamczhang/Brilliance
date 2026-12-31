@@ -138,7 +138,8 @@ function(brl_check_registrations)
          CONTENT "${contents}\n" NEWLINE_STYLE UNIX)
   endforeach()
 
-  set(programs radiance rad-convert rad-info rad-schemas)
+  get_target_property(leaves brl_engine BRL_RANK_LEAVES)
+  set(programs radiance brl_engine ${leaves} rad-convert rad-info rad-schemas)
   add_dependencies(brl-engine ${programs})
   install(TARGETS ${programs} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
           COMPONENT brl-engine EXCLUDE_FROM_ALL)

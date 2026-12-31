@@ -62,7 +62,7 @@ server:
   port: 8000
 models:
   muse-glimmer-1.5:
-    model: D:/models/hf/Tangenius/Muse-Glimmer-1.5-30B-U5-DFlash2-Radiance/muse15-u5.rad
+    model: brl://hf/Tangenius/Muse-Glimmer-1.5-30B-U5-DFlash2-Radiance/muse15-u5.rad
     tp: 1
     max-num-seqs: 16
     max-model-len: 262144

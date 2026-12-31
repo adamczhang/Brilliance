@@ -287,7 +287,9 @@ try {
   $rxProfile = Join-Path $tmp 'rx7900.yaml'
   [IO.File]::WriteAllText($rxProfile, "server:`n  kernels: libr3d`nmodels:`n  a:`n    model: $model`n")
   $r = Serve @($rxProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
-  Check ($r.Rc -ne 0 -and (HasW $r.Out 'gfx1100 source build') -and (HasW $r.Out 'libr3d.dll') -and
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'source build') -and (HasW $r.Out 'libr3d.dll') -and
+         (HasW $r.Out 'gfx1100') -and (HasW $r.Out 'gfx1101') -and (HasW $r.Out 'gfx1102') -and
+         (HasW $r.Out '7650 GRE') -and
          -not (HasW $r.Out 'Extract the whole Brilliance ZIP again')) "RX 7900 on an RDNA4 package explains the source build:`n$($r.Out)"
 
   $pk = Join-Path $tmp 'ktq named.yaml'

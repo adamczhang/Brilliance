@@ -26,7 +26,7 @@ CHROME = os.getenv("BRILLIANCE_COMPOSER_TEST_CHROME")
 
 def isolated_profile_info(path, root):
     """Read a built-in profile with its configured path redirected into a temporary store."""
-    source = path.read_text(encoding="utf-8-sig").replace("D:/models/hf/", root.as_posix() + "/hf/")
+    source = path.read_text(encoding="utf-8-sig").replace("brl://hf/", root.as_posix() + "/hf/")
     return Profile(path, "Muse Glimmer 1.5 30B", "Built-in", 26.68).info([root], WIN, source=source)
 
 
@@ -138,7 +138,7 @@ class CatalogFamilyTests(unittest.TestCase):
         download, = item["downloads"]
         self.assertEqual(entry["id"], "muse-glimmer-1.5")
         self.assertEqual(entry["defaults"], {"tp": "1", "max-model-len": "32768", "max-num-seqs": "1"})
-        self.assertEqual(entry["configured"], f"D:/models/hf/{download['repo']}/{download['file']}")
+        self.assertEqual(entry["configured"], f"brl://hf/{download['repo']}/{download['file']}")
 
     def test_glimmer_m595_shared_download(self):
         rows = {item["profile"]: item for item in self.items if item["family"] == "Muse Glimmer 1.5 30B"}

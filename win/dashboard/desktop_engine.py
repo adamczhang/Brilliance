@@ -21,7 +21,8 @@ import sys
 from pathlib import Path
 
 import repo_aliases  # Establish Desktop's trusted engine package before importing shared helpers.
-from engine import processes
+from engine import components, processes
+from engine.settings import user_dir
 from user_data import atomic_bytes
 
 SELECTION_NAME = "desktop-engine.json"
@@ -150,7 +151,11 @@ def _engine_files_ok(candidate):
             and all(isinstance(files.get(name), str) and SHA256.fullmatch(files[name])
                     for name in MANIFEST_KEYS)):
         return False
-    if not all(_entry_ok(candidate / name) for name in (*MANIFEST_KEYS, *MANAGEMENT_FILES)):
+    try:
+        images = components.rank_images(data, current="verified_inputs" in data or "developer_inputs" in data)
+    except ValueError:
+        return False
+    if not all(_entry_ok(candidate / name) for name in (*images, MANAGER, PYTHON, *MANAGEMENT_FILES)):
         return False
     if not any(_entry_ok(candidate / name) for name in ("libexec/brilliance/repo-aliases.json",
                                                        "libexec/repo-aliases.json")):
@@ -265,6 +270,13 @@ def source_executable(win):
 
 def selection_path(user_dir):
     return Path(user_dir) / "dashboard" / SELECTION_NAME
+
+
+def engine_user_dir(engine, desktop_user):
+    """Match serve.py for a selected Server, including a pinned versions/<version> root."""
+    if engine["source"] == "selected":
+        return user_dir(Path(engine["root"]))
+    return desktop_user
 
 
 def read_selection(user_dir):

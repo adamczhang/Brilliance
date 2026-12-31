@@ -1,5 +1,9 @@
 # Brilliance Server
 
+**RX 7000 users:** GPU acceleration in Full and Server requires RDNA 4.
+For [experimental RDNA 3 builds](https://github.com/adamczhang/Brilliance/blob/v2026.12.31/README.md#rdna-3-on-windows) use the source launcher
+`.\win\serve.cmd`. The packaged commands below assume Full or Server.
+
 Run a model from PowerShell in either **Full** or **Server**. Open the folder
 containing `Brilliance Server.cmd` in File Explorer, type `powershell` in the
 address bar and press Enter. Keep using this installation root after an update.
@@ -331,6 +335,24 @@ example puts the file at the path above.
   folder. Use `model-revision:` to pin a revision and `download-dir:` under
   `server:` to select a cache. For multiple containers, select one file as
   in the Qwen example.
+
+### Portable model references
+
+`brl://hf/org/repo/model.rad` names a local file. Opening the reference alone never
+downloads it. Use forward slashes and at least two path components. Both readers
+reject empty components, trailing dots or spaces, Windows device names such as
+`CON.rad`, control characters and the characters `< > " | ? * # : \`. The shared
+examples in `tests/portable_model_refs.tsv` cover both readers.
+
+| Launch method | How the model is chosen |
+| --- | --- |
+| Windows launcher or Desktop | An explicit model wins. The manager chooses a store from the supplied model directory, `BRILLIANCE_HF_CACHE`, saved settings or the default, in that order. It can also find files in user and installation model folders and uses revision metadata and known repository aliases. |
+| Direct Windows `--config` | After per-model overrides, the native reader expands each reference under one store. It tries `BRILLIANCE_HF_CACHE`, then `%XDG_CACHE_HOME%/radiance/hf`, then `%LOCALAPPDATA%/radiance/hf`. It does not read Desktop settings. |
+| Windows service | Installation records the resolved configuration and environment. A restart uses those saved values. Changing an interactive setting alone leaves the installed service unchanged. |
+
+Use `-WhatIf` to preview the model IDs, paths and overrides. The startup log records
+the same choices. If no local copy exists, the expected path can still appear in the
+plan. A path in the plan does not prove that the file exists or the model has loaded.
 
 ## Sandbox and Fleet
 

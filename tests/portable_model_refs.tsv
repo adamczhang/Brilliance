@@ -1,0 +1,32 @@
+# Shared portable model reference cases, read by tests/fleet_config_test.cpp and
+# win/tests/model_files_test.py. See "Portable model references" in win/SERVER.md.
+# Columns: expected<TAB>part-after-brl://hf/ ; expected is "valid" or "invalid".
+# Escapes in the second column: \t = TAB (0x09), \s = SPACE (0x20), so no line
+# carries trailing whitespace.
+valid	org/model/m.rad
+valid	StillDeadcode/qwen3.8-27b-iqr-v4/e5f1b3ef/qwen3.8-27b-iq4r-l-v4.rad
+valid	org/model/rev-1/m.rad
+valid	org/model/m.rad_01
+invalid	org/model/m.rad\s
+invalid	org/model.\s/m.rad
+invalid	org/model./m.rad
+invalid	org/m.rad.
+invalid	org/../m.rad
+invalid	org/./m.rad
+invalid	org//m.rad
+invalid	/org/m.rad
+invalid	org/m.rad/
+invalid	org/CON.rad
+invalid	org/nul/m.rad
+invalid	org/com9
+invalid	org/lpt1.txt
+invalid	org/model#1.rad
+invalid	org/m\tr.rad
+invalid	org/m|r.rad
+invalid	org/m<r.rad
+invalid	org/m?r.rad
+invalid	org/m*r.rad
+invalid	org/m"r.rad
+invalid	C:/org/m.rad
+invalid	org\model\m.rad
+invalid	onlyone

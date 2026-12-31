@@ -225,7 +225,13 @@ instructions in [Server](SERVER.md) to launch them outside Desktop.
 
 ### Start, change or stop a model
 
-Choose **Load** and wait for **Ready**. The server bar identifies the running model
+Choose **Load** and wait for **Ready**. In a managed session this describes the selected
+model. If another model is serving while yours loads, the server can be available while
+the selected model still says **Loading model**. In observer mode Desktop shows the first
+available model. If the installed engine becomes unavailable, Desktop rechecks it
+automatically. Open **Settings** to review the installation before switching models.
+
+The server bar identifies the running model
 even while you browse other files. Open **Server details** there for GPU placement and
 memory held by the model. The file size is its size on disk. The planned KV
 figure is a capacity budget. Missing readings mean the engine has no figure to report.
@@ -432,6 +438,11 @@ To manage a model from a browser, omit `-Observe 8000`. The browser interface
 defaults to [localhost on port 8338](http://127.0.0.1:8338/). Use `-Port` to change
 that port or `-EnginePort` to change the separate model port. Native Desktop picks
 a free loopback port for its interface.
+
+In browser mode, check the address against the Windows session dialog. Enter its
+64-character key in that tab only. Press Enter in the launcher's PowerShell window
+to show the dialog again. If you close the prompt, choose **Connect** to retry.
+A failed save needs a new click after you reconnect. Desktop connects automatically.
 
 Closing the tab leaves the launcher running. Press Ctrl-C once in its PowerShell
 window and wait while it cancels a download or stops any model it started.

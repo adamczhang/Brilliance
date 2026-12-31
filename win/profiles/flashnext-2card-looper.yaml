@@ -44,7 +44,7 @@ scheduler:
   load-timeout: 600s
 models:
   qwen3.8-next-flash:
-    model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
+    model: brl://hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
     tp: 2
     placement: expert_tiered
     host-pool-mib: 16384
@@ -60,6 +60,6 @@ models:
     plugin-options:
       qwen4exp_fp8:
         looper-mode: flash-next
-        looper-adapter: D:/models/hf/alesha-pro/Looped-Qwen3.8-Flash-Next/ckpt_final.safetensors
+        looper-adapter: brl://hf/alesha-pro/Looped-Qwen3.8-Flash-Next/ckpt_final.safetensors
         # brilliance-fetch-adapter: alesha-pro/Looped-Qwen3.8-Flash-Next 6dd1db3e9e66ae80e29cfc816f604cc0960e0cec ckpt_final.safetensors
         looper-passes: 2

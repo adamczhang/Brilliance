@@ -4,6 +4,11 @@ Standalone Desktop needs a local Brilliance 3 Server or Full installation
 to run models. Desktop includes Python and the µPi 0.5.15 chat client.
 For a first installation with an engine and BetterBench speed tests, choose Full.
 
+The Full and Server packages include GPU acceleration for RDNA 4.
+Radeon RX 7000 users need a separate experimental RDNA 3 source build.
+Standalone Desktop does not provide that GPU backend.
+https://github.com/adamczhang/Brilliance/blob/v2026.12.31/README.md#rdna-3-on-windows
+
 Connect your engine
 
 1. On Windows 11 x64, extract Desktop into its own short, empty, writable

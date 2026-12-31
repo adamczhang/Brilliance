@@ -21,7 +21,7 @@ scheduler:
   load-timeout: 600s
 models:
   ornith-1.5-122b:
-    model: D:/models/hf/keptn/ornith-1.5-122b-w4a8-dflash2/ornith-1.5-122b-w4a8-dflash2.rad
+    model: brl://hf/keptn/ornith-1.5-122b-w4a8-dflash2/ornith-1.5-122b-w4a8-dflash2.rad
     tp: 4
     placement: all_vram
     max-model-len: 229376

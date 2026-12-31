@@ -2,6 +2,23 @@
 
 [Back to Brilliance](README.md)
 
+## What's new in 2026.12.31
+
+Built-in profiles now use your model folder for local models and companion
+files. Desktop also distinguishes missing Looper files from a later load
+failure. Thanks to the [reporter of #72](https://github.com/adamczhang/Brilliance/issues/72).
+The browser dashboard requires a session key. Desktop can recover from a failed
+close and keeps the selected Server's settings separate from its own preferences.
+
+The Windows launcher verifies the engine, service and diagnostics DLLs beside it.
+Keep these files together when installing Full or Server. Windows source builds
+also recognize the RX 7650 GRE. Thanks to [satorill](https://github.com/adamczhang/Brilliance/pull/73)
+for the card detection and setup guidance.
+
+Full no longer includes the `rad-drafter` conversion utility. Mistral Medium 3.5
+profiles can still fetch a ready-made EAGLE companion or use a model that
+already contains the draft weights.
+
 ## What's new in 2026.12.30
 
 **Radiance 2.14.0 and New Baseline Project Structure**

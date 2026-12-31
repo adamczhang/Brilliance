@@ -212,10 +212,15 @@ if ($pm.PSObject.Properties['edition']) {
   $want += 'engine\model_plugins.py', 'libexec\brilliance\native-local.yaml'
   if (-not $serverEdition) { $want += 'dashboard\model_plugins.py' }
 }
+$rankModules = @([IO.File]::ReadAllLines((Join-Path $repo 'win\cmake\rank-modules.txt')) |
+  ForEach-Object { "bin/brl_$($_).dll" })
+$rankImages = @('bin/radiance.exe', 'bin/brl_engine.dll') + $rankModules
+$rankMaps = @($rankImages | ForEach-Object { [IO.Path]::ChangeExtension($_, '.map') })
 $want += 'bin\brl-stacks.exe'
-$fullOnly = 'bin\radiance.map', 'bin\rad-info.exe',
+$want += $rankImages
+$fullOnly = 'bin\rad-info.exe',
         'libexec\brilliance\resolve-stacks.py', 'tools\STACKS.md',
-        'bin\rad-convert.exe', 'bin\rad-sidecar.exe', 'bin\rad-drafter.exe', 'bin\rad-tokcheck.exe',
+        'bin\rad-convert.exe', 'bin\rad-sidecar.exe', 'bin\rad-tokcheck.exe',
         'bin\rad-export', 'bin\rad-export.cmd', 'bin\tekken-to-hf.cmd', 'libexec\brilliance\tekken_to_hf.py',
         'share\radiance\recipes\relic-y2k-20b-iq8r-v4.recipe', 'docs\DASHBOARD.md',
         'tools\dashboard.ps1', 'dashboard\dashboard.py', 'dashboard\catalog.py', 'dashboard\model_scan.py',
@@ -235,7 +240,7 @@ $rootFiles = @(Get-ChildItem -LiteralPath $root -File -Force | ForEach-Object Na
 $expectedRoot = @('Updater.exe', 'Brilliance Server.cmd', 'serve.ps1', 'README.txt', 'MANIFEST.json')
 if (-not $serverEdition) {
   $expectedRoot += 'Brilliance Desktop.exe'
-  $want += $fullOnly
+  $want += $fullOnly + $rankMaps
 }
 $receipts = @()
 if ($hasProducts) {
@@ -334,6 +339,43 @@ if (-not $serverEdition) {
 }
 
 function Test-PackageFiles {
+  # Check the current package contract before executing anything from the ZIP.
+  $rt = $pm.brilliance_runtime
+  $images = $rankImages
+  if ($gpuPackage) {
+    if ($rt -isnot [pscustomobject] -or
+        (@($rt.PSObject.Properties.Name | Sort-Object) -join ',') -cne 'device,engine,mode,modules,rank,schema,source_commit,supervisor' -or
+        ($rt.schema -isnot [int] -and $rt.schema -isnot [long]) -or
+        $rt.schema -ne 4 -or $rt.rank -cne 'bin/radiance.exe' -or $rt.engine -cne 'bin/brl_engine.dll' -or
+        $rt.supervisor -cne 'runtime/brt/radiance.exe' -or $rt.source_commit -cne $pm.source_commit -or
+        $rt.device -cne 'brt-hip' -or $rt.mode -cne 'integrated' -or $rt.modules -isnot [array] -or
+        $rt.modules.Count -ne $rankModules.Count) { throw 'Invalid Brilliance Runtime identity' }
+    foreach ($key in 'rank','engine','supervisor','source_commit','device','mode') {
+      if ($rt.$key -isnot [string]) { throw "Invalid Brilliance Runtime field $key" }
+    }
+    for ($i = 0; $i -lt $rankModules.Count; ++$i) {
+      if ($rt.modules[$i] -isnot [string] -or $rt.modules[$i] -cne $rankModules[$i]) {
+        throw "Invalid rank module at index $i"
+      }
+    }
+    $images += 'runtime/brt/radiance.exe'
+  } elseif ($pm.PSObject.Properties['brilliance_runtime'] -or (Test-Path -LiteralPath (Join-Path $root 'runtime\brt'))) {
+    throw 'CPU package includes a supervisor runtime'
+  }
+  if (-not $serverEdition) {
+    foreach ($map in $rankMaps) {
+      if ($files.PSObject.Properties[$map].Name -cne $map) { throw "Missing Full link map $map" }
+    }
+  }
+  $hashes = @{}
+  foreach ($image in $images) {
+    $field = $files.PSObject.Properties[$image]
+    if (!$field -or $field.Name -cne $image -or $field.Value -isnot [string] -or
+        $field.Value -cnotmatch '\A[0-9a-f]{64}\z' -or $hashes.ContainsKey($field.Value)) {
+      throw "Missing or duplicate rank image hash for $image"
+    }
+    $hashes[$field.Value] = $true
+  }
   $listed = @{}
   $bad = New-Object System.Collections.Generic.List[string]
   foreach ($p in $files.PSObject.Properties) {
@@ -352,8 +394,12 @@ function Test-PackageFiles {
   $misplaced = @()
   foreach ($f in (Get-ChildItem -LiteralPath $root -Recurse -File -Force)) {
     $rel = $f.FullName.Substring($root.Length + 1).Replace('\', '/')
-    if ($rel -match '(^|/)rad-(kbench|yaml|schemas)(\.(exe|pdb|map))?$|\.rkb$') {
+    if ($rel -match '(^|/)rad-(drafter|kbench|yaml|schemas)(\.(exe|pdb|map))?$|\.rkb$') {
       $bad.Add("developer file in ZIP: $rel")
+    }
+    if ($f.Name -match '^(brl_.*\.(dll|map)|radiance\.map)$' -and
+        $rel -cnotin $rankImages -and ($serverEdition -or $rel -cnotin $rankMaps)) {
+      $bad.Add("unexpected rank file $rel")
     }
     if ($serverEdition -and $rel -match $fullOnlyPath) {
       $bad.Add("Full-only file in Server: $rel")

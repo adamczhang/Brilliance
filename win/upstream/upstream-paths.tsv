@@ -123,6 +123,16 @@ core/engine_priv.h	M	runtime	radiance+brilliance
 core/engine_probe.cpp	M	runtime	hy4flash+radiance+brilliance
 core/engine_rows.cpp	A	ppc	brilliance
 core/engine_server.cpp	M	pipe	pp2xtp2+radiance+brilliance
+core/entry/arguments.cpp	A	runtime	radiance+brilliance
+core/entry/diagnostics.cpp	A	runtime	brilliance
+core/entry/entry.h	A	runtime	brilliance
+core/entry/launcher.cpp	A	runtime	brilliance
+core/entry/ppc_coordinator.cpp	A	ppc	brilliance
+core/entry/preflight.cpp	A	runtime	radiance+brilliance
+core/entry/rank.cpp	A	ppc	brilliance
+core/entry/run.cpp	A	runtime	radiance+brilliance
+core/entry/sources.cmake	A	build	brilliance
+core/entry/windows_host.cpp	A	runtime	brilliance
 core/fleet/broker.h	M	fleet	radiance+brilliance
 core/fleet/caps_cache.cpp	M	fleet	radiance+brilliance
 core/fleet/config.cpp	M	fleet	radiance+brilliance
@@ -156,6 +166,7 @@ core/gen/replica.h	A	ppc	brilliance
 core/gen/restoration_driver.cpp	M	runtime	radiance+brilliance
 core/gen/video_driver.cpp	M	runtime	radiance+brilliance
 core/gen/video_driver.h	M	runtime	radiance+brilliance
+core/gpu_family.h	M	sdk	radiance+brilliance
 core/hf_model.cpp	M	runtime	radiance+brilliance
 core/hf_model.h	M	runtime	radiance+brilliance
 core/kld.cpp	M	runtime	radiance+brilliance
@@ -193,6 +204,14 @@ core/mm/mp4.h	M	media	radiance+brilliance
 core/mm/processor.cpp	M	media	hy4flash+radiance+brilliance
 core/mm/processor.h	M	media	hy4flash+radiance+brilliance
 core/mm/video_work.h	A	media	brilliance
+core/modules/abi.cpp	A	native	brilliance
+core/modules/diagnostics.cpp	A	diag	brilliance
+core/modules/diagnostics.def	A	diag	brilliance
+core/modules/diagnostics.h	A	diag	brilliance
+core/modules/service.cpp	A	native	brilliance
+core/modules/service.def	A	native	brilliance
+core/modules/service.h	A	native	brilliance
+core/modules/service_access.h	A	native	brilliance
 core/pipe_link.cpp	A	link	brilliance
 core/pipe_tokens.h	A	pipe	pp2xtp2+brilliance
 core/place/expert_history.cpp	A	placement	brilliance
@@ -404,6 +423,7 @@ docs/WINDOWS-CORE.md	A	docs	brilliance
 docs/img/banner.png	A	docs	brilliance
 docs/img/contributors.svg	A	docs	brilliance
 docs/img/radiance-devs.svg	A	docs	brilliance
+docs/img/rdna3-source.svg	A	docs	brilliance
 integrations/comfyui/ComfyUI-Radiance-MiniMax/README.md	M	docs	radiance+brilliance
 integrations/comfyui/ComfyUI-Radiance-MiniMax/web/radiance_size.js	M	comfyui	radiance+brilliance
 integrations/comfyui/ComfyUI-Radiance/README.md	M	docs	radiance+brilliance
@@ -1152,6 +1172,7 @@ tests/generator_lora_engine_test.cpp	M	tests	radiance+brilliance
 tests/glm5next_test.cpp	M	tests	radiance+brilliance
 tests/glm_device_test.cpp	M	tests	radiance+brilliance
 tests/gpu_cpu_defaults_test.cpp	A	tests	brilliance
+tests/gpu_family_test.cpp	M	tests	radiance+brilliance
 tests/gpu_kernel_audit.py	M	tests	radiance+brilliance
 tests/halo_emu/cfg_host.cpp	A	emulator	radiance
 tests/halo_emu/paged_rows.inc	A	emulator	radiance
@@ -1220,6 +1241,7 @@ tests/plugin_loader.h	M	sdk	radiance+brilliance
 tests/plugin_options_test.cpp	M	sdk	radiance+brilliance
 tests/plugin_schema_refusal.cmake	A	sdk	brilliance
 tests/plugin_test.cpp	M	sdk	radiance+brilliance
+tests/portable_model_refs.tsv	A	tests	brilliance
 tests/ppc_advise_test.cpp	A	ppc	brilliance
 tests/ppc_choose_test.cpp	A	ppc	brilliance
 tests/ppc_ctl_test.cpp	A	ppc	brilliance
@@ -1425,6 +1447,7 @@ win/app/tests/desktop_fixture.py	A	desktop	brilliance
 win/app/tests/model_path.mjs	A	desktop	brilliance
 win/app/tests/packaged_cdp.mjs	A	desktop	brilliance
 win/app/tests/packaged_desktop.py	A	desktop	brilliance
+win/app/tests/packaged_read.mjs	A	desktop	brilliance
 win/app/tests/paths.cpp	A	desktop	brilliance
 win/app/tests/private_desktop.py	A	desktop	brilliance
 win/app/tests/run.py	A	desktop	brilliance
@@ -1537,10 +1560,13 @@ win/cmake/BrillianceProjects.cmake	A	build	brilliance
 win/cmake/BrillianceTests.cmake	A	build	brilliance
 win/cmake/RadWindows.cmake	A	build	brilliance
 win/cmake/RadWindowsPlugin.cmake	A	build	brilliance
+win/cmake/RankDigests.cmake	A	build	brilliance
+win/cmake/RankModules.cmake	A	build	brilliance
 win/cmake/brl_identity.cmake	A	build	brilliance
 win/cmake/package.tsv	A	build	brilliance
 win/cmake/private_overlay.py	A	build	brilliance
 win/cmake/rad_delayload_hook.cpp	A	build	brilliance
+win/cmake/rank-modules.txt	A	build	brilliance
 win/cmake/windows-rocm.cmake	A	build	brilliance
 win/compat/include/arpa/inet.h	A	native	brilliance
 win/compat/include/brl_compat.h	A	native	brilliance
@@ -1770,6 +1796,8 @@ win/os/rank_cpu.h	A	native	brilliance
 win/os/service.h	A	native	brilliance
 win/os/service_win32.cpp	A	native	brilliance
 win/os/temporary_map.h	A	native	brilliance
+win/package-inputs.json	A	package	brilliance
+win/package-inputs.ps1	A	package	brilliance
 win/package.ps1	A	package	brilliance
 win/profiles/DeepSeek-1214-NOTICE.txt	A	docs	brilliance
 win/profiles/deepseek41-2card-disk.yaml	A	launch	brilliance
@@ -2116,6 +2144,7 @@ win/tests/dashboard_races_browser_test.mjs	A	win-tests	brilliance
 win/tests/dashboard_races_extras.mjs	A	win-tests	brilliance
 win/tests/dashboard_races_test.py	A	win-tests	brilliance
 win/tests/dashboard_repo_alias_test.py	A	win-tests	brilliance
+win/tests/dashboard_session.mjs	A	win-tests	brilliance
 win/tests/dashboard_swa_kv_bf16_test.py	A	win-tests	brilliance
 win/tests/dashboard_test.py	A	win-tests	brilliance
 win/tests/data/plan-report-b5cb-dense.json	A	win-tests	brilliance
@@ -2125,6 +2154,7 @@ win/tests/docs_check_known_issues_test.py	A	win-tests	brilliance
 win/tests/docs_check_reference_test.py	A	win-tests	brilliance
 win/tests/encoder_drain_test.cpp	A	win-tests	brilliance
 win/tests/engine_settings_test.py	A	win-tests	brilliance
+win/tests/entry_dispatch_test.cmake	A	win-tests	brilliance
 win/tests/extra_chat_browser_test.mjs	A	win-tests	brilliance
 win/tests/extra_chat_test.py	A	win-tests	brilliance
 win/tests/fetch_launch_test.ps1	A	win-tests	brilliance
@@ -2147,7 +2177,10 @@ win/tests/list_cards_selector_cli_test.cmake	A	win-tests	brilliance
 win/tests/load_reservation_test.cpp	A	win-tests	brilliance
 win/tests/model_catalog_test.py	A	win-tests	brilliance
 win/tests/model_files_test.py	A	win-tests	brilliance
+win/tests/module_diagnostics_test.cpp	A	win-tests	brilliance
+win/tests/module_service_test.cpp	A	win-tests	brilliance
 win/tests/msvc_toolset_test.ps1	A	win-tests	brilliance
+win/tests/package_inputs_test.ps1	A	win-tests	brilliance
 win/tests/package_inventory_test.cmake	A	win-tests	brilliance
 win/tests/pair_probe.cpp	A	win-tests	brilliance
 win/tests/pair_probe_kernel.hip	A	win-tests	brilliance
@@ -2169,6 +2202,7 @@ win/tests/rank_timing_test.cpp	A	win-tests	brilliance
 win/tests/rank_timing_test.py	A	win-tests	brilliance
 win/tests/rdna4_validate_test.ps1	A	win-tests	brilliance
 win/tests/repo_alias_test.ps1	A	win-tests	brilliance
+win/tests/runtime_fixtures.py	A	win-tests	brilliance
 win/tests/selftest_ref_path_test.cpp	A	win-tests	brilliance
 win/tests/serve_bg_path_test.ps1	A	win-tests	brilliance
 win/tests/serve_decisions_test.py	A	win-tests	brilliance

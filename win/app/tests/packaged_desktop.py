@@ -9,8 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
-from urllib.error import URLError
-from urllib.request import ProxyHandler, Request, build_opener
+import socket
 from zipfile import ZipFile
 
 from run import USER, wait_for
@@ -33,7 +32,6 @@ USER.GetUserObjectInformationW.argtypes = (
     w.HANDLE, ct.c_int, ct.c_void_p, w.DWORD, ct.POINTER(w.DWORD)
 )
 KERNEL = ct.WinDLL("kernel32")
-OPENER = build_opener(ProxyHandler({}))
 PS = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
 
 
@@ -71,7 +69,7 @@ def write_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def isolated_env(work, debug_port, *, gpu=False):
+def isolated_env(work, _reserved_port=0, *, gpu=False):
     if ct.windll.shell32.IsUserAnAdmin():
         raise RuntimeError("Run the Desktop fixture without elevation")
     # Inherit only Windows startup and scheduler variables.
@@ -87,10 +85,7 @@ def isolated_env(work, debug_port, *, gpu=False):
         directory = work / subdir
         directory.mkdir(parents=True, exist_ok=True)
         env[key] = str(directory)
-    env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
-        "--disable-gpu --disable-gpu-compositing "
-        f"--remote-debugging-port={debug_port}"
-    )
+    env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--disable-gpu --disable-gpu-compositing"
     if not gpu:
         env["HIP_VISIBLE_DEVICES"] = "-1"
     return env
@@ -120,15 +115,6 @@ class Desktop:
         window = self.hwnd()
         if not window or not USER.PostMessageW(window, message, wparam, lparam):
             raise RuntimeError(f"Could not send native Desktop message {message:#x}")
-
-    def api(self, path, body=None):
-        headers = {"X-Brilliance-Dashboard": "1"}
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-        request = Request(f"http://127.0.0.1:{self.port}/api/{path}", headers=headers,
-                          data=None if body is None else json.dumps(body).encode())
-        with OPENER.open(request, timeout=3) as response:
-            return json.load(response)
 
     def start(self):
         previous = self.log.stat().st_mtime_ns if self.log.exists() else None
@@ -177,9 +163,14 @@ class Desktop:
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
                 try:
-                    self.api("status")
-                except URLError:
+                    with socket.create_connection(("127.0.0.1", self.port), timeout=min(4, max(0.1, deadline - time.monotonic()))):
+                        pass
+                except ConnectionRefusedError:
                     break
+                except TimeoutError:
+                    # Windows can retry a refused loopback connect beyond one second.
+                    # Require a definite refusal within the original shutdown budget.
+                    continue
                 time.sleep(0.15)
             else:
                 raise RuntimeError("Packaged companion did not exit.")

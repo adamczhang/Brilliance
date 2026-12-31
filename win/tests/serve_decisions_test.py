@@ -16,11 +16,21 @@ from unittest.mock import patch
 
 WIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(WIN))
-from engine import activation, cards, deprecation, model_plugins, settings
+from engine import activation, cards, deprecation, model_plugins, serve, settings
 from engine.model_files import ModelEntry
 
 
 class Decisions(unittest.TestCase):
+    def test_resolution_report_uses_final_model_choices_only(self):
+        files = Namespace(served=[ModelEntry("one", "chosen.rad", "-Model"),
+                                  ModelEntry("two", "store/m.rad", "model folder")],
+                          env={"BRILLIANCE_SERVER_API_KEY": "private"})
+        route = Namespace(provider="ktq", plugin="ktq_patch")
+        self.assertEqual(list(serve.resolution_report(files, route)), [
+            "serve: model one = chosen.rad (from -Model)",
+            "serve: model two = store/m.rad (from model folder)",
+            "serve: provider ktq (model plugin ktq_patch)"])
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(dir=os.getenv("RAD_TEST_TMPDIR") or None)
         self.addCleanup(scratch.cleanup)

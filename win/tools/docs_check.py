@@ -44,6 +44,7 @@ import importlib.util
 import os
 import re
 import sys
+from pathlib import Path
 
 BS = chr(92)
 
@@ -149,9 +150,12 @@ PACKAGE_FILES = {
     "tools": None,
     "libexec/brilliance": None,
 }
+RANK_LIST = Path(__file__).resolve().parents[1] / "cmake/rank-modules.txt"
 BIN_NAMES = {
     "BrillianceDashboard.exe", "WebView2Loader.dll",
-    "radiance.exe", "radiance.map", "brl-stacks.exe", "rad-export", "rad-export.cmd", "rad-convert.exe", "tekken-to-hf.cmd",
+    *(f"brl_{stem}.{ext}" for stem in RANK_LIST.read_text(encoding="utf-8").splitlines() for ext in ("dll", "map")),
+    "radiance.exe", "radiance.map", "brl_engine.dll", "brl_engine.map", "brl-stacks.exe",
+    "rad-export", "rad-export.cmd", "rad-convert.exe", "tekken-to-hf.cmd",
     "amdhip64_7.dll", "amd_comgr.dll", "rocm_kpack.dll", "libomp.dll", "avcodec-62.dll",
     "avformat-62.dll", "avutil-60.dll", "swresample-6.dll", "swscale-9.dll",
     "device_test.exe",   # the GPU package's RDNA4 validation kit runs it
@@ -578,9 +582,11 @@ def _ps_params(text):
 
 def cli_flags(root):
     out = {}
-    # radiance: its own command line (main.cpp), the service mode's and --service-config's
-    # (service_win32.cpp), and --list-cards' (list_cards.cpp).
-    for rel, rx in (("core/main.cpp", r"strcmp\(argv\[i\],\s*\"(-{1,2}[a-z][a-z0-9-]*)\"\)"),
+    # The early verbs and ordinary flags live in separate entry units.
+    verb = r"strcmp\(argv\[i\],\s*\"(-{1,2}[a-z][a-z0-9-]*)\"\)"
+    for rel, rx in (("core/main.cpp", verb),
+                    ("core/entry/arguments.cpp", verb),
+                    ("core/entry/windows_host.cpp", verb),
                     ("win/os/service_win32.cpp", r"(?:\bs ==|strcmp\(argv\[i\],)\s*\"(--[a-z][a-z0-9-]*)\""),
                     ("win/device/list_cards.cpp", r"\bs ==\s*\"(--[a-z][a-z0-9-]*)\"")):
         text = _strip_c_comments(_read(root, rel))

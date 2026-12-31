@@ -126,6 +126,9 @@ function(brl_finalize_tests)
     # cycle and wall-time checks in unit cases
     trigger_test stream_test tokenizer_perf_test chatparse_test sched_test runtime_test
     cputail_test
+    # The stall-watch probes mark progress every 5 ms against a 150 ms quiet interval.
+    # Match the release suite's isolation when running ordinary Windows CTest.
+    util_test
     PROPERTIES RUN_SERIAL TRUE)
 
   # Brilliance: RUN_SERIAL keeps the rest of this ctest off the machine, not a second suite or a

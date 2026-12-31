@@ -77,15 +77,98 @@ for (const link of document.querySelectorAll(".app-bar a[href^='#']")) {
 showWorkspace();
 
 
+let session;
+let pairing;
+const sessionRequired = response => response.status === 403 &&
+  response.headers.get("X-Brilliance-Session") === "required";
+
+// Keep the original startup reads (including preferences shared with Chat) waiting
+// across mistakes and Escape. Only one harmless snapshot sees an unverified key.
+function showPairing(resolve) {
+  const dialog = append(document.body, "dialog");
+  dialog.setAttribute("aria-label", "Connect to Brilliance Dashboard");
+  const label = append(dialog, "label", "Session key from the Brilliance Dashboard window");
+  const input = append(label, "input");
+  input.type = "password";
+  input.autocomplete = "off";
+  const status = append(dialog, "p");
+  status.setAttribute("role", "status");
+  const connect = button(dialog, "Connect", async () => {
+    const key = input.value;
+    input.value = "";
+    if (!/^[0-9a-f]{64}$/.test(key)) {
+      showError(status, "Enter all 64 characters of the session key (0–9 and a–f).");
+      input.focus();
+      return;
+    }
+    input.disabled = connect.disabled = true;
+    showError(status, "");
+    status.textContent = "Checking session key…";
+    let response;
+    try {
+      response = await fetch("/api/model-scan", {
+        mode: "same-origin", redirect: "error", signal: AbortSignal.timeout(12_000),
+        headers: { "X-Brilliance-Dashboard": "1", Authorization: "Bearer " + key },
+      });
+    } catch { /* Keep network errors separate from an explicit rejection. */ }
+    if (!dialog.open) return;
+    if (response?.ok) {
+      session = { key };
+      dialog.close();
+      return;
+    }
+    showError(status, response && sessionRequired(response) ? "Session key rejected. Check the key and try again." :
+      "Could not check the session key. Try again.");
+    input.disabled = connect.disabled = false;
+    input.focus();
+  });
+  input.onkeydown = event => { if (event.key === "Enter") connect.click(); };
+  dialog.onclose = () => {
+    input.value = "";
+    dialog.remove();
+    if (session) {
+      pairing = undefined;
+      resolve();
+    } else {
+      displayConnection("Session key required");
+      const retry = button($("connection").parentElement, "Connect", () => {
+        retry.remove();
+        displayConnection("Connecting…");
+        showPairing(resolve);
+      });
+      retry.focus();
+    }
+  };
+  dialog.showModal();
+}
+
 export async function api(path, body, timeout = path.startsWith("/api/benchmarks") ? 30_000 : 12_000) {
   const headers = { "X-Brilliance-Dashboard": "1" };
   if (path === "/api/status" && !$("log-section").open) headers["X-Brilliance-Log"] = "omit";
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const response = await fetch(path, {
+  const url = new URL(path, location.href);
+  if (url.origin !== location.origin || !url.pathname.startsWith("/api/")) throw new Error("Invalid dashboard path");
+  const send = () => fetch(url.pathname + url.search, {
+    redirect: "error", mode: "same-origin",
     headers, signal: timeout === null ? undefined : AbortSignal.timeout(timeout),
     method: body === undefined ? "GET" : "POST",
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+  let response;
+  for (;;) {
+    if (pairing && body !== undefined) throw new Error("Connect to the dashboard first, then try again.");
+    if (pairing) await pairing;
+    const sent = session;
+    if (sent) headers.Authorization = "Bearer " + sent.key;
+    response = await send();
+    if (!sessionRequired(response)) break;
+    // A delayed denial cannot invalidate a newer session. Never queue or replay a write.
+    if (sent === session) {
+      session = undefined;
+      pairing ??= new Promise(showPairing);
+    }
+    if (body !== undefined) throw new Error("The dashboard session expired. Reconnect and try again.");
+  }
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
     const error = new Error(data.error?.message || data.error || response.statusText);
@@ -694,7 +777,7 @@ export function libraryFiles() {
 function chooseLocalFile(file, profile, expertChange = false) {
   state.verified = null;
   state.detailFile = file;
-  if (state.localChoice !== file.path) collapseEditors();
+  if (pathKey(state.localChoice) !== pathKey(file.path)) collapseEditors();
   if (expertChange) state.profile = profile;
   else setProfile(profile);
   state.localChoice = file.path;
@@ -1122,7 +1205,11 @@ theme.addEventListener("change", async () => {
     restore();
   }
 });
-$("open-help").addEventListener("click", () => $("help").showModal());
+$("open-help").addEventListener("click", () => {
+  // Escape can restore focus before the dialog's queued close event arrives.
+  resetHelp();
+  $("help").showModal();
+});
 const guideButtons = document.querySelectorAll("[data-guide]");
 const guides = {
   agent: ["/api/guide/agent", "AGENT-INSTRUCTIONS.md"],
@@ -1143,7 +1230,7 @@ const guides = {
   "terms-of-use": ["/api/guide/terms-of-use", "TERMS-OF-USE.md"],
 };
 let guideRequest = 0;
-$("help").addEventListener("close", () => {
+function resetHelp() {
   ++guideRequest;
   for (const button of guideButtons) button.setAttribute("aria-expanded", "false");
   for (const topic of $("help-tools").querySelectorAll("details")) topic.open = false;
@@ -1151,6 +1238,9 @@ $("help").addEventListener("close", () => {
   $("guide-error").textContent = "";
   $("guide-text").replaceChildren();
   $("help").scrollTop = 0;
+}
+$("help").addEventListener("close", () => {
+  if (!$("help").open) resetHelp();
 });
 
 function localGuideLink(parent, label, address, current) {
@@ -1533,7 +1623,8 @@ function validateLocalFile(restorePatch = "", onValid) {
   updateSelection();
   if (!path) return;
   const profile = encodeURIComponent(item.profile);
-  const preset = state.localChoice === path && state.catalog.local_models?.some((f) => f.path === path) ?
+  const key = pathKey(path);
+  const preset = pathKey(state.localChoice) === key && state.catalog.local_models?.some(f => pathKey(f.path) === key) ?
     `&preset=${profile}` : "";
   fileTimer = setTimeout(async () => {
     try {
@@ -2198,7 +2289,7 @@ async function launch(download = false) {
       if (!unchanged() || engineDisconnected()) return;
       const previous = { ...activeSettings(status), profile: status.active.profile,
         model_path: status.active.model_path, plugin: status.active.plugin };
-      const stopped = await json("/api/stop", { expected_generation: status.generation });
+      const stopped = await json("/api/stop", { expected_generation: status.generation, switching: true });
       previousSetup = previous.model_path && previous.plugin ? previous : null;
       switching = true;
       queuedSwitch = { options, generation: stopped.generation, title: displayTitle(item) };
@@ -2409,10 +2500,11 @@ function displayStatus(status) {
     clearAttempt();
     if (!queuedSwitch) runningNotice("");
   }
-  if (status.ready && !queuedSwitch) previousSetup = null;
+  const selectedReady = status.selected_ready ?? status.ready;
+  if (selectedReady && !queuedSwitch) previousSetup = null;
   displayRunningServer(status, phases[status.stage] || "Unavailable");
   $("engine-port").placeholder = status.engine_port || "Launcher default";
-  $("connection-dot").classList.toggle("ready", status.ready);
+  $("connection-dot").classList.toggle("ready", selectedReady);
   $("connection-dot").classList.toggle("working", ["launching", "downloading", "starting", "loading", "stopping"].includes(status.stage));
   const shown = statusMessage(status);
   if (!previous || shown !== statusMessage(previous) || status.stage !== previous.stage) {

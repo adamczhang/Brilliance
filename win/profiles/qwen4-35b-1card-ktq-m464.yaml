@@ -41,7 +41,7 @@ scheduler:
   load-timeout: 600s
 models:
   qwen4-35b-a3b:
-    model: D:/models/hf/keptn/qwen4-35b-a3b-ktq/qwen4-35b-a3b-ktq-v1-m464-dflash2.rad
+    model: brl://hf/keptn/qwen4-35b-a3b-ktq/qwen4-35b-a3b-ktq-v1-m464-dflash2.rad
     tp: 1
     max-num-seqs: 4
     max-model-len: 200000

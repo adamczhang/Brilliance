@@ -2,7 +2,7 @@
   "schema": "brilliance-profile-scope/1",
   "models": {
     "llama-3.1-nemotron-safety-guard-8b-v3": {
-      "file": "hf/nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3",
+      "file": "nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3",
       "licence": "nvidia-open-model",
       "notices": [
         "nvidia-trustworthy-ai",
@@ -798,7 +798,7 @@
       }
     },
     "qwen3-asr-1.7b": {
-      "file": "hf/Qwen/Qwen3-ASR-1.7B-hf",
+      "file": "Qwen/Qwen3-ASR-1.7B-hf",
       "licence": "apache-2.0",
       "gated": false,
       "index_row": "Qwen3-ASR 1.7B (transcription)",
@@ -822,7 +822,7 @@
       }
     },
     "nemotron-3.5-rerank-8b": {
-      "file": "hf/nvidia/Nemotron-3.5-Rerank-8B-BF16",
+      "file": "nvidia/Nemotron-3.5-Rerank-8B-BF16",
       "licence": "openmdw-1.1",
       "notices": [
         "nemotron-3.5-rerank-notice"
@@ -1116,7 +1116,7 @@
       "use_restrictions": []
     },
     "qwen2.5-0.5b-instruct": {
-      "file": "hf/Qwen/Qwen2.5-0.5B-Instruct",
+      "file": "Qwen/Qwen2.5-0.5B-Instruct",
       "licence": "apache-2.0",
       "gated": false,
       "index_row": "Qwen2.5-0.5B-Instruct",

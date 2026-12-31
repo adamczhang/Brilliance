@@ -189,8 +189,9 @@ def _check_kernels(homes, kernels, profile, preview):
         if _stem(name) in have:
             continue
         if _stem(name) == "r3d" and "r4d" in have:
-            why = (f"profile {profile} requires libr3d.dll for Radeon RX 7900. Use a separate "
-                   "gfx1100 source build (see README). The RDNA4 ZIP contains gfx12 kernels.")
+            why = (f"profile {profile} requires libr3d.dll for RDNA 3. Use a separate source build with "
+                   "-GpuTarget gfx1100 (RX 7900), gfx1101 (RX 7800 XT or 7700 XT), or gfx1102 "
+                   "(RX 7600, 7600 XT or 7650 GRE). See win/SUPPORT.md.")
         else:
             why = (f"profile {profile} needs the kernel plugin {name} ({name}.dll in its kernels: "
                    f"list), which is not in this Brilliance's plugin homes ({'; '.join(map(str, folders))}). "

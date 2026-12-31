@@ -9,7 +9,7 @@ server:
   port: 8000
 models:
   nemotron-3.5-embed-1b-bf16:
-    model: D:/models/hf/nuvoid/radiance-nemotron-3.5-embed-1b-bf16/nemotron-3.5-embed-1b-bf16.rad
+    model: brl://hf/nuvoid/radiance-nemotron-3.5-embed-1b-bf16/nemotron-3.5-embed-1b-bf16.rad
     tp: 1
     max-model-len: 8192
     max-num-seqs: 4

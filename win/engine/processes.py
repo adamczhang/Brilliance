@@ -276,7 +276,19 @@ def _candidates(root, pid):
             yield root.parent / "build-win" / build / "bin" / "radiance.exe"
 
 
+def stop_delivery(output: bytes, pid: int) -> str:
+    """Only a single complete record for the managed PID proves delivery or rejection."""
+    records = [line for line in output.splitlines() if line.startswith(b"brilliance-stop:")]
+    for state in ("sent", "rejected"):
+        if records == [f"brilliance-stop: v1 {pid} {state}".encode("ascii")]:
+            return state
+    return "unknown"
+
+
 def stop(root: Path, pid: int, wait_s=120, exe="") -> int:
+    def acknowledge(state):
+        print(f"brilliance-stop: v1 {pid} {state}", flush=True)
+
     rows = snapshot()
     if not pid or not any(p == pid for p, _, _ in rows):
         print(f"stop: {pid} is not running")
@@ -286,6 +298,7 @@ def stop(root: Path, pid: int, wait_s=120, exe="") -> int:
         print(f"stop: {pid} supervises {len(ranks)} rank process(es): {', '.join(map(str, ranks))}")
 
     if exe and not Path(exe).is_file():
+        acknowledge("rejected")
         print(f"stop: -Exe {exe}: no such file")
         return 1
     candidates = [Path(os.path.abspath(exe))] if exe else list(_candidates(root, pid))
@@ -294,25 +307,34 @@ def stop(root: Path, pid: int, wait_s=120, exe="") -> int:
         if sender.is_file() and _send(sender) == 1:
             break
     else:
+        acknowledge("rejected")
         print("stop: no radiance.exe that takes --send-ctrl-break "
               f"(looked at: {'; '.join(map(str, candidates))}). "
               "Build radiance, or give one with -Exe. Nothing was sent.")
         return 1
-    code = _send(sender, str(pid))
+    try:
+        code = _send(sender, str(pid))
+    except FileNotFoundError:
+        acknowledge("rejected")
+        raise
     # A pipeline peer can drain this stage between snapshot() and AttachConsole.
     # Windows can release the console before the exiting PID disappears. Never
     # retry the signal, and still check any ranks from the original snapshot.
     if code not in (0, 2):
+        if code in (4, 5):  # documented send and shield failures
+            acknowledge("rejected")
         print(f"stop: radiance --send-ctrl-break could not reach {pid}'s console "
               f"(exit {code}: 2 attach, 4 send, 5 shield; {sender})")
         return 1
     if code == 0:
+        acknowledge("sent")
         print(f"stop: Ctrl-Break to {pid}'s console (radiance --send-ctrl-break, {sender})", flush=True)
     start = time.monotonic()
     limit = min(1.0, wait_s) if code == 2 else wait_s
     while running(pid):
         if time.monotonic() - start >= limit:
             if code == 2:
+                acknowledge("rejected")
                 print(f"stop: could not attach to {pid}'s console (exit 2, {sender}). Process still running.")
                 return 1
             print(f"stop: {pid} still running after {wait_s} s. Not killed; ask the user.")

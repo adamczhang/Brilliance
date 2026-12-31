@@ -205,22 +205,49 @@ def components_problems(man: dict, edition: str, variant: str, expected_suffix=N
     return _runtime_problems(man, normalized, edition, variant)
 
 
+def _distinct_binaries(files, binaries):
+    digests = [files.get(p) for p in binaries]
+    return (all(isinstance(d, str) and components.SHA256.fullmatch(d.lower()) for d in digests)
+            and len({d.lower() for d in digests}) == len(binaries))
+
+
 def _runtime_problems(man, files, edition, variant):
-    # The explicit GPU editions postdate BRT. Older packages and CPU builds
-    # may omit it, but a declared runtime always has the same closed file set.
+    # Check original spellings before using the case-folded dependency inventory.
+    private = {p for p in man.get("files", {}) if components.RANK_FILE.search(p)}
+    cpu = suffix(man).endswith("-cpu")
+    # Current packages always declare their inputs, including CPU packages
+    # without a runtime descriptor. Older schemas 2 and 3 remain rollback targets.
+    engine = components.RANK_ENGINE
+    split = ("verified_inputs" in man or "developer_inputs" in man or (cpu and engine in private)
+             or bool(private - {"bin/radiance.map", engine, "bin/brl_engine.map"}))
+    dlls = components.RANK_DLLS if split else (engine,) if engine in private else ()
+    allowed = set(dlls)
+    if edition == "full":
+        allowed.update(components.RANK_MAPS[:1 + len(dlls)])
+    if private - allowed or (split and private != allowed):
+        return ["invalid Brilliance Runtime identity"]
     runtime = {p for p in files if p.startswith("runtime/brt/")}
+    if cpu:
+        if (runtime or "brilliance_runtime" in man
+                or (split and not _distinct_binaries(files, ("bin/radiance.exe", *dlls)))):
+            return ["invalid Brilliance Runtime identity"]
+        return []
     gpu = "edition" in man and not variant and suffix(man) in ("-full", "-server")
-    if not gpu and "brilliance_runtime" not in man and not runtime:
+    if not gpu and "brilliance_runtime" not in man and not runtime and not dlls:
         return []
     rt = man.get("brilliance_runtime")
     supervisor, rank = "runtime/brt/radiance.exe", "bin/radiance.exe"
     commit = man.get("source_commit")
     expected = dict(schema=2, mode="integrated", device="brt-hip", supervisor=supervisor,
                     rank=rank, source_commit=commit)
-    if (rt != expected or type(rt["schema"]) is not int or not isinstance(commit, str) or not commit
-            or files.get(supervisor) == files.get(rank)):
+    binaries = [supervisor, rank, *dlls]
+    if dlls:
+        expected.update(schema=3, engine=engine)
+    if split:
+        expected.update(schema=4, modules=list(components.RANK_MODULES))
+    if rt != expected or type(rt["schema"]) is not int or not isinstance(commit, str) or not commit:
         return ["invalid Brilliance Runtime identity"]
-    required = [supervisor, rank, "libexec/brilliance/native-local.yaml"]
+    required = [*binaries, "libexec/brilliance/native-local.yaml"]
     if "edition" in man:
         required.append("engine/model_plugins.py")
     if edition == "full":
@@ -228,9 +255,11 @@ def _runtime_problems(man, files, edition, variant):
     for path in required:
         if path not in files:
             return [f"{path} is not in MANIFEST.json"]
+    if not _distinct_binaries(files, binaries):
+        return ["invalid Brilliance Runtime identity"]
     runtime.discard(supervisor)
     for path, digest in files.items():
-        if path.startswith("bin/") and path.endswith(".dll"):
+        if path.startswith("bin/") and path.endswith(".dll") and path not in dlls:
             dll = path[4:]
             if dll in ("webview2loader.dll", "amdhip64_7.dll", "amd_comgr.dll", "rocm_kpack.dll"):
                 continue
@@ -245,6 +274,17 @@ def _runtime_problems(man, files, edition, variant):
 
 def runtime_tree_problems(directory, man):
     """Allow user files elsewhere on rollback, never inside the private runtime."""
+    # Rollback tolerates user files, but never unmanaged private DLLs beside the rank.
+    if not safe_path(directory, "bin", allow_missing=True):
+        return ["unsafe or linked managed path: bin"]
+    if (directory / "bin").is_dir():
+        for path in (directory / "bin").iterdir():
+            if components.RANK_FILE.search(path.name):
+                rel = "bin/" + path.name
+                if not safe_path(directory, rel):
+                    return [f"unsafe or linked managed path: {rel}"]
+                if rel not in man.get("files", {}):
+                    return [f"{rel} is not in MANIFEST.json"]
     if not safe_path(directory, "runtime/brt", allow_missing=True):
         return ["unsafe or linked runtime/brt"]
     private = directory / "runtime/brt"

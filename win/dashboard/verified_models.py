@@ -104,8 +104,13 @@ def matches_profile(root, model, *, source=None):
     if primary != [(repo, revision, filename or None, None)]:
         return False
     tp = re.findall(r"^    tp: +(\d+)[ \t]*(?:#.*)?$", text, re.M)
-    digest = hashlib.sha256(raw).hexdigest()
-    return any(r["mode"] == "profile" and r["profile"] == profile and r["profile_sha256"] == digest
+    digests = {hashlib.sha256(raw).hexdigest()}
+    if b"brl://hf/" in raw:
+        # Compare the exact pre-migration bytes to the recorded launch.
+        # These historical prefixes are hash inputs only, never filesystem paths.
+        for prefix in (b"D:/models/hf/", b"C:/models/hf/"):
+            digests.add(hashlib.sha256(raw.replace(b"brl://hf/", prefix)).hexdigest())
+    return any(r["mode"] == "profile" and r["profile"] == profile and r["profile_sha256"] in digests
                and tp == [str(len(r["buses"]))]
                for r in model["runs"])
 

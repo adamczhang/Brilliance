@@ -1,8 +1,8 @@
 # brl-stacks, the stacks of a process that stopped making progress
 
 Capture the stacks **while the server is still running**. Both Full and Server
-include `bin\brl-stacks.exe`. Full also includes the map and Python script that
-turn `radiance.exe` offsets into function names.
+include `bin\brl-stacks.exe`. Full also includes link maps and a Python
+script for resolving frames in the launcher, engine and rank modules.
 
 Use this when a request stops advancing or shutdown does not finish. On Windows,
 `/health` can still say `ok` during a stall. The stall watch needs a host thread
@@ -48,23 +48,24 @@ UTF-16, which the resolver cannot read. In Command Prompt you can use
 
 ## Resolve function names in Full
 
-Use the map only for `bin\radiance.exe` from the same build. The supervisor
+Use the maps only for `bin\radiance.exe` and its DLLs from the same build. The supervisor
 at `runtime\brt\radiance.exe` has the same filename but different code. Applying
-the map to it can give plausible but wrong function names. Keep the raw capture
+the launcher map to it can give plausible but wrong function names. Keep the raw capture
 for that supervisor and for any process in Server.
 
 For a matching process in Full, continue in the same PowerShell window.
 
 ```powershell
 $resolved = Join-Path $env:TEMP "stacks-$serverId-resolved.txt"
-.\runtime\python\python.exe -I -B libexec\brilliance\resolve-stacks.py $raw bin\radiance.map |
+$maps = @('bin\radiance.map') + @(Get-ChildItem -LiteralPath bin -Filter 'brl_*.map' -File | ForEach-Object FullName)
+.\runtime\python\python.exe -I -B libexec\brilliance\resolve-stacks.py $raw @maps |
     Out-File -Encoding utf8 -FilePath $resolved
 Get-Content -Encoding utf8 -LiteralPath $resolved
 ```
 
 The raw frames show `module+offset` and the nearest symbol Windows can find.
-Brilliance ships `radiance.exe` without a PDB. The resolver uses `radiance.map`
-to name those frames and leaves frames from other modules alone. For
+Brilliance ships `radiance.exe` without a PDB. The resolver matches each map to its module
+by name and leaves frames from other modules alone. For
 `amdhip64_7.dll`, a distant export such as `hipProfiler...+0x3677a` gives little
 information about the actual HIP call.
 
@@ -103,8 +104,7 @@ run these commands.
 & "$env:HIP_CLANG_PATH\clang++.exe" -O1 -std=c++17 win\tools\stacks\brl-stacks.cpp -o brl-stacks.exe
 ```
 
-The regular build creates the map when it links `radiance.exe`
-(`brl_win_host_exports` in `win/cmake/RadWindows.cmake`). The resolver uses only
-the Python standard library.
+The regular build creates a map beside the launcher and each rank DLL
+at link time. The resolver uses only the Python standard library.
 
 Back to Troubleshooting · Open `docs\TROUBLESHOOTING.md` offline or [read Troubleshooting online](https://github.com/adamczhang/Brilliance/blob/main/win/TROUBLESHOOTING.md).

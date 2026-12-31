@@ -11,7 +11,7 @@ server:
   port: 8000
 models:
   ideogram-4.6-dev:
-    model: D:/models/hf/dad-vibes/Ideogram-4.6-dev-IQ8R-V4-Radiance/ideogram-4.6-dev-iq8r-v4-radiance-2.9.rad
+    model: brl://hf/dad-vibes/Ideogram-4.6-dev-IQ8R-V4-Radiance/ideogram-4.6-dev-iq8r-v4-radiance-2.9.rad
     tp: 1
     max-num-seqs: 1
     image-gen-max-pixels: 1048576

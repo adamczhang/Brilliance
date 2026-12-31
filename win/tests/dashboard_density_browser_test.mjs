@@ -499,6 +499,7 @@ try {
     assert.equal(operations[i][1].model_path, i < 2 ? swift : second);
   }
   assert.equal(operations[2][1].expected_generation, 11);
+  assert.equal(operations[3][1].switching, true);
   assert.equal(operations[4][1].expected_generation, 12);
   for (const i of [0, 1]) assert(!("plugin" in operations[i][1]));
   for (const i of [2, 4]) assert.equal(operations[i][1].plugin, "other");
@@ -612,6 +613,15 @@ try {
   await wait(async () => (await text("#running-placement")).includes("Requested PCI buses 3, 9, 6, 32"),
     "complete launch selection alongside leader telemetry");
   assert.match(await text("#running-placement"), /Leader.*PCI bus 3/);
+
+  // A second model is serving while this selection loads.
+  await open({ ...localPatches, "/api/status": `s => ({
+    ...s, generation: 14, stage: "loading", ready: true, selected_ready: false, can_start: false, can_stop: true,
+    active: { profile: "isolated", title: "Selected model", model: "pending", devices: [], requested_buses: [3] }
+  })` });
+  await wait(async () => (await text("#running-identity")).includes("Loading model"), "selected model loading");
+  assert.equal(await evalPage(`${$("#connection-dot")}.classList.contains("ready")`), false);
+  assert.doesNotMatch(await text("#running-identity"), /Ready/);
 
   // The downloaded B uses A's profile. Only B with its actual patch can be Running.
   await open({ ...localPatches,

@@ -1,4 +1,4 @@
-# Brilliance 2026.12.30 for Windows
+# Brilliance 2026.12.31 for Windows
 
 ## Quick start
 

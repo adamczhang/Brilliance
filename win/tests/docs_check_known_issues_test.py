@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Exercise the known-issue schema and the public evidence links in TROUBLESHOOTING.md, and --release's
-placeholder rule."""
+"""Exercise the known-issue schema and the public evidence links in TROUBLESHOOTING.md, --release's
+placeholder rule, and win/PLUGINS.md's ABI numbers against the authoritative headers."""
 from pathlib import Path
+import re
 import sys
 import unittest
 
@@ -201,6 +202,88 @@ class ReleasePlaceholderTest(unittest.TestCase):
 
     def test_other_comments_allowed(self):
         self.assertEqual(self.errors("<!-- pending -->\n<!-- a note -->\nFILLED in\n"), [])
+
+
+class PluginAbiTest(unittest.TestCase):
+    """win/PLUGINS.md's current ABI numbers come from abi/rad_abi.h and abi/brl_plugin_sdk.h
+    (r2 architecture review finding 4: the contributor checklist named Radiance 50 and Brilliance
+    SDK 1 while the headers and loader use 54 and 2). Historical fork bases stay labelled."""
+
+    @staticmethod
+    def header_define(root, rel, name):
+        text = (root / rel).read_text(encoding="utf-8")
+        match = re.search(r"(?m)^#define\s+%s\s+(\d+)u\b" % name, text)
+        assert match, "%s does not define %s" % (rel, name)
+        return int(match.group(1))
+
+    @staticmethod
+    def block(text, prefix):
+        lines = text.splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith(prefix))
+        end = start + 1
+        while end < len(lines) and lines[end].startswith("  "):
+            end += 1
+        return "\n".join(lines[start:end])
+
+    @staticmethod
+    def abi_findings(text, rad, sdk):
+        """Every current ABI claim in the plugin guide must match the authoritative headers."""
+        claims = (
+            (re.compile(r"\bRadiance ABI\s+(\d+)\b"), (rad,), "Radiance ABI"),
+            (re.compile(r"\bBrilliance SDK ABI\s+(\d+)\b"), (sdk,), "Brilliance SDK ABI"),
+            (re.compile(r"\bBrilliance plugin ABI\s+(\d+)\b"), (sdk,), "Brilliance plugin ABI"),
+            (re.compile(r"\bEven at ABI\s+(\d+)\b"), (rad,), "current ABI"),
+            (re.compile(r"\bRadiance\s+(\d+),\s*Brilliance SDK\s+(\d+)\b"), (rad, sdk), "ABI pair"),
+        )
+        errors = []
+        for n, line in enumerate(text.splitlines(), 1):
+            for pattern, expected, label in claims:
+                for match in pattern.finditer(line):
+                    for i, want in enumerate(expected, 1):
+                        got = int(match.group(i))
+                        if got != want:
+                            errors.append("win/PLUGINS.md:%d: %s %d disagrees with abi/ headers (%d)"
+                                          % (n, label, got, want))
+            # A bare "(ABI N)" is only allowed on a line naming the historical Radiance 2.9.0
+            # fork base; current claims must cite the header instead of a number.
+            for match in re.finditer(r"\(ABI\s+(\d+)\)", line):
+                got = int(match.group(1))
+                if not (got < rad and re.search(r"Radiance 2\.9\.0", line)):
+                    errors.append("win/PLUGINS.md:%d: bare ABI %d; cite the header instead" % (n, got))
+        return errors
+
+    def test_abi_claims_against_headers(self):
+        rad = self.header_define(ROOT, "abi/rad_abi.h", "RAD_ABI_VERSION")
+        sdk = self.header_define(ROOT, "abi/brl_plugin_sdk.h", "BRL_PLUGIN_ABI_VERSION")
+        self.assertGreater(rad, 0)
+        self.assertGreater(sdk, 0)
+        # A fixture proves the check catches the r2 stale checklist and wrong current numbers,
+        # while leaving the labelled historical fork base alone.
+        stale = ("- **ABI.** Radiance ABI %d is the source baseline. Windows requires Brilliance SDK ABI %d as well.\n"
+                 "6. **ABI.** Build against this tree's `abi/` (Radiance %d, Brilliance SDK %d).\n"
+                 "2. **ABI check.** Even at ABI %d, check the source contracts.\n"
+                 "A fork of the whole engine, branched from Radiance 2.9.0's tree (ABI 50), with Code000's\n"
+                 "A bare (ABI %d) here\n" % (rad - 4, sdk - 1, rad - 4, sdk - 1, rad - 4, rad - 4))
+        self.assertEqual(len(self.abi_findings(stale, rad, sdk)), 6)
+        good = ("- **ABI.** Radiance ABI %d is the source baseline. Windows requires Brilliance SDK ABI %d as well.\n"
+                "6. **ABI.** Build against this tree's `abi/`: `RAD_ABI_VERSION` in `abi/rad_abi.h`.\n"
+                "A fork of the whole engine at Radiance 2.9.0 (ABI 50) with updates\n"
+                % (rad, sdk))
+        self.assertEqual(self.abi_findings(good, rad, sdk), [])
+
+        guide = (ROOT / "win/PLUGINS.md").read_text(encoding="utf-8")
+        self.assertEqual(self.abi_findings(guide, rad, sdk), [])
+        # The checklist points at the headers and the existing layout/record-size checks stay.
+        contract = self.block(guide, "- **ABI.**")
+        for token in ("brl_plugin_sdk_v1", "record sizes", "layout fingerprint",
+                      "abi/rad_abi.h", "abi/brl_plugin_sdk.h"):
+            self.assertIn(token, contract)
+        checklist = self.block(guide, "6. **ABI.**")
+        for token in ("abi/rad_abi.h", "RAD_ABI_VERSION", "abi/brl_plugin_sdk.h",
+                      "BRL_PLUGIN_ABI_VERSION", "abi_layout_test", "loader's version check"):
+            self.assertIn(token, checklist)
+        self.assertNotIn("Radiance 50", checklist)
+        self.assertNotIn("Brilliance SDK 1", checklist)
 
 
 if __name__ == "__main__":

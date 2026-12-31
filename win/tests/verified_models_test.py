@@ -167,22 +167,22 @@ class VerifiedModelsTest(unittest.TestCase):
         self.path.write_bytes(b"{")
         self.assertEqual(registry.catalog(self.root)["models"], [])
 
-    def sample_batch(self):
+    def sample_batch(self, profile_root="D:/models/hf", receipt_root="C:/models/hf"):
         folder, pkg = self.root, self.root / "pkg"
         key = "profiles/sample.yaml"
         rev = "1" * 40
-        body = f"# brilliance-fetch: owner/model {rev} small.rad\n    model: D:/models/hf/owner/model/small.rad\n    tp: 1\n"
-        (pkg / "profiles").mkdir(parents=True)
+        body = f"# brilliance-fetch: owner/model {rev} small.rad\n    model: {profile_root}/owner/model/small.rad\n    tp: 1\n"
+        (pkg / "profiles").mkdir(parents=True, exist_ok=True)
         (pkg / key).write_bytes(body.encode())
         save(pkg / "MANIFEST.json", dict(source_commit="a" * 40, source_dirty=False, edition="server",
                                         files={key: hashlib.sha256(body.encode()).hexdigest()},
                                         components={"provider_versions": {"radiance": "2.13.0"}}))
         save(pkg / "libexec/brilliance/model-catalog.json", dict(schema=1, version="1.0", variants={}, downloads=[]))
-        common = dict(id="sample", file="C:/models/hf/owner/model/small.rad", profile="sample", provider="radiance")
+        common = dict(id="sample", file=f"{receipt_root}/owner/model/small.rad", profile="sample", provider="radiance")
         case = dict(common, job="batch", evidence="runs/batch/sample", reader="reader", kind="chat", extensions=[],
                     buses="3", passed=True, original_result=True, exit0=True, tests=["proof", "chat1", "chat2"],
                     errors=[], notes="")
-        route = dict(common, model=[common["file"].replace("C:", "D:")], claims=["reader"], buses=["3"],
+        route = dict(common, model=[common["file"].replace(receipt_root, profile_root)], claims=["reader"], buses=["3"],
                      observed=["share/radiance/architectures/reader.dll"], errors=[])
         save(folder / "proofs.json", dict(latest=[case], missing=[]))
         save(folder / "verified.json", dict(routes=[route], other=[]))
@@ -225,6 +225,24 @@ class VerifiedModelsTest(unittest.TestCase):
         save(evidence / "proof.json", dict(model="sample", kind="chat", failed=["chat1"]))
         with self.assertRaises(ValueError):
             read_batch()
+
+    def test_portable_hub_paths(self):
+        for profile_root, receipt_root in (("brl://hf", "brl://hf"),
+                                           ("brl://hf", "C:/models/hf"),
+                                           ("D:/models/hf", "brl://hf")):
+            with self.subTest(profile=profile_root, receipt=receipt_root):
+                _, _, route = self.sample_batch(profile_root, receipt_root)
+                batch = tool.import_proofs(self.root, "2026-12-28", "R9700")
+                self.assertEqual(batch["models"][0]["repo"], "owner/model")
+                self.assertEqual(batch["models"][0]["file"], "small.rad")
+                self.assertEqual(batch["models"][0]["download_profile"], "sample")
+                self.assertEqual(route["model"], [f"{profile_root}/owner/model/small.rad"])
+        self.assertEqual(tool.hub_path("brl://hf/owner/model/small.rad"), "owner/model/small.rad")
+        for bad in ("brl://hf/", "brl://hf/../model.rad", "brl://other/owner/model/small.rad",
+                    "brl:/hf/owner/model/small.rad", "brl://hf/owner/model/.."):
+            with self.subTest(path=bad):
+                with self.assertRaisesRegex(ValueError, "Review unexpected model location"):
+                    tool.hub_path(bad)
 
     def test_staged_override_and_partial_recheck(self):
         case, arm, route = self.sample_batch()

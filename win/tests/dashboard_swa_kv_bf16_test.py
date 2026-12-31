@@ -38,6 +38,8 @@ R9700 = {"bus": 3, "name": "AMD Radeon AI PRO R9700", "bytes": 32 * 1024**3, "in
 def connected_engine(options, win, user=None):
     """Inert fixture roots stand in for a connected engine; production validation stays strict."""
     root = Path(win)
+    (root / "bin").mkdir(exist_ok=True)
+    (root / "bin/radiance.exe").touch()
     return {"connected": True, "root": str(root),
             "exe": str(getattr(options, "exe", None) or root / "bin/radiance.exe"),
             "selection": None, "installation": str(root), "source": "packaged", "reason": "", "detail": ""}
@@ -221,7 +223,9 @@ class DashboardSwaKvTests(unittest.TestCase):
         self.stack = package(named)
         self.root, self.win = self.stack.__enter__()
         self.addCleanup(self.stack.__exit__, None, None, None)
-        self.model = self.root / "store" / MODEL
+        reference = re.search(r"(?m)^    model: brl://hf/(.+)$", named[KTQ_1CARD])[1]
+        self.model = self.root / "store" / reference
+        self.assertEqual(self.model.name, MODEL)
         self.model.parent.mkdir(parents=True)
         self.model.write_bytes(b"RAD0" + b"\0" * 64)
         self.adapters = [R9700]
@@ -239,6 +243,7 @@ class DashboardSwaKvTests(unittest.TestCase):
                                     observe=None, engine_port=18338, port=1, exe=None,
                                     upi="missing-upi.exe", model_dir=[])
         self.app = Dashboard(self.opts)
+        self.app.catalog.exe = None  # The placeholder is not a machine-report helper.
         self.addCleanup(self.app.chat.shutdown)
         self.launched = []
         patcher = patch.object(Dashboard, "launch", lambda app, args, log, download=None, first_start=None,

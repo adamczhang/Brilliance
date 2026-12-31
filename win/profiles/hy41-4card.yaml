@@ -14,7 +14,7 @@ scheduler:
   load-timeout: 1200s
 models:
   hy41-flash-int4:
-    model: D:/models/hf/dad-vibes/Hy4.1-Flash-INT4-W4A8-FP8-rad-DFLY2/Hy4.1-Flash-INT4-W4A8-FP8-Radiance-DFLY2.rad
+    model: brl://hf/dad-vibes/Hy4.1-Flash-INT4-W4A8-FP8-rad-DFLY2/Hy4.1-Flash-INT4-W4A8-FP8-Radiance-DFLY2.rad
     tp: 4
     tp-wire: exact
     p2p: off

@@ -11,7 +11,7 @@ server:
   port: 8000
 models:
   muse-glimmer-1.5:
-    model: D:/models/hf/keptn/muse-glimmer-1.5-30b-ktq/muse-glimmer-1.5-30b-ktq-v1-m450-tp1.rad
+    model: brl://hf/keptn/muse-glimmer-1.5-30b-ktq/muse-glimmer-1.5-30b-ktq-v1-m450-tp1.rad
     tp: 1
     max-num-seqs: 8
     max-model-len: 1048576

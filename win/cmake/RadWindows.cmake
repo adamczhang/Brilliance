@@ -66,7 +66,7 @@ add_link_options("LINKER:/PDBALTPATH:%_PDB%")
 
 # Brilliance's own release: what the package name carries. The project() version stays radiance's,
 # the release this tree was taken from.
-set(BRILLIANCE_VERSION "2026.12.30" CACHE INTERNAL "Brilliance's release")
+set(BRILLIANCE_VERSION "2026.12.31" CACHE INTERNAL "Brilliance's release")
 # The upstream revision the port is on, as `git describe --tags` names it, and its commit; an upstream
 # merge moves it. Since the merge of upstream's main at 855c1b07 (2026-11-28) it is past v2.3.0.
 # The upstream release and exact commit integrated by the Windows build.
@@ -395,12 +395,23 @@ install(EXPORT brillianceTargets
         FILE brillianceTargets.cmake
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/radiance)
 
-# An executable that loads architecture plugins presents the host ABI to them. Called wherever the
-# Linux build sets ENABLE_EXPORTS; WHOLE_ARCHIVE there already pulls every definition in.
+# Keep GetProcAddress on the executable working for plugins and rank callbacks.
+# Forward only on radiance, whose one copy of the host lives in brl_engine.
+# The import library and all other plugin hosts retain the header-derived ABI.
 function(brl_win_host_exports target)
-  target_link_options(${target} PRIVATE "LINKER:/DEF:${BRL_HOST_EXPORTS_DEF}")
-  # A link map beside the executable: the build has no PDB, and a hang's stack (the engine's step
-  # watchdog, win/tools/stacks/brl-stacks) prints exe+offset, which the map turns into functions.
+  set(_def "${BRL_HOST_EXPORTS_DEF}")
+  if(target STREQUAL "radiance")
+    get_property(_extra TARGET brl_engine PROPERTY BRL_FORWARD_EXPORTS)
+    set(_forwarders "EXPORTS\n")
+    foreach(f IN LISTS BRL_HOST_FUNCS _extra)
+      string(APPEND _forwarders "  ${f}=brl_engine.${f}\n")
+    endforeach()
+    set(_def "${CMAKE_BINARY_DIR}/radiance_forwarders.def")
+    file(CONFIGURE OUTPUT "${_def}" CONTENT "${_forwarders}" @ONLY)
+  endif()
+  set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${_def}")
+  target_link_options(${target} PRIVATE "LINKER:/DEF:${_def}")
+  # Stack offsets are relative to their own image, including the private engine.
   target_link_options(${target} PRIVATE "LINKER:/MAP:$<TARGET_FILE_DIR:${target}>/${target}.map")
 endfunction()
 
@@ -613,8 +624,8 @@ function(brl_windows_finalize)
 
   _brl_collect_targets("${CMAKE_SOURCE_DIR}" _all)
   # THE RUNTIME HOST'S SINGLE INSTANCE (win/brt/brt.h): its objects are in rad_core exactly once,
-  # and no DLL (a plugin, a fixture module, a shared library) links rad_core or the host's objects,
-  # which would give that DLL a second host and a second set of process state. Direct links only;
+  # and only the private engine DLL may own rad_core in place of its launcher.
+  # Other DLLs must never acquire a second set of process state. Direct links only;
   # at run time the host's per-process registration refuses a second copy that got through.
   if(TARGET brl_brt)
     get_target_property(_core_src rad_core SOURCES)
@@ -625,16 +636,25 @@ function(brl_windows_finalize)
     endif()
     foreach(t ${_all})
       get_target_property(_type ${t} TYPE)
-      if(_type STREQUAL "MODULE_LIBRARY" OR _type STREQUAL "SHARED_LIBRARY")
+      if(_type STREQUAL "MODULE_LIBRARY" OR _type STREQUAL "SHARED_LIBRARY" OR t STREQUAL "radiance")
         get_target_property(_ll ${t} LINK_LIBRARIES)
         get_target_property(_ss ${t} SOURCES)
-        if("${_ll};${_ss}" MATCHES "(^|[;:,<>])(rad_core|brl_brt)([;>,]|$)|TARGET_OBJECTS:brl_brt>")
-          message(FATAL_ERROR "brilliance: ${t} is a DLL that links rad_core or the runtime host "
-                              "(win/brt/brt.h); a DLL must reach the engine through the host ABI, "
-                              "never with its own copy of the runtime")
+        if(t STREQUAL "brl_engine")
+          list(FIND _ll "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>" _whole)
+          if(_whole EQUAL -1)
+            message(FATAL_ERROR "brilliance: brl_engine must own the whole rad_core archive")
+          endif()
+          list(REMOVE_AT _ll ${_whole})
+        endif()
+        if("${_ll};${_ss}" MATCHES "(^|[;:,<>])(rad_core|brl_brt|brl_engine)([;>,]|$)")
+          message(FATAL_ERROR "brilliance: ${t} must not link a private engine or second runtime host")
         endif()
       endif()
     endforeach()
+  endif()
+  if(TARGET brl_engine)
+    set_property(TARGET brl_engine APPEND PROPERTY BRL_FORWARD_EXPORTS brl_brt_ppc_check_mailbox_v1)
+    brl_win_host_exports(brl_engine)
   endif()
   set(_dirs "${BRL_BIN_DIR}")
   foreach(t ${_all})

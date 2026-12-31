@@ -29,5 +29,5 @@ server:
   port: 8000
 models:
   krea-2:
-    model: D:/models/hf/StillDeadcode/krea-2-turbo-radiance-iq8r/krea-2-turbo-iq8r.rad
+    model: brl://hf/StillDeadcode/krea-2-turbo-radiance-iq8r/krea-2-turbo-iq8r.rad
     tp: 1

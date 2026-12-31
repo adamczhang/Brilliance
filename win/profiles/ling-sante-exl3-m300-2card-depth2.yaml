@@ -11,7 +11,7 @@ scheduler:
   load-timeout: 1200s
 models:
   ling-3.0-flash-sante:
-    model: D:/models/hf/keptn/ling-3.0-flash-sante-exl3/ling-3.0-flash-sante-exl3-v3-m300.rad
+    model: brl://hf/keptn/ling-3.0-flash-sante-exl3/ling-3.0-flash-sante-exl3-v3-m300.rad
     tp: 2
     tp-wire: exact
     p2p: off

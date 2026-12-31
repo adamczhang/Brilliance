@@ -17,10 +17,17 @@ using List = id::Inventory;
 
 // Discovery order, including kernels discarded by the hierarchy filter.
 // Adjacent dependencies and the executable are not registration candidates.
-inline constexpr const wchar_t* adjacent[] = {
+inline constexpr const wchar_t* threaded_adjacent[] = {
     L"amd_comgr.dll", L"amdhip64_7.dll", L"avcodec-62.dll", L"avformat-62.dll", L"avutil-60.dll",
     L"libomp.dll", L"rocm_kpack.dll", L"swresample-6.dll", L"swscale-9.dll"
 };
+inline constexpr auto adjacent = [] {
+    std::array<const wchar_t*, std::size(threaded_adjacent) + std::size(id::kRankDlls)> names{};
+    auto next = std::copy(std::begin(threaded_adjacent), std::end(threaded_adjacent), names.begin());
+    std::copy(std::begin(id::kRankDlls), std::end(id::kRankDlls), next);
+    std::sort(names.begin(), names.end(), [](std::wstring_view a, std::wstring_view b) { return a < b; });
+    return names;
+}();
 
 inline bool expected(Family family, const std::string& root, const std::string& homes,
                      List& out) {
@@ -40,22 +47,13 @@ inline bool expected(Family family, const std::string& root, const std::string& 
         add(Role::Architecture, stock + "\\architectures\\" + arch.stem + ".dll");
     add(Role::Quantizer, stock + "\\quantizers\\libquant.dll");
     const auto bin = id::path(root + "\\bin");
-    for (const auto* leaf : adjacent) out.push_back({Role::Adjacent, bin + L"\\" + leaf});
+    for (const auto* leaf : adjacent)
+        out.push_back({id::bin_role(leaf), bin + L"\\" + leaf});
     add(Role::Exe, root + "\\bin\\radiance.exe");
     return std::all_of(out.begin(), out.end(), [](const auto& e) { return id::local(e.name); });
 }
 
-// Disallow redirects in the complete path including each directory ancestor.
-inline bool direct(const std::wstring& path) {
-    if (!id::local(path)) return false;
-    for (size_t i = 3;; ++i) {
-        i = path.find(L'\\', i);
-        const DWORD attrs = GetFileAttributesW(path.substr(0, i).c_str());
-        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
-        if (i == path.npos) return !(attrs & FILE_ATTRIBUTE_DIRECTORY);
-        if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) return false;
-    }
-}
+using id::direct;
 
 inline bool exact(const List& wanted, const std::wstring& root, bool overlay) {
     const auto stock = root + L"\\radiance_home";
@@ -71,7 +69,7 @@ inline bool exact(const List& wanted, const std::wstring& root, bool overlay) {
     if (!id::scan(now, Role::Kernel, stock + L"\\kernels") ||
         !id::scan(now, Role::Architecture, stock + L"\\architectures") ||
         !id::scan(now, Role::Quantizer, stock + L"\\quantizers") ||
-        !id::scan(now, Role::Adjacent, root + L"\\bin")) return false;
+        !id::scan_bin(now, root + L"\\bin", id::Program::Radiance)) return false;
     now.push_back({Role::Exe, root + L"\\bin\\radiance.exe"});
     return now == wanted;
 }
@@ -121,20 +119,24 @@ inline bool project(Family family, const std::string& root, const std::string& h
     return true;
 }
 
-// A bounded local snapshot checks the specific guarded build. It cannot
-// authenticate the launch itself or prove continuity between observations.
-struct Module {
-    HMODULE base{};
-    std::wstring path;
-};
-inline constexpr size_t max_modules = 2048;
+using id::Module;
+using id::max_modules;
+using id::local_modules;
 
-template<class Verify>
+template<id::Program program = id::Program::Radiance, class Verify>
 bool match_modules(const List& list, std::wstring_view root, HMODULE exe,
                    std::span<void* const> live, std::span<const Module> loaded, Verify verify) {
     const auto p = live.size();
+    constexpr bool threaded = program == id::Program::Threaded;
+    constexpr size_t dependencies = threaded ? std::size(threaded_adjacent) : std::size(adjacent);
     if (!exe || !id::local(root) || loaded.empty() || loaded.size() > max_modules ||
-        (p != 65 && p != 66) || list.size() != p + std::size(adjacent) + 1) return false;
+        (p != 65 && p != 66) || list.size() != p + dependencies + 1) return false;
+    for (size_t i = 0; i < dependencies; ++i) {
+        const auto name = threaded ? threaded_adjacent[i] : adjacent[i];
+        const auto& item = list[p + i];
+        if (!id::equal(id::leaf(item.name), name) || (!threaded && item.role != id::bin_role(name)))
+            return false;
+    }
     std::vector<bool> seen(list.size());
     bool omp = false;
     for (size_t i = 0; i < loaded.size(); ++i) {
@@ -143,6 +145,7 @@ bool match_modules(const List& list, std::wstring_view root, HMODULE exe,
         for (size_t j = 0; j < i; ++j) if (m.base == loaded[j].base) return false;
         const auto leaf = id::leaf(m.path);
         if (leaf.empty() || id::equal(leaf, L"brilliance_host.dll") ||
+            (threaded && id::rank_dll(leaf)) ||
             (id::equal(leaf.substr(0, 8), L"amdhip64") && !id::equal(leaf, adjacent[1]))) return false;
         size_t index = 0;
         while (index < list.size() && !id::equal(leaf, id::leaf(list[index].name))) ++index;
@@ -161,29 +164,11 @@ bool match_modules(const List& list, std::wstring_view root, HMODULE exe,
     for (size_t i = 0; i < p; ++i) if (seen[i] != (live[i] != nullptr)) return false;
     // COMGR is dynamic. OpenMP can unload between the last filtered
     // importer and libquant. Both must match exactly whenever present.
-    for (size_t i = 1; i < std::size(adjacent); ++i)
-        if ((i != 5 || omp) && !seen[p+i]) return false;
+    for (size_t i = 1; i < dependencies; ++i)
+        if (!seen[p+i] && (omp || !id::equal(id::leaf(list[p+i].name), L"libomp.dll"))) return false;
     return seen.back();
 }
 
-inline bool local_modules(std::vector<Module>& out) {
-    if (!out.empty()) return false;
-    HMODULE before[max_modules], after[max_modules];
-    DWORD bytes{}, again{};
-    const auto proc = GetCurrentProcess();
-    if (!EnumProcessModules(proc, before, sizeof before, &bytes) ||
-        !bytes || bytes > sizeof before || bytes % sizeof(HMODULE)) return false;
-    const size_t count = bytes / sizeof(HMODULE);
-    out.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-        if (!before[i]) return false;
-        auto path = id::module_path(before[i]);
-        if (path.empty()) return false;
-        out.push_back({before[i], std::move(path)});
-    }
-    return EnumProcessModules(proc, after, sizeof after, &again) && again == bytes &&
-           std::equal(before, before + count, after);
-}
 }  // namespace detail
 
 class Owner final {
@@ -310,6 +295,31 @@ public:
         const auto& f = files_[index];
         return (sha == f.sha && detail::direct(f.name) && f.stable() && f.mapped(module)) || refuse();
     } catch (...) { return refuse(); }
+
+    // Before staging there is no plugin census. Check the launcher, rank
+    // DLLs and runtime in the same snapshot.
+    [[nodiscard]] HMODULE runtime(const Observation& here) noexcept try {
+        std::vector<detail::Module> rows;
+        if (!held_ || failed_ || closed_ || here != observed_ ||
+            here.bytes.size() <= std::size(detail::adjacent) || !detail::local_modules(rows))
+            return nullptr;
+        if (!detail::id::rank_modules(list_, rows, [&](size_t i, HMODULE base) {
+                return mapped(i, base, here.bytes[i]);
+            })) return nullptr;
+        HMODULE hip{};
+        for (const auto& row : rows) {
+            const auto leaf = detail::id::leaf(row.path);
+            if (detail::id::equal(leaf.substr(0, 8), L"amdhip64")) {
+                if (hip || !detail::id::equal(leaf, detail::adjacent[1])) return nullptr;
+                hip = row.base;
+            }
+        }
+        const auto exe = here.bytes.size() - 1;
+        const auto first = exe - std::size(detail::adjacent);
+        return hip && mapped(exe, GetModuleHandleW(nullptr), here.bytes[exe]) &&
+               mapped(first + 1, hip, here.bytes[first + 1])
+               ? hip : nullptr;
+    } catch (...) { return nullptr; }
 
     // Only use a complete, acquisition-ordered list from the private loader.
     // Never infer a live reference from a base retained in an old receipt.

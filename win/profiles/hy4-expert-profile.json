@@ -2,7 +2,7 @@
   "format": "radiance-expert-stats/1",
   "model": "hyv4flash",
   "arch": "hyv4flash",
-  "container": "/models/hy4-flash-iqr-v4-u3.rad",
+  "container": "brl://hf/keptn/hy4-flash-iqr-v4/hy4-flash-iqr-v4-u3.rad",
   "tp": 2,
   "final": true,
   "written_unix": 1795729473,

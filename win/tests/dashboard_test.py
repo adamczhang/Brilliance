@@ -1,6 +1,8 @@
 """Desktop readiness, local engine integration, launch and download contracts."""
 
 import copy
+from contextlib import redirect_stdout
+import io
 import sys
 import json
 import os
@@ -29,6 +31,7 @@ from dashboard import (FIRST_START_FILE, WELCOME_DOCUMENTS, Dashboard, DownloadR
                        first_start_note, first_start_state, fit_notice, model_file, plan_budget, plan_estimate,
                        record_first_start, user_dir, validate_switch_result, welcome_document, working_folder)
 from user_data import UserData, load_json, store_json
+from dashboard import processes
 
 
 def checkout_command(command):
@@ -39,6 +42,8 @@ def checkout_command(command):
 def connected_engine(options, win, user=None):
     """Inert fixture roots stand in for a connected engine; production validation stays strict."""
     root = Path(win)
+    (root / "bin").mkdir(exist_ok=True)
+    (root / "bin/radiance.exe").touch(exist_ok=True)
     return {"connected": True, "root": str(root),
             "exe": str(getattr(options, "exe", None) or root / "bin/radiance.exe"),
             "selection": None, "installation": str(root), "source": "packaged", "reason": "", "detail": ""}
@@ -332,9 +337,29 @@ class ReadinessTests(unittest.TestCase):
         card["state"] = "loading"
         status = app.status()
         self.assertTrue(status["ready"])  # only the other model
+        self.assertFalse(status["selected_ready"])
+        self.assertEqual(status["stage"], "loading")
+        self.assertEqual(status["active"]["chat_model"], "")
         self.assertIsNone(status["client_api"])
         self.assertIsNone(status["active"]["limits"])
         self.assertNotIn(notice, status["message"])
+
+    def test_other_ready_model_never_masks_selected_state(self):
+        app = self.dashboard(False)
+        app.profile_model = "tiny"
+        app.api_enabled = True
+        for state, stage in (("cold", "not_ready"), ("loading", "loading"),
+                             ("failed", "failed"), ("resident", "ready")):
+            app.read_engine = Mock(return_value={"data": [{"id": "other", "state": "ready"},
+                                                          {"id": "tiny", "state": state}]})
+            status = app.status()
+            self.assertTrue(status["ready"])
+            self.assertEqual(status["stage"], stage)
+            self.assertEqual(status["selected_ready"], stage == "ready")
+            self.assertEqual(bool(status["client_api"]), stage == "ready")
+            if stage != "ready":
+                self.assertIn("Server available", status["message"])
+                self.assertEqual([c.args[0] for c in app.read_engine.call_args_list], ["/v1/models", "/admin/fleet"])
 
     def test_switch_during_server_info_discards_both_sides_of_the_comparison(self):
         app = self.dashboard(False)
@@ -353,6 +378,7 @@ class ReadinessTests(unittest.TestCase):
         app.read_engine = read
         status = app.status()
         self.assertEqual(status["generation"], 1)
+        self.assertFalse(status["selected_ready"])
         self.assertIsNone(status["active"]["limits"])
         self.assertIsNone(app.requested_limits)
 
@@ -522,7 +548,7 @@ class ReadinessTests(unittest.TestCase):
                 try:
                     for path in ("/", "/api/status", "/api/chat", "/api/catalog", "/api/preferences",
                                  "/api/benchmarks", "/api/verified-models", *WELCOME_DOCUMENTS):
-                        conn.request("GET", path, headers={"X-Brilliance-Dashboard": "1"})
+                        conn.request("GET", path, headers={"X-Brilliance-Dashboard": "1", "Authorization": "Bearer " + server.api_token})
                         result = conn.getresponse()
                         payload = result.read()
                         self.assertEqual(result.status, 200, path)
@@ -537,7 +563,7 @@ class ReadinessTests(unittest.TestCase):
                             self.assertIn(b"# Brilliance Server", payload)
                     app.model_scan.start.assert_not_called()
                     conn.request("POST", "/api/live-monitor", b'{"action":"copy-key","generation":0}',
-                                 headers={"Content-Type": "application/json", "X-Brilliance-Dashboard": "1",
+                                 headers={"Content-Type": "application/json", "X-Brilliance-Dashboard": "1", "Authorization": "Bearer " + server.api_token,
                                           "Origin": "https://example.invalid"})
                     reply = conn.getresponse()
                     self.assertEqual(reply.status, 403)
@@ -647,8 +673,83 @@ class StopLifecycleTests(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
         self.assertEqual(self.engine.closed, 1)
 
+    def test_close_bounds_a_launcher_wait_without_forgetting_the_launch(self):
+        app = self.app
+        app.process, app.stage, app.generation = None, "launching", 7
+        app.launch_settings, app.requested_limits = {"context": 8192}, {"parallel": 2}
+        app.worker = Mock()
+        app.worker.join.side_effect = lambda **kw: self.assertFalse(app.lock.locked())
+        app.worker.is_alive.return_value = True
+        self.assertFalse(app.shutdown())
+        app.worker.join.assert_called_once_with(timeout=0.2)
+        app.resume_after_failed_close()
+        self.assertEqual((app.generation, app.stage), (7, "launching"))
+        self.assertEqual(app.launch_settings, {"context": 8192})
+        self.assertEqual(app.requested_limits, {"parallel": 2})
+
+    def test_close_timeout_keeps_the_same_stop_worker_and_launch_details(self):
+        app = self.app
+        app.launch_settings, app.requested_limits = {"parallel": 8}, {"context": 8192}
+        run = self.stop_script(3)
+        entered, release = threading.Event(), threading.Event()
+
+        def wait(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            self.engine.left.set()
+            return run.return_value
+
+        run.side_effect = wait
+        try:
+            self.assertFalse(app.shutdown())
+            self.assertTrue(entered.wait(1))
+            app.resume_after_failed_close()
+            self.assertEqual((app.stage, app.generation), ("stopping", 0))
+            self.assertEqual(app.launch_settings, {"parallel": 8})
+            self.assertEqual(app.requested_limits, {"context": 8192})
+            self.assertFalse(app.shutdown())
+        finally:
+            release.set()
+            app.worker.join(5)
+        self.assertTrue(app.shutdown())
+        self.assertEqual(self.engine.closed, 1)
+        self.assertEqual(run.call_count, 1)
+
+    def test_chat_operations_and_unexpected_exit_release_the_state_lock(self):
+        app = self.app
+        app.chat = Mock()
+        app.profile_model = "tiny"
+        app.read_engine = Mock(return_value={"data": [{"id": "tiny", "state": "ready"}]})
+        for operation in (app.chat.start, app.chat.stop, app.chat.reset, app.chat.shutdown):
+            operation.side_effect = lambda **kwargs: self.assertFalse(app.lock.locked())
+        app.send_chat({"message": "hello"})
+        app.stop_chat()
+        app.stop_chat(reset=True)
+        self.engine.left.set()
+        app.refresh()
+        app.chat.shutdown.assert_called_once_with()
+        self.assertEqual(app.stage, "failed")
+
+    def manager_result(self, *, reject=False, poll_error=False):
+        # Exercise the actual producer without a console or a live process.
+        capture = io.StringIO()
+        with redirect_stdout(capture), patch.object(processes, "snapshot", return_value=[(4242, 1, "radiance.exe")]), \
+                patch.object(processes, "_send", side_effect=[1, 0]) as send, \
+                patch.object(processes, "running", side_effect=OSError("poll failed") if poll_error else None,
+                             return_value=False):
+            try:
+                code = processes.stop(WIN, 4242, exe=WIN if reject else Path(__file__))
+            except OSError:
+                if not poll_error:
+                    raise
+                code = 1
+        self.assertEqual(send.call_count, 0 if reject else 2)  # one capability probe and one delivery
+        return code, capture.getvalue().replace("Ctrl-Break to", "updated wording").encode()
+
     def test_a_stop_that_never_reached_the_engine_can_be_retried(self):
-        run = self.stop_script(1)
+        code, output = self.manager_result(reject=True)
+        run = self.stop_script(code)
+        run.return_value.stdout = output
         self.app.stop()
         self.app.worker.join(5)
         self.assertEqual(self.app.stage, "starting")
@@ -658,9 +759,24 @@ class StopLifecycleTests(unittest.TestCase):
         self.app.worker.join(5)
         self.assertEqual(run.call_count, 2)
 
-    def test_failed_poll_after_acknowledgement_never_sends_a_second_break(self):
+    def test_rejected_close_keeps_the_running_models_limits_and_settings(self):
+        app = self.app
+        app.generation = app.ready_generation = 4
+        app.launch_settings, app.requested_limits = {"context": 8192}, {"parallel": 2}
         run = self.stop_script(1)
-        run.return_value.stdout = b"stop: Ctrl-Break to 4242's console (radiance --send-ctrl-break, exe)\r\n"
+        run.return_value.stdout = b"brilliance-stop: v1 4242 rejected\n"
+        self.assertFalse(app.shutdown())
+        app.resume_after_failed_close()
+        self.assertEqual((app.stage, app.generation, app.ready_generation), ("starting", 4, 4))
+        self.assertEqual(app.launch_settings, {"context": 8192})
+        self.assertEqual(app.requested_limits, {"parallel": 2})
+        self.assertIsNone(app.break_sent)
+
+    def test_failed_poll_after_acknowledgement_never_sends_a_second_break(self):
+        code, output = self.manager_result(poll_error=True)
+        self.assertEqual(processes.stop_delivery(output, 4242), "sent")
+        run = self.stop_script(code)
+        run.return_value.stdout = output
         run.return_value.stderr = b"Brilliance: could not read process snapshot\r\n"
         self.app.stop()
         self.wait_for(lambda: self.app.stop_waiting, "the acknowledged stop to enter its wait")
@@ -670,12 +786,35 @@ class StopLifecycleTests(unittest.TestCase):
         self.assertEqual(self.engine.closed, 1)
         self.assertEqual(run.call_count, 1)
 
+    def test_uncertain_delivery_cannot_resend_on_close(self):
+        for output in (b"", b"brilliance-stop: v1 999 rejected", b"brilliance-stop: v2 4242 rejected",
+                       b"brilliance-stop: v1 4242 sent\nbrilliance-stop: v1 4242 rejected"):
+            self.assertEqual(processes.stop_delivery(output, 4242), "unknown")
+        run = self.stop_script(1)
+        self.app.stop()
+        self.wait_for(lambda: self.app.stop_waiting, "unknown stop outcome")
+        status = self.app.status()
+        self.assertIn("Could not confirm", status["message"])
+        self.assertFalse(status["can_stop"])
+        self.assertFalse(self.app.start_drain())
+        self.engine.left.set()
+        self.assertTrue(self.app.start_drain())
+        self.assertEqual(run.call_count, 1)
+
     def test_supervisor_exit_with_a_live_rank_keeps_the_drain_open(self):
         run = self.stop_script(3)
         run.return_value.stdout = b"stop: rank process(es) 88 still running after their supervisor left.\r\n"
         run.side_effect = lambda *args, **kwargs: (self.engine.left.set(), run.return_value)[1]
-        self.snapshot.return_value = [(88, 4242, "Radiance.exe")]
+        observations = []
+
+        def ranks():
+            observations.append(self.app.lock.locked())
+            return [(88, 4242, "Radiance.exe")]
+
+        self.snapshot.side_effect = ranks
         self.assertFalse(self.app.start_drain())
+        self.assertTrue(observations)
+        self.assertFalse(any(observations))
         self.assertEqual(self.engine.closed, 0)
         self.snapshot.side_effect = OSError("cannot verify exit")
         status = self.app.status()
@@ -688,7 +827,10 @@ class StopLifecycleTests(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
 
     def test_a_prompt_stop_finishes(self):
-        run = self.stop_script(0)
+        code, output = self.manager_result()
+        self.assertEqual(code, 0)
+        run = self.stop_script(code)
+        run.return_value.stdout = output
         result = run.return_value
         run.side_effect = lambda *args, **kwargs: (self.engine.left.set(), result)[1]   # the engine leaves in time
         self.app.stop()
@@ -891,7 +1033,91 @@ class AttachmentTests(unittest.TestCase):
             start.assert_not_called()
 
 
+class DashboardSessionTests(unittest.TestCase):
+    def test_cross_user_boundary_without_engine(self):
+        from dashboard import Handler
+        from email.message import Message
+        with Server(0) as previous:
+            old = previous.api_token
+        with Server(0) as server:
+            self.assertNotEqual(old, server.api_token)
+            for method, path in (("GET", "/api/chat"), ("POST", "/api/stop")):
+                for token, allowed in ((None, False), (old, False), ("é", False), (server.api_token, True)):
+                    handler = object.__new__(Handler)
+                    handler.server, handler.command, handler.path = server, method, path
+                    handler.headers = Message()
+                    handler.headers["Host"] = f"127.0.0.1:{server.server_port}"
+                    handler.headers["X-Brilliance-Dashboard"] = "1"
+                    if token is not None:
+                        handler.headers["Authorization"] = "Bearer " + token
+                    handler.route, handler.json = Mock(), Mock()
+                    handler.dispatch()
+                    self.assertEqual(handler.route.called, allowed)
+                    if not allowed:
+                        self.assertEqual(handler.json.call_args.args[0], 403)
+                    else:
+                        handler.headers["Authorization"] = "Bearer " + token
+                        self.assertFalse(handler.allowed(True))
+                        del handler.headers["Authorization"]
+                        self.assertTrue(handler.allowed(False))
+                        handler.headers["Authorization"] = "Bearer " + token
+                        handler.headers["Origin"] = "https://example.invalid"
+                        self.assertFalse(handler.allowed(True))
+
+
 class DesktopProtocolTests(unittest.TestCase):
+    def test_select_rank_images_and_legacy_layouts(self):
+        import hashlib
+        import desktop_engine
+        from engine import components
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            rank, host = "bin/radiance.exe", "runtime/brt/radiance.exe"
+            data = {"source_commit": "a" * 40, "files": {}}
+            files = data["files"]
+
+            def add(name):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(name.encode())
+                files[name] = hashlib.sha256(name.encode()).hexdigest()
+
+            def valid():
+                (root / "MANIFEST.json").write_text(json.dumps(data), encoding="utf-8")
+                return desktop_engine._engine_files_ok(root)
+
+            for name in (*desktop_engine.MANIFEST_KEYS, *desktop_engine.MANAGEMENT_FILES, host,
+                         "libexec/brilliance/repo-aliases.json", "profiles/tiny.yaml"):
+                add(name)
+            rt = data["brilliance_runtime"] = dict(schema=2, mode="integrated", device="brt-hip",
+                                                  rank=rank, supervisor=host, source_commit=data["source_commit"])
+            self.assertTrue(valid())
+            rt.update(schema=3, engine=components.RANK_ENGINE)
+            add(components.RANK_ENGINE)
+            self.assertTrue(valid())
+            rt.update(schema=4, modules=list(components.RANK_MODULES))
+            self.assertFalse(valid())
+            for name in (*components.RANK_MODULES, *components.RANK_MAPS):
+                add(name)
+            self.assertTrue(valid())
+            rt["modules"].reverse()
+            self.assertFalse(valid())
+            rt["modules"].reverse()
+            module = components.RANK_MODULES[-1]
+            (root / module).unlink()
+            self.assertFalse(valid())
+            add(module)
+            files[module] = files[host]
+            self.assertFalse(valid())
+            add(module)
+            del data["brilliance_runtime"], files[host]
+            (root / host).unlink()
+            data["package"] = "Brilliance-1.0.0-aaaaaaa-win64-cpu"
+            self.assertTrue(valid())
+            del files[module]
+            self.assertFalse(valid())
+
     def test_primary_navigation_and_help(self):
         page = (Path(__file__).resolve().parents[1] / "dashboard/index.html").read_text(encoding="utf-8")
         nav = re.findall(r'<a class="nav-item" href="#([\w-]+)"[^>]*>([^<]+)</a>', page)
@@ -980,13 +1206,51 @@ class DesktopProtocolTests(unittest.TestCase):
         server.dashboard.shutdown.assert_called_once_with()
         server.shutdown.assert_called_once_with()
 
-    def test_parent_eof_drains(self):
+    def test_parent_eof_releases_listener_even_if_drain_and_event_pipe_fail(self):
         server = Mock()
         server.dashboard.shutdown.return_value = False
-        report = Mock()
+        report = Mock(side_effect=BrokenPipeError())
         desktop_control(server, [], report)
         report.assert_called_once_with("DRAIN_FAILED")
-        server.shutdown.assert_not_called()
+        server.dashboard.shutdown.assert_called_once_with()
+        server.dashboard.resume_after_failed_close.assert_not_called()
+        self.assertIs(server.drain_failed, True)
+        server.shutdown.assert_called_once_with()
+
+    def test_parent_eof_after_rejected_quit_has_no_host_left_to_retry(self):
+        server = Mock()
+        server.dashboard.download_pending.return_value = False
+        server.dashboard.shutdown.return_value = False
+        server.dashboard.benchmarks.local_running.return_value = False
+        report = Mock()
+        desktop_control(server, ["QUIT\n"], report)
+        self.assertEqual(server.dashboard.shutdown.call_count, 2)
+        self.assertEqual(report.call_count, 2)
+        server.dashboard.resume_after_failed_close.assert_called_once_with()
+        server.shutdown.assert_called_once_with()
+
+    def test_pairing_redisplay_requires_local_enter(self):
+        from dashboard import browser_pairing
+        show = Mock()
+        browser_pairing(show, Mock(side_effect=["x", "\r", EOFError()]))
+        self.assertEqual(show.call_count, 2)
+
+    def test_private_startup_frame(self):
+        from dashboard import read_session_pipe
+        with tempfile.TemporaryFile() as regular, self.assertRaises(ValueError):
+            read_session_pipe(regular)
+        for frame in (b"", b"QUIT\n", b"AUTH " + b"a"*63 + b"\n", b"AUTH " + b"g"*64 + b"\n",
+                      b"AUTH " + b"b"*64 + b"\r\nQUIT\n"):
+            r, w = os.pipe()
+            with os.fdopen(r, "rb") as source, os.fdopen(w, "wb") as sink:
+                sink.write(frame)
+                sink.close()
+                if frame.endswith(b"\r\nQUIT\n"):
+                    self.assertEqual(read_session_pipe(source), "b"*64)
+                    self.assertEqual(source.readline(), b"QUIT\n")
+                else:
+                    with self.assertRaises(ValueError):
+                        read_session_pipe(source)
 
     def test_desktop_start_binds_ephemeral_port_and_exits_after_quit_or_eof(self):
         script = Path(__file__).resolve().parents[1] / "dashboard/dashboard.py"
@@ -994,7 +1258,7 @@ class DesktopProtocolTests(unittest.TestCase):
             with self.subTest(command=command), tempfile.TemporaryDirectory() as scratch:
                 result = subprocess.run([sys.executable, "-B", str(script), "--desktop", "--port", "0",
                                          "--user-dir", scratch, "--observe", "18111"],
-                                        input=command, capture_output=True, text=True, timeout=12)
+                                        input="AUTH " + "a"*64 + "\n" + command, capture_output=True, text=True, timeout=12)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertRegex(result.stdout, r"^READY [1-9][0-9]+\s+$")
 
@@ -1094,7 +1358,7 @@ class EmbeddedUpdaterRemovalTests(unittest.TestCase):
             background.start()
             conn = HTTPConnection("127.0.0.1", server.server_port, timeout=8)
             try:
-                api_headers = {"Content-Type": "application/json", "X-Brilliance-Dashboard": "1"}
+                api_headers = {"Content-Type": "application/json", "X-Brilliance-Dashboard": "1", "Authorization": "Bearer " + server.api_token}
                 for method, path in (("GET", "/api/update"), ("POST", "/api/update/check"),
                                      ("POST", "/api/update/install"), ("POST", "/api/update/reopen"),
                                      ("POST", "/api/update/preferences"),
@@ -1205,6 +1469,7 @@ class MemoryEstimateTests(unittest.TestCase):
         self.app = Dashboard(SimpleNamespace(desktop=True, user_dir=root / "user", state_dir=root / "runs",
                                              observe=None, engine_port=8001, port=1, exe=None, upi=None,
                                              model_dir=[]))
+        self.app.catalog.exe = None  # The inert installation fixture cannot produce a machine report.
         self.app.manage_command = Mock(side_effect=lambda command, args: [command, *args])
         self.app.benchmarks = Mock()
         self.app.benchmarks.active.return_value = False
@@ -1242,11 +1507,40 @@ class MemoryEstimateTests(unittest.TestCase):
             popen.assert_called_once()
             return result
 
+    def test_engine_disappears_after_connection(self):
+        exe = Path(self.app.engine_info["exe"])
+        exe.unlink()
+        with patch("dashboard.subprocess.run") as run:
+            for operation in (self.app.start, self.app.estimate, self.app.check_switch):
+                with self.assertRaisesRegex(ValueError, "installed engine is unavailable.*radiance.exe"):
+                    operation(self.body)
+            status = self.app.status()
+            self.assertFalse(status["can_start"])
+            self.assertEqual(status["engine"]["reason"], "engine-unavailable")
+            self.app.process, self.app.stage = FakeEngine(), "starting"
+            with self.assertRaisesRegex(ValueError, "installed engine"):
+                self.app.stop(0, switching=True)
+            self.assertTrue(self.app.process.running())
+            self.assertEqual(self.app.generation, 0)
+            run.assert_not_called()
+        self.assertTrue(self.app.engine_info["connected"])
+        exe.touch()
+        self.assertTrue(self.app.engine_status()["connected"])
+
+    def test_engine_lost_during_estimate_reports_installation_and_log(self):
+        def missing(*args, **kwargs):
+            Path(self.app.engine_info["exe"]).unlink()
+            return Mock(**{"wait.return_value": 1})
+        with self.assertRaisesRegex(ValueError, "installed engine is unavailable.*launcher.log"):
+            self.run_with_fixture(missing)
+
     def test_estimate_watches_the_selected_servers_settings(self):
         stable = self.model.parent / "Server"
         self.app.engine_root = stable / "versions" / "active"
         self.app.engine_root.mkdir(parents=True)
         (self.app.engine_root / "MANIFEST.json").touch()
+        (self.app.engine_root / "bin").mkdir()
+        (self.app.engine_root / "bin/radiance.exe").touch()
         self.app.engine_info["source"] = "selected"
         (stable / "user").mkdir()
 
@@ -1553,6 +1847,42 @@ class MemoryEstimateTests(unittest.TestCase):
                 self.app.estimate(self.body)
             run.assert_not_called()
 
+    def test_admission_keeps_disk_and_scheduler_work_out_of_the_state_lock(self):
+        app = self.app
+        app.benchmarks.local_running.return_value = False
+
+        def unlocked(*args):
+            self.assertFalse(app.lock.locked())
+            return False
+
+        def enqueue(body):
+            unlocked()
+            self.assertFalse(app.shutdown())
+            self.assertFalse(app.closing)
+            self.assertIsNone(app.memory_snapshot({"generation": 0})["snapshot"])
+            return {"phase": "starting"}
+
+        app.benchmarks.enqueue.side_effect = enqueue
+        self.assertEqual(app.queue_benchmark({}), {"phase": "starting"})
+        app.benchmarks.active.side_effect = unlocked
+        with patch.object(app, "run_estimate", return_value={}):
+            app.estimate(self.body)
+        with patch("dashboard.check_engine_port", side_effect=unlocked), \
+                patch.object(app.data, "remember_load", side_effect=unlocked), \
+                patch("dashboard.threading.Thread"):
+            app.start(self.body)
+        self.assertEqual(app.stage, "launching")
+        self.assertEqual(app.benchmarks.active.call_count, 2)
+
+    def test_parent_loss_while_saving_settings_prevents_a_late_launch(self):
+        with patch("dashboard.check_engine_port"), \
+                patch.object(self.app.data, "remember_load", side_effect=lambda *_: self.app.disconnect()), \
+                patch.object(self.app, "launch") as launch:
+            with self.assertRaisesRegex(ValueError, "closing"):
+                self.app.start(self.body)
+        launch.assert_not_called()
+        self.assertIsNone(self.app.worker)
+
     def test_timeout_holds_the_operation_slot_until_the_launcher_exits(self):
         process = Mock(**{"wait.side_effect": subprocess.TimeoutExpired("estimate", 295),
                           "poll.return_value": None})
@@ -1660,7 +1990,7 @@ class MemoryEstimateTests(unittest.TestCase):
                 for launched, returncode in ((plan, 1), (edited(plan, *REPORT, value=DROP), 1), (report_plan(), 0)):
                     popen.side_effect = self.plan_launcher(launched, returncode)
                     conn.request("POST", "/api/model-memory-estimate", json.dumps(self.body),
-                                 {"Content-Type": "application/json", "X-Brilliance-Dashboard": "1"})
+                                 {"Content-Type": "application/json", "X-Brilliance-Dashboard": "1", "Authorization": "Bearer " + server.api_token})
                     reply = conn.getresponse()
                     replies.append((reply.status, json.loads(reply.read())))
             finally:
@@ -2909,6 +3239,7 @@ class MemorySnapshotTests(unittest.TestCase):
         replies = []
         good = {"Content-Type": "application/json", "X-Brilliance-Dashboard": "1"}
         with patch("dashboard.machine_snapshot", return_value=self.READING) as read, Server(0, self.app) as server:
+            good["Authorization"] = "Bearer " + server.api_token
             background = threading.Thread(target=server.serve_forever, daemon=True)
             background.start()
             conn = HTTPConnection("127.0.0.1", server.server_port, timeout=8)
@@ -2923,7 +3254,7 @@ class MemorySnapshotTests(unittest.TestCase):
                     conn.request("POST", "/api/model-memory-snapshot", body, headers)
                     reply = conn.getresponse()
                     replies.append((reply.status, json.loads(reply.read())))
-                conn.request("GET", "/api/model-memory-snapshot", headers={"X-Brilliance-Dashboard": "1"})
+                conn.request("GET", "/api/model-memory-snapshot", headers={"X-Brilliance-Dashboard": "1", "Authorization": "Bearer " + server.api_token})
                 reply = conn.getresponse()
                 replies.append((reply.status, json.loads(reply.read())))
             finally:
@@ -3501,6 +3832,7 @@ class StatusContractTests(unittest.TestCase):
         with patch.object(app.catalog, "roots", return_value=roots) as known, \
                 patch("dashboard.windows_adapters") as adapters, \
                 patch.object(app, "catalog_view") as catalog_view, Server(0, app) as server:
+            good["Authorization"] = "Bearer " + server.api_token
             background = threading.Thread(target=server.serve_forever, daemon=True)
             background.start()
             conn = HTTPConnection("127.0.0.1", server.server_port, timeout=8)

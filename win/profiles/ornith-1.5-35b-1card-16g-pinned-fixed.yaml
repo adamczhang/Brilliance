@@ -12,7 +12,7 @@ scheduler:
   load-timeout: 600s
 models:
   ornith-1.5-35b-a3b:
-    model: D:/models/hf/keptn/ornith-1.5-35b-a3b-w4a8/ornith-1.5-35b-a3b-w4a8.rad
+    model: brl://hf/keptn/ornith-1.5-35b-a3b-w4a8/ornith-1.5-35b-a3b-w4a8.rad
     tp: 1
     host-pool-mib: 9728
     weights-disk-tier: false

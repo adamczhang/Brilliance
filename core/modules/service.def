@@ -1,0 +1,6 @@
+EXPORTS
+  brl_service_abi_v1
+  brl_service_actions_v1
+  brl_service_configure_v1
+  brl_service_control_v1
+  brl_service_status_v1

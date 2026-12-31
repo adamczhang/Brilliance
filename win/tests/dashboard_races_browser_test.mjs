@@ -6,17 +6,19 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { dashboardSession } from "./dashboard_session.mjs";
 
 const [chrome, url, profile, only] = process.argv.slice(2);
 // Every step starts from its own page state, so one can run alone (dashboard_races_test.py's
 // DASHBOARD_RACE_STEPS), for example to show each one fails on the code before the fix.
-const steps = new Set((only || "scan,picker,review,estimate,plan,chat,status,catalog,view").split(","));
+const steps = new Set((only || "scan,picker,review,estimate,plan,chat,status,catalog,view,pairing").split(","));
 const extras = steps.has("extras");
 if (extras) {
   assert.equal(only, "extras", "Use the standalone static fixture for extras");
   assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/$/);
 }
-const initial = extras ? "about:blank" : url;
+const initial = "about:blank";
+const session = extras ? null : await dashboardSession(url);
 const browser = spawn(chrome, [
   "--headless", "--disable-gpu", "--disable-gpu-compositing", "--disable-software-rasterizer",
   "--disable-crash-reporter", "--disable-background-networking", "--disable-component-update",
@@ -91,6 +93,10 @@ try {
   if (extras) {
     const { runExtras } = await import("./dashboard_races_extras.mjs");
     report.extras = await runExtras({ control, page, url, wait, evalPage, go });
+  } else {
+    await page.send("Page.enable");
+    await session.attach(page);
+    await page.send("Page.navigate", { url });
   }
   await wait(() => evalPage("document.readyState === 'complete' && Boolean(" + $("#scan-settings-open") + ")"),
     "Dashboard");
@@ -108,7 +114,9 @@ try {
       return waiting.length;
     };
     window.fetch = async (input, init = {}) => {
-      const address = typeof input === "string" ? input : input.url;
+      const target = new URL(input instanceof Request ? input.url : input, location.href);
+      if (target.origin !== location.origin) throw Error("Unexpected race fixture origin");
+      const address = target.pathname + target.search;
       window.__log.push({ address, method: init.method || "GET", body: init.body || null, at: performance.now() });
       // A canned reply is chosen when the request is made, so a held or late request keeps its own reply.
       const canned = window.__canned?.(address, init);
@@ -1133,6 +1141,102 @@ try {
     report.view_writes = await evalPage(`window.__log.slice(${start})
       .filter(({ address, method }) => address === "/api/preferences/view" && method === "POST")`);
     report.current_view = await evalPage('document.querySelector(".nav-item[aria-current=page]").hash');
+  }
+  if (steps.has("pairing")) {
+    await go("#models", "models");
+    // Challenge the page before the harness supplies its own credential. Only test
+    // values exist above that wrapper, and no writes reach the fixture server.
+    function challenge() {
+      const denied = () => Response.json({}, { status: 403, headers: { "X-Brilliance-Session": "required" } });
+      window.__wrong = 0;
+      window.__writes = 0;
+      window.__accepted = "a";
+      window.__canned = (address, init) => {
+        if (init.method === "POST") {
+          window.__writes++;
+          window.__accepted = "c";
+          return denied();
+        }
+        if (address === "/api/scan-roots" && window.__accepted === "a") return denied();
+        const auth = new Headers(init.headers).get("Authorization");
+        if (auth !== "Bearer " + window.__accepted.repeat(64)) {
+          if (auth) window.__wrong++;
+          return denied();
+        }
+        if (address === "/api/preferences") return Response.json({
+          preferences: { theme: "light" }, workspaces: { selected: "C:/fixture" }, models: {},
+        });
+        if (address === "/api/catalog") return Response.json({
+          roots: [], drives: [], default_profile: "tiny",
+          local_models: [{ path: "c:\\fixture\\TINY.RAD", name: "TINY.RAD", profile: "tiny" }],
+          profiles: [{ profile: "tiny", title: "Tiny", downloads: [],
+            entries: [{ id: "tiny", detected: "C:/Fixture/Tiny.rad", defaults: { tp: 1 } }] }],
+        });
+        if (address.startsWith("/api/model-file?")) return Response.json({});
+      };
+    }
+    const { identifier } = await page.send("Page.addScriptToEvaluateOnNewDocument",
+      { source: hooks + ";(" + challenge.toString() + ")()" });
+    await page.send("Page.reload");
+    const dialog = 'dialog[open]:has(input[type="password"])';
+    const prompt = () => wait(() => evalPage("document.querySelectorAll(" + JSON.stringify(dialog) +
+      ").length === 1").catch(() => false), "one pairing prompt");
+    await prompt();
+    await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+    const enter = (digit, length = 64) => evalPage(`(() => {
+      const dialog = ${$(dialog)};
+      dialog.querySelector("input").value = ${JSON.stringify(digit)}.repeat(${length});
+      dialog.querySelector("button").click();
+    })()`);
+    await enter("a", 65);
+    assert.match(await evalPage(`${$(dialog)}.querySelector(".error").textContent`), /64/);
+    await enter("b");
+    await wait(() => evalPage(`${$(dialog)}?.querySelector(".error")?.textContent.includes("rejected")`),
+      "wrong key explained");
+    assert.equal(await evalPage("window.__wrong"), 1, "one check per wrong key");
+    for (const type of ["rawKeyDown", "keyUp"]) {
+      await page.send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    }
+    const retry = $(".identity button");
+    await wait(() => evalPage("Boolean(" + retry + ")"), "explicit reconnect after Escape");
+    const count = await evalPage("window.__log.length");
+    await evalPage('document.dispatchEvent(new Event("visibilitychange"))');
+    await delay(150);
+    assert.equal(await evalPage("window.__log.length"), count, "no automatic retry while dismissed");
+    assert.equal(await evalPage("Boolean(" + $(dialog) + ")"), false);
+    await evalPage(retry + ".click()");
+    await prompt();
+    await enter("a");
+    await wait(() => evalPage('document.documentElement.dataset.theme === "light" && ' +
+      $("#workspace-path") + '.value === "C:/fixture"'), "preferences restored in Dashboard and Chat");
+    const checks = () => evalPage(`window.__log.filter(e => e.address.startsWith("/api/model-file?"))
+      .map(e => new URL(e.address, location.href).searchParams.get("preset"))`);
+    await wait(async () => (await checks()).length, "scanned path validation");
+    assert.equal((await checks())[0], "tiny", "same Windows path with different case and separators");
+    await evalPage(`${$("#model-path")}.value = "C:/Other/Tiny.rad"; ${$("#model-path")}.dispatchEvent(new Event("input"))`);
+    await wait(async () => (await checks()).length >= 2, "manual path validation");
+    assert.equal((await checks()).at(-1), null, "same filename outside the scan must still be checked");
+    await evalPage($('[data-filter="verified"]') + ".click()");
+    await wait(() => evalPage("Boolean(" + $('#model-list [data-verified="absent"]') + ")"), "verified models restored");
+
+    // Hold an expired read across re-pairing. A challenged write fails once,
+    // another submitted while disconnected fails locally, and neither replays.
+    await hold("^/api/scan-roots$");
+    await evalPage('window.__late = import("/dashboard.js").then(m => m.json("/api/scan-roots")); void 0');
+    await wait(() => held("^/api/scan-roots$"), "delayed denial");
+    const write = () => evalPage('import("/dashboard.js").then(m => m.json("/api/stop", {})).then(() => true, () => false)');
+    assert.equal(await write(), false);
+    await prompt();
+    assert.equal(await write(), false);
+    await enter("c");
+    await wait(() => evalPage("!" + $(dialog)), "new session");
+    await release("^/api/scan-roots$");
+    await wait(() => evalPage("window.__log.filter(e => e.address === '/api/scan-roots').length === 2"),
+      "late denial retried under the new session");
+    assert.equal(await evalPage("window.__late.then(reply => Array.isArray(reply.roots))"), true);
+    assert.equal(await evalPage("window.__writes"), 1);
+    assert.equal(await evalPage("Boolean(" + $(dialog) + ")"), false, "late denial preserved pairing");
+    report.pairing = true;
   }
   console.log(JSON.stringify(report));
 } finally {

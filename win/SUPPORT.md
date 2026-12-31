@@ -61,6 +61,9 @@ Update each installation as a unit. [Upgrade from Brilliance 2 or change edition
 
 ### Windows and GPU requirements
 
+For [RDNA 3 on Windows](https://github.com/adamczhang/Brilliance/blob/v2026.12.31/README.md#rdna-3-on-windows), use a separate source build for one
+supported desktop card. The Full and Server ZIPs ship RDNA 4 GPU kernels only.
+
 Use a writable folder on **Windows 11 x64**. Desktop also needs Microsoft Edge
 WebView2. Both packages include the serving runtime and GPU code for `gfx1201`
 and `gfx1200`. The engine selects the matching code for each card. The tested
@@ -74,6 +77,8 @@ The maintainers tested R9700s. Contributors supplied the RX results.
 | RX 9070 series (`gfx1201`, 16 GB) | **Preview**. These cards share the R9700's code and have half the memory. An RX 9070 XT passed the 2026.12.20 validation kit with `minicpm5-2b-1card` ([#51](https://github.com/adamczhang/Brilliance/issues/51)). Most 16 GB profiles budget 14 GiB. [Qwen4 also offers a 15 GiB budget](#qwen4-with-a-15-gib-gpu-budget). |
 | RX 7900 series (`gfx1100`) | Experimental single-card source build only. [Earlier RX 7900 XT testing](https://github.com/adamczhang/Brilliance/pull/32) covered Qwen4 DFlash2 text. The [2026.12.18-r2 source](https://github.com/adamczhang/Brilliance/pull/40#issuecomment-7860402983) passed four RDNA3 device tests and a short one-card generation. Multi-card use remains unverified. See “RX 7900 source build” in the repository README. |
 | RX 7800 XT (`gfx1101`, 16 GB) | Experimental single-card [source build](https://github.com/adamczhang/Brilliance/blob/main/docs/WINDOWS-CORE.md#rx-7800-xt-source-build) only. [jazzatar](https://github.com/adamczhang/Brilliance/pull/69) contributed the setup changes and reported testing on this card. The integrated build remains unverified on this hardware. |
+| RX 7700 XT (`gfx1101`) and RX 7600 / 7600 XT (`gfx1102`) | Experimental single-card source builds only. Windows compilation checked. Native operation on these cards remains unverified. |
+| RX 7650 GRE (`gfx1102`, 8 GB) | Experimental source build. [satorill reported](https://github.com/adamczhang/Brilliance/pull/73) MiniCPM5-2B IQ8R loading and replying on Windows with an exact-chip build and `gpu-memory-mib: 6656`. The default preset, generic build and packaged operation remain unverified on this card. |
 | Other GPU architectures or Windows before 11 | Outside package support. |
 
 Full includes `docs\VALIDATE-RDNA4.md`. You can file its short functional report as a GitHub
@@ -3417,7 +3422,8 @@ span multiple tokens have only been checked in host tests.
 | Linux `scripts/` (measurement, traces, Docker) | Not ported. `win/tools` has the Windows tools (serve, stop, reload, soak, package check, stacks) |
 | gfx1200 (Radeon RX 9060 series) | Preview in both editions. `win\setup.ps1` sets up the device libraries of both gfx1201 and gfx1200 by default and every GPU module is built for both (`-GpuTarget gfx1201` or `win\build.ps1 -GpuTargets gfx1201` makes a one-chip developer build, which `win\package.ps1` refuses). Community-tested on an RX 9060 XT (the released 0.4.5 package passed the validation kit, [#20](https://github.com/adamczhang/Brilliance/issues/20), and 2026.12.18-r2 passed it with `qwen4-35b-1card-16g` included, [#47](https://github.com/adamczhang/Brilliance/issues/47)). Not run by the maintainers |
 | gfx1100 (RX 7900 series) | Source only. Run `win\setup.ps1 -GpuTarget gfx1100` and build HIP in a clean checkout. The ZIP and bundled RDNA4 patches target gfx1201 and gfx1200 only. |
-| gfx1101 (RX 7800 XT) | Experimental source build only. Run `win\setup.ps1 -GpuTarget gfx1101` and build HIP in a clean checkout separate from RDNA4. |
+| gfx1101 (RX 7800 XT and RX 7700 XT) | Experimental source build only. Run `win\setup.ps1 -GpuTarget gfx1101` and build HIP in a clean checkout separate from RDNA4. |
+| gfx1102 (RX 7600, RX 7600 XT and RX 7650 GRE) | Experimental source build only. Run `win\setup.ps1 -GpuTarget gfx1102` in a clean checkout separate from RDNA4. Build HIP for the exact chip or specify `-GpuTargets gfx11-generic` for the discrete RDNA3 baseline. |
 | Other GPU architectures | No Windows build support |
 
 ## Known issues

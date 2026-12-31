@@ -16,7 +16,7 @@ scheduler:
   load-timeout: 1200s
 models:
   hy41-flash-iqr:
-    model: D:/models/hf/Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD/hy41-flash-iqr-v4-4.66bpw.rad
+    model: brl://hf/Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD/hy41-flash-iqr-v4-4.66bpw.rad
     tp: 4
     tp-wire: exact
     p2p: off

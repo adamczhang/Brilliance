@@ -20,7 +20,7 @@ server:
   port: 8000
 models:
   nemotron-3.5-bolt-e4b-a4:
-    model: D:/models/hf/keptn/nemotron-3.5-bolt-e4b-a4/nemotron-3.5-bolt-e4b-a4.rad
+    model: brl://hf/keptn/nemotron-3.5-bolt-e4b-a4/nemotron-3.5-bolt-e4b-a4.rad
     tp: 1
     max-model-len: 65536
     max-num-seqs: 4

@@ -94,6 +94,10 @@ endif()
 # rad-drafter: a Mistral-format EAGLE draft head written as a container of its own (draft.* entries, llama.cpp
 # blocks), which the engine serves beside the model under `draft-model`.
 rad_add_tool(rad-drafter  rad_drafter.cpp)
+if(WIN32)
+  # Source-only converter on Windows. Serving preconverted EAGLE weights uses rad_core.
+  set_property(TARGET rad-drafter PROPERTY EXCLUDE_FROM_ALL TRUE)
+endif()
 rad_add_tool(rad-kbench    rad_kbench.cpp)
 # The timing pass (--bench): the only part of rad-kbench that needs the device layer's internals.
 target_sources(rad-kbench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/kbench_timer.cpp)
@@ -134,8 +138,11 @@ endif()
 
 # rad-schemas matters most in an installed prefix: it needs only the four exports every kernel
 # plugin has, so it can debug an out-of-tree plugin the engine cannot load.
-install(TARGETS rad-info rad-convert rad-sidecar rad-drafter rad-kbench rad-tune rad-schemas rad-tokcheck rad-yaml
+install(TARGETS rad-info rad-convert rad-sidecar rad-kbench rad-tune rad-schemas rad-tokcheck rad-yaml
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(NOT WIN32)
+  install(TARGETS rad-drafter RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 
 # rad-chatparse: the reply parser's acceptance run against a checkpoint's real tokenizer and chat
 # template, compared with the legacy parser in tests/legacy/. It shares that parser and the

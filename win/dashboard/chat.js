@@ -230,7 +230,8 @@ function render(snapshot) {
     else row.removeAttribute("aria-busy");
   });
   conversation.setAttribute("aria-live", chat.running ? "off" : "polite");
-  if (wasRunning && !chat.running && !chat.error && chat.messages.length) {
+  if (wasRunning && !chat.running && !chat.error &&
+      chat.messages.at(-1)?.role === "assistant" && chat.messages.at(-1).content) {
     announcement = "Reply from " + (loadedLabel() || "µPi") + " ready.";
   }
   controls();
@@ -297,12 +298,14 @@ async function act(path) {
       if (mode.value === "agent") {
         body.workspace = cleanPath(workspace.value);
         workspace.value = body.workspace;
-        rememberWorkspace(body.workspace);
       }
       if (images.length) body.images = await Promise.all(images.map(readImage));
     }
     const result = await json(path, body, 30_000);
-    if (path === "/api/chat/send") activeScope = { mode: body.mode, workspace: body.workspace || "" };
+    if (path === "/api/chat/send") {
+      activeScope = { mode: body.mode, workspace: body.workspace || "" };
+      if (body.workspace) rememberWorkspace(body.workspace);
+    }
     if (path === "/api/chat/reset") activeScope = null;
     if (path !== "/api/chat/stop") clearDraft();
     render(result);
@@ -404,7 +407,6 @@ workspace.addEventListener("change", () => {
 });
 $("workspace-browse").addEventListener("click", () => chooseWorkingFolder(cleanPath(workspace.value), folder => {
   workspace.value = cleanPath(folder);
-  rememberWorkspace(workspace.value);
   controls();
 }));
 prompt.addEventListener("keydown", event => {

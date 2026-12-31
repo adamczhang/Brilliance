@@ -29,5 +29,5 @@ server:
   port: 8000
 models:
   flux-3-klein:
-    model: D:/models/hf/StillDeadcode/radiance-flux-3-klein-iq8r/flux-3-klein-iq8r.rad
+    model: brl://hf/StillDeadcode/radiance-flux-3-klein-iq8r/flux-3-klein-iq8r.rad
     tp: 1

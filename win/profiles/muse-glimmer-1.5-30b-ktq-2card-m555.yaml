@@ -34,7 +34,7 @@ server:
   port: 8000
 models:
   muse-glimmer-1.5:
-    model: D:/models/hf/keptn/muse-glimmer-1.5-30b-ktq/muse-glimmer-1.5-30b-ktq-v1-m555-dflash2.rad
+    model: brl://hf/keptn/muse-glimmer-1.5-30b-ktq/muse-glimmer-1.5-30b-ktq-v1-m555-dflash2.rad
     tp: 2
     p2p: off
     tp-wire: exact

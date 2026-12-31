@@ -14,7 +14,7 @@ scheduler:
   load-timeout: 600s
 models:
   nemochonk-nano-iq2r-xl-df2:
-    model: D:/models/hf/danielcherubini/NemoChonk-Nano-95B-A7B-Preview-Radiance/nemochonk-nano-iq2r-xl-df2.rad
+    model: brl://hf/danielcherubini/NemoChonk-Nano-95B-A7B-Preview-Radiance/nemochonk-nano-iq2r-xl-df2.rad
     tp: 1
     tp-wire: exact
     p2p: off

@@ -25,7 +25,7 @@ server:
   port: 8000
 models:
   gemma4-12b:
-    model: D:/models/hf/keptn/gemma4-12b-i8g/gemma4-12b-i8g.rad
+    model: brl://hf/keptn/gemma4-12b-i8g/gemma4-12b-i8g.rad
     tp: 1
     max-num-seqs: 4
     max-model-len: 32768

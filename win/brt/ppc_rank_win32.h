@@ -270,7 +270,7 @@ struct Launch {
         if (!id::detail::inventory(id::detail::path(c.radiance_home),
                                    exe.substr(0, exe.rfind(L'\\')), files)) return false;
         for (const auto& f : files)
-            if (f.role != id::detail::Role::Adjacent && f.role != id::detail::Role::Hip)
+            if (id::detail::plugin(f.role))
                 pending_stages.push_back(f.name);
         phase = Phase::Frozen;
         return true;

@@ -16,7 +16,7 @@ scheduler:
   load-timeout: 1200s
 models:
   glm-5.3-flash:
-    model: D:/models/hf/AustinM731/glm-5.3-flash-iqr-v4-mtp/glm53-flash-iqr-v4-mtp.rad
+    model: brl://hf/AustinM731/glm-5.3-flash-iqr-v4-mtp/glm53-flash-iqr-v4-mtp.rad
     tp: 4
     tp-wire: exact
     p2p: off

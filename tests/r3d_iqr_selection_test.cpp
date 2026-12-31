@@ -10,8 +10,37 @@ TEST(r3d_device_tests_require_a_matching_code_object) {
     CHECK(!r3d_test_target("gfx1100", "gfx1101"));
     CHECK(!r3d_test_target("gfx1101", "gfx1100"));
     CHECK(!r3d_test_target("gfx11010", "gfx1101"));
-    CHECK(!r3d_test_target("gfx1102", "gfx1102"));
+    CHECK(r3d_test_target("gfx1102", "gfx1102"));
     CHECK(!r3d_test_target("gfx1201", "gfx1201"));
+}
+
+TEST(r3d_device_tests_accept_rdna3_gfx11_generic_on_windows) {
+    /* Feature suffixes on the device name and the declared target, plus mixed target lists. */
+    CHECK(r3d_test_target("gfx1102:xnack-", "gfx1102"));
+    CHECK(r3d_test_target("gfx1102:xnack-", "gfx1101:sramecc+,gfx1102:xnack-"));
+    CHECK(!r3d_test_target("gfx1100:sramecc+:xnack-", "gfx1101"));
+    CHECK(r3d_test_target("gfx1102", "gfx1100,gfx1101,gfx1102"));
+
+#if defined(_WIN32)
+    CHECK(r3d_test_target("gfx1100", "gfx11-generic"));
+    CHECK(r3d_test_target("gfx1101", "gfx11-generic"));
+    CHECK(r3d_test_target("gfx1102", "gfx11-generic"));
+    CHECK(r3d_test_target("gfx1102:xnack-", "gfx11-generic"));
+    CHECK(!r3d_test_target("gfx1102", "gfx11-generic:xnack-"));
+    CHECK(r3d_test_target("gfx1101", "gfx1100,gfx11-generic"));
+    CHECK(r3d_test_target("gfx1102", "gfx1101;gfx11-generic"));
+    /* No APUs and no RDNA4 on this route. */
+    CHECK(!r3d_test_target("gfx1103", "gfx11-generic"));
+    CHECK(!r3d_test_target("gfx1150", "gfx11-generic"));
+    CHECK(!r3d_test_target("gfx1151", "gfx11-generic"));
+    CHECK(!r3d_test_target("gfx1152", "gfx11-generic"));
+    CHECK(!r3d_test_target("gfx1200", "gfx11-generic"));
+    CHECK(!r3d_test_target("gfx1201", "gfx11-generic"));
+    CHECK(!r3d_test_target("gfx11-generic", "gfx11-generic"));
+#else
+    CHECK(!r3d_test_target("gfx1100", "gfx11-generic"));
+    CHECK(!r3d_test_target("gfx1102", "gfx11-generic"));
+#endif
 }
 
 namespace {

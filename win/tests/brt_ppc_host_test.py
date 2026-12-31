@@ -11,6 +11,11 @@ import tempfile
 import time
 
 
+MODULES = tuple(f"brl_{name}.dll" for name in
+                (Path(__file__).resolve().parents[1] / "cmake" / "rank-modules.txt").read_text(
+                    encoding="utf-8").splitlines())
+
+
 def require(ok, message):
     if not ok:
         raise RuntimeError(message)
@@ -124,6 +129,36 @@ def regression(root, host, fixture):
 
     case("missing sibling", 2, message="required sibling")
     shutil.copyfile(fixture, ranks / "radiance.exe")
+    # Synthetic ranks never load code. Only bin may hold the rank DLLs.
+    for name in MODULES:
+        (ranks / name).write_bytes(b"fixture only")
+    engine_dll = ranks / "brl_engine.dll"
+    case("missing engine", 2, message="brl_engine.dll")
+    engine_dll.mkdir()
+    case("engine directory", 2, message="brl_engine.dll")
+    engine_dll.rmdir()
+    engine_dll.write_bytes(b"fixture only")
+    for name in MODULES:
+        dll = ranks / name
+        dll.unlink()
+        case(f"missing {name}", 2, message=name)
+        dll.write_bytes(b"fixture only")
+    private = ranks / MODULES[0]
+    duplicate = stage / private.name
+    duplicate.write_bytes(b"fixture only")
+    case("private in supervisor", 2, message="must be absent from runtime/brt")
+    duplicate.unlink()
+    private.unlink()
+    private.mkdir()
+    case("private directory", 2, message=private.name)
+    private.rmdir()
+    private.touch()
+    case("empty private DLL", 2, message=private.name)
+    private.unlink()
+    os.link(engine_dll, private)
+    case("aliased rank DLL", 2, message="unavailable or redirected")
+    private.unlink()
+    private.write_bytes(b"fixture only")
     for i, argv in enumerate(((), ("--ppc-probe",), ("--ppc-rank", "0"), ("--service", "x"),
                               ("--list-cards",), ("--help",), ("--config", ""), ("--config", "--ppc-rank"),
                               (*args, "--check"), (*args, "--ppc-rank", "1"), (*args, *args))):
@@ -305,6 +340,8 @@ if __name__ == "__main__":
     host, fixture = (Path(p).resolve(strict=True) for p in sys.argv[1:])
     require(sys.platform == "win32" and host.name == "brt_ppc_host.exe" and
             fixture.name == "brt_ppc_fixture.exe" and host.parent == fixture.parent and
-            not list(host.parent.glob("amdhip64*.dll")), "dedicated host-build targets required")
+            not list(host.parent.glob("amdhip64*.dll")) and
+            not any((host.parent / name).exists() for name in (*MODULES, "brl_engine.dll")),
+            "dedicated host-build targets required")
     with tempfile.TemporaryDirectory(prefix="ppc fixture ", dir=host.parent) as tmp:
         regression(Path(tmp), host, fixture)

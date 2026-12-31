@@ -114,6 +114,8 @@ class DashboardRaceBrowserTests(unittest.TestCase):
         model = {"id": "absent", "name": "Missing fixture", "repo": "fixture/absent", "file": "absent.rad",
                  "runs": [run], "limitations": [], "download_profile": "absent", "format": "rad"}
 
+        (root / "bin").mkdir(exist_ok=True)
+        (root / "bin/radiance.exe").touch()
         for patcher in (patch("dashboard.WIN", root),
                         patch("verified_models.catalog", return_value={"schema": 1, "models": [model]}),
                         patch("desktop_engine.resolve_engine", lambda options, win, user=None: {
@@ -172,6 +174,7 @@ class DashboardRaceBrowserTests(unittest.TestCase):
         script = Path(__file__).with_name("dashboard_races_browser_test.mjs")
         call = subprocess.run(["node", str(script), CHROME, f"http://127.0.0.1:{self.server.server_port}/",
                                str(self.root / "browser"), *([steps] if steps else [])],
+                              input="" if steps == "extras" else self.server.api_token,
                               capture_output=True, text=True, encoding="utf-8", timeout=150,
                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         self.assertEqual(call.returncode, 0, call.stdout + call.stderr)

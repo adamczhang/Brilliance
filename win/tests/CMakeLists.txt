@@ -118,7 +118,32 @@ add_test(NAME radiance_subcommands_test
                  -File "${CMAKE_CURRENT_SOURCE_DIR}/radiance_subcommands_test.ps1" -Exe "$<TARGET_FILE:radiance>")
 set_tests_properties(radiance_subcommands_test PROPERTIES LABELS unit TIMEOUT 180)
 
-# radiance --list-cards and the runtime host's private selector (BRT W1, core/main.cpp): the real
+# Exercise the exported DLL functions, without pulling the tools' fallback
+# library into the test or using another installation from PATH.
+get_target_property(_leaves brl_engine BRL_RANK_LEAVES)
+foreach(_leaf IN LISTS _leaves)
+  string(REGEX REPLACE "^brl_" "" _name "${_leaf}")
+  set(_test "module_${_name}_test")
+  add_executable(${_test} "${_test}.cpp")
+  set_target_properties(${_test} PROPERTIES LINK_LIBRARIES "" INTERFACE_LINK_LIBRARIES ""
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" BRL_NATIVE_HEADERS ON)
+  target_compile_features(${_test} PRIVATE cxx_std_20)
+  target_include_directories(${_test} PRIVATE "${CMAKE_SOURCE_DIR}/core")
+  target_link_libraries(${_test} PRIVATE ${_leaf} "${BRL_CLANG_RT_BUILTINS}")
+  add_test(NAME ${_test} COMMAND ${_test})
+  set_tests_properties(${_test} PROPERTIES LABELS unit TIMEOUT 30
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:${_leaf}>")
+endforeach()
+
+# Entry ordering and parser exits. No profile, model, server or usable device.
+add_test(NAME entry_dispatch_test
+         COMMAND ${CMAKE_COMMAND} "-DEXE=$<TARGET_FILE:radiance>"
+                 "-DMODULES=${CMAKE_SOURCE_DIR}/win/cmake/rank-modules.txt"
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/entry_dispatch_test.cmake")
+set_tests_properties(entry_dispatch_test PROPERTIES LABELS unit TIMEOUT 90
+  ENVIRONMENT "HIP_VISIBLE_DEVICES=-1;ROCR_VISIBLE_DEVICES=99;BRILLIANCE_DEVICE=host")
+
+# radiance --list-cards and the runtime host's private selector (BRT W1, core/entry/windows_host.cpp): the real
 # radiance.exe, one process a case. The reference (unset or `reference`) answers byte for byte on
 # stdout and in --out's file; a value it does not take and `candidate` are refused with exit 2
 # before the command line and before any HIP call, nothing printed or written; malformed command
@@ -159,7 +184,7 @@ add_test(NAME plan_only_cli_test
 set_tests_properties(plan_only_cli_test PROPERTIES LABELS unit TIMEOUT 30
   ENVIRONMENT "BRILLIANCE_DEVICE=host;HIP_VISIBLE_DEVICES=-1;RADIANCE_HOST_DEVICES=1")
 
-# radiance --ppc-advise's command line (core/main.cpp), on the refusals it makes before the advisor
+# radiance --ppc-advise's command line (core/entry/arguments.cpp), on the refusals it makes before the advisor
 # reads the machine: no --config (with and without --json), a profile of two models in either
 # order, and no folder after the flag. Host backend, HIP hidden, no model, no card.
 add_test(NAME ppc_advise_cli_test
@@ -234,6 +259,13 @@ add_test(NAME setup_gpu_targets_test
                  -File "${CMAKE_CURRENT_SOURCE_DIR}/setup_gpu_targets_test.ps1")
 set_tests_properties(setup_gpu_targets_test PROPERTIES LABELS unit TIMEOUT 60
   ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+
+# Synthetic CRT and SDK trees, under a fresh GUID for each run.
+add_test(NAME package_inputs_test
+         COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                 -File "${CMAKE_CURRENT_SOURCE_DIR}/package_inputs_test.ps1"
+                 -Scratch "${CMAKE_BINARY_DIR}/tmp/package_inputs_test")
+set_tests_properties(package_inputs_test PROPERTIES LABELS unit TIMEOUT 60)
 
 # win\tools\msvc-toolset.ps1, which win\setup.ps1 uses to choose the MSVC toolset, against fake
 # VC\Tools\MSVC layouts: the tested 14.51 wins, a newer 14.x stands in only without it (with
@@ -835,7 +867,8 @@ if(WIN32 AND RAD_HIP_FOUND)
                         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 
   # Real console parser, private W3 TP1 serve path. No install or CTest entry.
-  add_executable(brt_card_cli EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/core/main.cpp" brt_card_attempt.cpp)
+  include("${CMAKE_SOURCE_DIR}/core/entry/sources.cmake")
+  add_executable(brt_card_cli EXCLUDE_FROM_ALL ${RAD_ENTRY_SOURCES} brt_card_attempt.cpp)
   target_compile_definitions(brt_card_cli PRIVATE BRL_BRT_CARD_CLI=1)
   target_link_libraries(brt_card_cli PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>")
   target_compile_features(brt_card_cli PRIVATE cxx_std_20)

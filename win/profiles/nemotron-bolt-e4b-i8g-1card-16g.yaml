@@ -25,7 +25,7 @@ memory:
   gpu-memory-mib: 14336
 models:
   nemotron-3.5-bolt-e4b-i8g:
-    model: D:/models/hf/keptn/nemotron-3.5-bolt-e4b-i8g/nemotron-3.5-bolt-e4b-i8g.rad
+    model: brl://hf/keptn/nemotron-3.5-bolt-e4b-i8g/nemotron-3.5-bolt-e4b-i8g.rad
     tp: 1
     max-model-len: 32768
     max-num-seqs: 2

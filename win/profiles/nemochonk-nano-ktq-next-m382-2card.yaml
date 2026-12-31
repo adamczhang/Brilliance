@@ -15,7 +15,7 @@ scheduler:
   load-timeout: 600s
 models:
   nemochonk-nano-ktq-next-m382:
-    model: D:/models/hf/ktquant/nemochonk-nano-95B-a7b-preview-ktq/v1-next/nemochonk-nano-95b-a7b-preview-ktq-v1-next-m382.rad
+    model: brl://hf/ktquant/nemochonk-nano-95B-a7b-preview-ktq/v1-next/nemochonk-nano-95b-a7b-preview-ktq-v1-next-m382.rad
     tp: 2
     tp-wire: wht6
     p2p: off

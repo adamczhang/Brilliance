@@ -18,7 +18,7 @@ scheduler:
   load-timeout: 1200s
 models:
   ernie-5.5-flash:
-    model: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-iq3rs-iq8r-h8-dspark-experimental.rad
+    model: brl://hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-iq3rs-iq8r-h8-dspark-experimental.rad
     tp: 4
     tp-wire: exact
     p2p: off
@@ -29,7 +29,7 @@ models:
     max-num-seqs: 1
     max-model-len: 32768
     max-num-batched-tokens: 2048
-    override-chat-template: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-chat-template.jinja
+    override-chat-template: brl://hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-chat-template.jinja
     # brilliance-fetch-template: gostar77/ernie-5.5-flash-iq8r-dspark-radiance c5ed006bd22b94e3162513807f0399b931117da0 ernie55-chat-template.jinja
     num-speculative-tokens: 7
     draft-window: adaptive

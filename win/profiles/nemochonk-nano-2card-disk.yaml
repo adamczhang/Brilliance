@@ -18,7 +18,7 @@ scheduler:
   load-timeout: 600s
 models:
   nemochonk-nano:
-    model: D:/models/hf/1337Hero/nemochonk-nano-native-radiance/nemochonk-nano-iq8r.rad
+    model: brl://hf/1337Hero/nemochonk-nano-native-radiance/nemochonk-nano-iq8r.rad
     tp: 2
     tp-wire: exact
     p2p: off

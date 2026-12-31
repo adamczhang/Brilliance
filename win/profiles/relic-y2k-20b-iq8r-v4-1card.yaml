@@ -11,7 +11,7 @@ memory:
   gpu-headroom-mib: 1536
 models:
   relicy2k:
-    model: D:/models/hf/dad-vibes/ChatY2K-IQ8R-V4-Radiance/relic-y2k-20b-chat-iq8r-v4.rad
+    model: brl://hf/dad-vibes/ChatY2K-IQ8R-V4-Radiance/relic-y2k-20b-chat-iq8r-v4.rad
     tp: 1
     placement: all_vram
     max-model-len: 32768

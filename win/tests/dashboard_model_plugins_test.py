@@ -730,7 +730,7 @@ class ModelPlugins(unittest.TestCase):
                 for choice in ("qwen4", "off", "second", "opencast"):
                     with self.assertRaisesRegex(ValueError, "requires Looper"):
                         self.choose(source, choice)
-                local = source.replace("D:/models/hf/", self.root.as_posix() + "/hf/")
+                local = source.replace("brl://hf/", self.root.as_posix() + "/hf/")
                 profile = catalog.Profile(WIN / "profiles" / (name + ".yaml"), name, "Built-in", None)
                 downloads = profile.info([], self.root, local)["downloads"]
                 self.assertEqual([d["kind"] for d in downloads], ["model", "adapter", "adapter"])

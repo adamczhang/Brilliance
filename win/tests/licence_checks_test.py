@@ -2,6 +2,7 @@
 """Exercise the pre-snapshot and ZIP licence checks and the staged package audit."""
 import hashlib
 import json
+from contextlib import ExitStack
 import os
 import sys
 import tempfile
@@ -18,7 +19,8 @@ import components
 from package_audit import (COMGR_LICENCE, GOOSE_ACP_FILES, GOOSE_LICENSE_SHA256, HIP_DLLS, INDEX, MODELS, TEXT_RE,
                            THIRD, UPI_EXE, UPI_LICENSE, VERIFIED_MODELS, ZIP_DEV_FILE, Report, accepted_vendor_paths,
                            check_components, check_desktop, check_docs, check_goose_scheduler,
-                           check_internal, check_licences, check_manifest, check_plugins, check_server, expected_plugins)
+                           check_internal, check_licences, check_manifest, check_plugins, check_profile_paths,
+                           check_server, expected_plugins, main)
 
 SCOPE = "win/tools/profile-scope.json"
 PROFILE = "win/profiles/tiny.yaml"
@@ -49,7 +51,7 @@ def source_fixture():
     }
     files = {
         PROFILE: "# The repository is gated: accept its terms.\nmodels:\n"
-                 "  tiny-route: # comment\n    model: D:/models/hf/owner/tiny/tiny.rad\n",
+                 "  tiny-route: # comment\n    model: brl://hf/owner/tiny/tiny.rad\n",
         SUPPORT: "## Models and card counts\n| Tiny model | **Qualified**. Profile: `tiny` |\n",
         TERMS: "## The models and their licences\n| Tiny model | Tiny Licence | Yes, below |\n"
                "## Tiny model\nYou must attribute the model. `/terms/licenses/tiny-licence`\n\n"
@@ -130,6 +132,12 @@ class LicenceChecksTest(unittest.TestCase):
                 results = self.checks(package)
                 self.assertEqual({k: v["verdict"] for k, v in results.items()},
                                  {"profile-scope": "pass", "runtime-licences": "pass"}, results)
+
+    def test_old_root_rejected_before_route_normalization(self):
+        for old in (b"D:/models/hf/", br"D:\u002fmodels/hf/", br"\\builder\share\hf/"):
+            self.source[PROFILE] = source_fixture()[PROFILE].replace(b"brl://hf/", old)
+            for package in (None, package_fixture(self.source, hip=True)):
+                self.assert_failure(self.checks(package), "profile-scope", "machine-specific path")
 
     def test_repository_profile_terms_and_notices(self):
         # Exercise the release gates on real inputs too, before staging a ZIP.
@@ -285,6 +293,14 @@ class LicenceChecksTest(unittest.TestCase):
         files[THIRD + "/" + name] = b"Third-party credits"
         self.assertEqual(self.audit(files).errors, [])
 
+    def test_only_known_rank_dlls_are_first_party(self):
+        files = package_fixture(self.source, hip=False)
+        files.update({p: p.encode() for p in components.RANK_DLLS})
+        self.assertEqual(self.audit(files).errors, [])
+        self.assertEqual(self.checks(files)["runtime-licences"]["verdict"], "pass")
+        files["bin/brl_unknown.dll"] = b"extra"
+        self.assert_failure(self.checks(files), "runtime-licences", "brl_unknown.dll has no row")
+
     def test_cpu_only_package_audit(self):
         report = self.audit(package_fixture(self.source, hip=False))
         self.assertEqual(report.errors + report.warnings, [])
@@ -413,7 +429,7 @@ class EditionAuditTest(unittest.TestCase):
 
     def stage_full(self):
         self.manifest.update(edition="full", package="Brilliance-1.0.0-abcdef1-win64-cpu")
-        for tool in ("rad-info.exe", "rad-convert.exe", "rad-sidecar.exe", "rad-drafter.exe",
+        for tool in ("rad-info.exe", "rad-convert.exe", "rad-sidecar.exe",
                      "rad-tokcheck.exe", "rad-export", "rad-export.cmd"):
             self.add("bin/" + tool)
 
@@ -438,6 +454,7 @@ class EditionAuditTest(unittest.TestCase):
         self.stage_full()
         self.manifest["upi"] = self.stage_upi()
         paths = ("bin/rad-kbench.exe", "bin/RAD-YAML.EXE", "bin/rad-schemas.exe",
+                 "bin/RAD-DRAFTER.EXE", "bin/rad-drafter.pdb", "bin/rad-drafter.map",
                  "bin/rad-kbench.pdb", "bin/rad-schemas.map", "share/radiance/kernels.rkb",
                  "share/radiance/kernels_moe.rkb", "share/radiance/fixtures/model.RKB")
         for rel in paths:
@@ -455,6 +472,7 @@ class EditionAuditTest(unittest.TestCase):
         del self.manifest["files"][VERIFIED_MODELS]
         (self.stage / VERIFIED_MODELS).unlink()
         self.add("bin/rad-kbench.exe")
+        self.add("bin/rad-drafter.exe")
         self.add("share/radiance/kernels.rkb")
         components.validate_manifest(self.manifest)
         self.assertEqual(self.audit(), "")
@@ -509,6 +527,11 @@ class EditionAuditTest(unittest.TestCase):
                 (self.stage / rel).unlink()
                 self.assertIn(rel, errors())
                 self.add(rel, original)
+        for path in (*components.RANK_DLLS, *components.RANK_MAPS, "tools/BRL_DIAGNOSTICS.DLL"):
+            self.add(path)
+        leaked = errors()
+        for path in (*components.RANK_DLLS, *components.RANK_MAPS, "tools/BRL_DIAGNOSTICS.DLL"):
+            self.assertIn(path, leaked)
         self.add(UPI_EXE, b"substitute")
         self.add(UPI_LICENSE, b"substitute licence")
         self.add("Updater.exe")
@@ -564,7 +587,7 @@ class EditionAuditTest(unittest.TestCase):
                  "bin/WebView2Loader.dll", "runtime/python/Lib/site-packages/betterbench/cli.py",
                  "runtime/python/Lib/site-packages/numpy/__init__.py", "bin/RAD-CONVERT.EXE",
                  "bin/rad-sidecar.exe", "bin/rad-export", "bin/rad-export.cmd", "bin/rad-drafter.exe",
-                 "bin/rad-info.exe", "bin/radiance.map",
+                 "bin/rad-info.exe", *components.RANK_MAPS,
                  "libexec/brilliance/resolve-stacks.py", "tools/STACKS.md",
                  "bin/tekken-to-hf.cmd", "libexec/brilliance/tekken_to_hf.py",
                  "share/radiance/quantizers/libquant.dll", "share/radiance/recipes/test.recipe",
@@ -577,6 +600,30 @@ class EditionAuditTest(unittest.TestCase):
         errors = self.audit()
         for path in paths:
             self.assertIn("Full-only file in Server: " + path, errors)
+
+    def test_cpu_rank_files_and_full_maps(self):
+        for path in ("bin/radiance.exe", *components.RANK_DLLS):
+            self.add(path, path.encode())
+        for inputs in ({"verified_inputs": {}}, {"developer_inputs": True}):
+            self.assertEqual(self.audit(**inputs), "")
+            self.assertIn("CPU package includes", self.audit(brilliance_runtime={}, **inputs))
+            self.assertIn("missing or unexpected rank files", self.audit(files={}, **inputs))
+        self.stage_full()
+        self.manifest["upi"] = self.stage_upi()
+        self.assertIn("bin/brl_diagnostics.map", self.audit())
+        for path in components.RANK_MAPS:
+            self.add(path, path.encode())
+        self.assertEqual(self.audit(), "")
+        self.add("bin/brl_diagnostics.dll", b"bin/brl_service.dll")
+        self.assertIn("duplicate image hash", self.audit())
+        self.add("bin/brl_diagnostics.dll", b"bin/brl_diagnostics.dll")
+        for extra in ("runtime/brt/brl_diagnostics.dll", "tools/BRL_SERVICE.DLL", "bin/brl_extra.dll",
+                      "bin/brl_extra.map", "tools/brl_service.map"):
+            with self.subTest(extra=extra):
+                self.add(extra)
+                self.assertIn("missing or unexpected rank files", self.audit())
+                del self.manifest["files"][extra]
+                (self.stage / extra).unlink()
 
     def test_server_runtime_and_hashes(self):
         host, rank = "runtime/brt/radiance.exe", "bin/radiance.exe"
@@ -592,6 +639,22 @@ class EditionAuditTest(unittest.TestCase):
         self.assertIn("missing launch component engine/model_plugins.py", self.audit())
         self.add("engine/model_plugins.py")
         self.assertEqual(self.audit(), "")
+        rt = self.manifest["brilliance_runtime"]
+        rt.update(schema=3, engine=components.RANK_ENGINE)
+        self.add(components.RANK_ENGINE, b"engine")
+        self.assertEqual(self.audit(), "")  # Historical schema 3.
+        self.assertIn("missing or unexpected rank files", self.audit(verified_inputs={}))
+        rt.update(schema=4, modules=list(components.RANK_MODULES))
+        for path in components.RANK_MODULES:
+            self.add(path, path.encode())
+        self.assertEqual(self.audit(verified_inputs={}), "")
+        for modules in (rt["modules"][::-1], rt["modules"][:-1], rt["modules"] * 2, "bin/brl_service.dll"):
+            self.assertIn("module order", self.audit(brilliance_runtime=dict(rt, modules=modules)))
+        for path in (host, rank, components.RANK_ENGINE, components.RANK_MODULES[0]):
+            original = (self.stage / path).read_bytes()
+            self.add(path, components.RANK_MODULES[-1].encode())
+            self.assertIn("duplicate image hash", self.audit())
+            self.add(path, original)
         self.assertIn("gpu_targets", self.audit(toolchain={"gpu_targets": ["gfx1200"]}))
         self.add("runtime/brt/avcodec-62.dll", b"wrong copy")
         self.assertIn("dependency mismatch", self.audit())
@@ -638,6 +701,30 @@ class EditionAuditTest(unittest.TestCase):
             check_docs(self.stage, TOOLS.parents[1], report)
             self.assertIn("README.txt differs", "\n".join(report.errors))
             self.assertIn("docs/DASHBOARD.md ships", "\n".join(report.errors))
+
+    def test_shared_runtime_fixtures(self):
+        """Run package_audit.check_manifest over the shared runtime fixture set."""
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import runtime_fixtures
+        pins = {UPI_EXE: {"sha256": runtime_fixtures.h(UPI_EXE),
+                          "license_sha256": runtime_fixtures.h(UPI_LICENSE), "accounts": []}}
+        with tempfile.TemporaryDirectory(dir=os.environ["RAD_TEST_TMPDIR"]) as tmp:
+            index = runtime_fixtures.install_all(Path(tmp))
+            self.assertEqual(len(index), len(runtime_fixtures.EDITIONS) * len(runtime_fixtures.CASES))
+            for case, row in sorted(index.items()):
+                with self.subTest(case=case):
+                    stage = Path(tmp) / case
+                    with ExitStack() as stack:
+                        stack.enter_context(patch("package_audit.check_components"))
+                        stack.enter_context(patch("package_audit.check_provider_catalog"))
+                        stack.enter_context(patch("package_audit.accepted_vendor_paths", return_value=pins))
+                        report = Report()
+                        check_manifest(stage, report)
+                    errors = "\n".join(report.errors)
+                    if row["audit"]:
+                        self.assertIn(row["audit"], errors)
+                    else:
+                        self.assertEqual(report.errors, [], errors)
 
 
 class NativePathAuditTest(unittest.TestCase):
@@ -942,6 +1029,108 @@ class PluginAuditTest(unittest.TestCase):
         self.assertEqual(self.package(cpu=True).errors, [])
         rep = self.package(cpu=True, drop={"share/radiance/kernels/libavx.dll"})
         self.assertIn("libavx.dll is missing", "\n".join(rep.errors))
+
+
+class ProfilePathAuditTest(unittest.TestCase):
+    B = chr(92)
+
+    def audit(self, files):
+        with tempfile.TemporaryDirectory(dir=os.environ["RAD_TEST_TMPDIR"]) as tmp:
+            for rel, content in files.items():
+                path = Path(tmp) / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content.encode("utf-8") if isinstance(content, str) else content)
+            report = Report()
+            check_profile_paths(tmp, report)
+            return report
+
+    def test_yaml_drive_unc_and_root_paths_fail(self):
+        bad = ("D:/models/hf/owner/repo/file.rad",
+               "C:" + self.B + "Users" + self.B + "Example" + self.B + "file.rad",
+               self.B * 2 + "builder" + self.B + "share" + self.B + "file.rad",
+               "//builder/share/file.rad",
+               "/models/file.rad",
+               self.B * 2 + "?" + self.B + "D:" + self.B + "file.rad",
+               "file:///example/models/file.rad")
+        for value in bad:
+            with self.subTest(value=value):
+                report = self.audit({"profiles/bad.yaml": "models:\n  a:\n    model: %s\n" % value})
+                self.assertEqual(len(report.errors), 1)
+                self.assertIn("profile paths: profiles/bad.yaml", report.errors[0])
+                self.assertIn("brl://hf/owner/repo/file", report.errors[0])
+
+    def test_multi_model_yaml_and_sidecar_keys_are_checked(self):
+        profile = ("models:\n"
+                   "  a:\n"
+                   "    model: brl://hf/owner/repo/a.rad\n"
+                   "    expert-profile: ./a-heat.json\n"
+                   "  b:\n"
+                   "    model: brl://hf/owner/repo/b.rad\n"
+                   "  c:\n"
+                   "    model: D:/models/hf/owner/repo/c.rad\n"
+                   "  d:\n"
+                   "    model: brl://hf/owner/repo/d.rad\n"
+                   "    override-chat-template: " + self.B * 2 + "share" + self.B + "jinja" + self.B + "chat.jinja\n")
+        report = self.audit({"profiles/multi.yaml": profile})
+        self.assertEqual(len(report.errors), 1)
+        error = report.errors[0]
+        self.assertIn("profiles/multi.yaml", error)
+        self.assertIn("line 8: D:/", error)
+        self.assertIn("line 11: " + self.B * 2, error)
+
+    def test_json_expert_metadata_absolute_paths_fail(self):
+        for value in ("D:/models/hf/owner/repo/heat.rad",
+                      self.B * 2 + "builder" + self.B + "share" + self.B + "heat.rad",
+                      "/models/heat.rad"):
+            with self.subTest(value=value):
+                data = json.dumps({"format": "radiance-expert-stats/1", "container": value, "tp": 4})
+                report = self.audit({"profiles/heat.json": data})
+                self.assertEqual(len(report.errors), 1)
+                self.assertIn("profile paths: profiles/heat.json", report.errors[0])
+                self.assertIn("/container", report.errors[0])
+
+    def test_brl_uris_relative_paths_and_comments_pass(self):
+        yaml = ("# Example: .\\serve.ps1 -Model D:" + self.B + "models" + self.B + "old.rad\n"
+                "# brilliance-note: https://example.org/docs\n"
+                "models:\n"
+                "  a:\n"
+                "    model: brl://hf/owner/repo/a.rad\n"
+                "    expert-profile: ./a-heat.json\n"
+                "  b:\n"
+                "    model: brl://hf/other/repo/quant/b.rad\n")
+        expert = json.dumps({"format": "radiance-expert-stats/1", "model": "owner/repo/a.rad",
+                             "container": "brl://hf/owner/repo/a.rad"})
+        report = self.audit({"profiles/good.yaml": yaml, "profiles/good.json": expert,
+                             "profiles/notice.txt": "D:/models/old.rad\n"})
+        self.assertEqual(report.errors, [])
+
+    def test_both_editions_block_in_main(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["RAD_TEST_TMPDIR"]) as tmp:
+            stage = Path(tmp) / "stage"
+            (stage / "profiles").mkdir(parents=True)
+            manifest = stage / "MANIFEST.json"
+            profile = stage / "profiles" / "tiny.yaml"
+            with ExitStack() as stack:
+                for name in ("check_licences", "check_model_licences", "check_encoders", "check_docs",
+                             "check_internal", "check_server", "check_desktop", "check_manifest",
+                             "check_gpu_code", "check_plugins"):
+                    stack.enter_context(patch("package_audit." + name))
+                for edition in ("full", "server"):
+                    with self.subTest(edition=edition):
+                        manifest.write_text(json.dumps({"edition": edition}), encoding="utf-8")
+                        profile.write_text("models:\n  a:\n    model: D:/models/hf/owner/repo/a.rad\n",
+                                           encoding="utf-8")
+                        with patch("sys.argv", ["package_audit.py", str(stage), "--root", tmp]), \
+                             patch("builtins.print") as printed:
+                            rc = main()
+                        self.assertEqual(rc, 1)
+                        self.assertIn("ERROR profile paths: profiles/tiny.yaml",
+                                      "\n".join(str(c.args[0]) for c in printed.call_args_list))
+                        profile.write_text("models:\n  a:\n    model: brl://hf/owner/repo/a.rad\n",
+                                           encoding="utf-8")
+                        with patch("sys.argv", ["package_audit.py", str(stage), "--root", tmp]), \
+                             patch("builtins.print") as printed:
+                            self.assertEqual(main(), 0)
 
 
 if __name__ == "__main__":

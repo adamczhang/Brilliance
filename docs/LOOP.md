@@ -39,6 +39,12 @@ and use `qwen4-35b-a3b`. Check `/v1/models` if you renamed the model.
 
 ### Match the files
 
+Built-in profiles resolve `brl://hf/` under your model folder. Keep the adapter
+weights and matching JSON together under the adapter's own repository folder.
+If the startup log says
+`is not there; using ...`, the launcher found a replacement at the path that
+follows. If the load still fails, check the next error in the startup log.
+
 - Both Flash-Next profiles use [StillDeadcode's IQR-V4 container](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4/tree/679c943216e5a33da5f458b5da378586219e874b)
   and [alesha-pro's MIT adapter](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next/tree/6dd1db3e9e66ae80e29cfc816f604cc0960e0cec).
   Keep `ckpt_final.safetensors` and `ckpt_final.json` together.

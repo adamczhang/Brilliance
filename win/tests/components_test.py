@@ -4,6 +4,7 @@ import csv
 import hashlib
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -179,6 +180,16 @@ class Components(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reserved product"):
                 c.product_manifests(m)
 
+    def test_rank_contract_matches_cmake_and_documented_files(self):
+        import docs_check
+        stems = (WIN / "cmake/rank-modules.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(stems, ["service", "diagnostics"])
+        self.assertEqual(c.RANK_MODULES, tuple(f"bin/brl_{stem}.dll" for stem in stems))
+        for path in (*c.RANK_MAPS, *c.RANK_DLLS):
+            self.assertIn(path[4:], docs_check.BIN_NAMES)
+            self.assertEqual(c.classify(path), "engine")
+            self.assertEqual(bool(re.search(c.SERVER_EXCLUDE, path)), path.endswith(".map"), path)
+
     def test_product_ownership_and_offline_staging(self):
         import stage_components
         with tempfile.TemporaryDirectory() as tmp:
@@ -186,7 +197,8 @@ class Components(unittest.TestCase):
             stage = root / "full"
             m = fixture()
             m["hip_runtime"] = "7.1.0"
-            for path in ("bin/rad-info.exe", "bin/radiance.map", "libexec/brilliance/resolve-stacks.py",
+            for path in ("bin/rad-info.exe", *c.RANK_MAPS, *c.RANK_DLLS,
+                         "libexec/brilliance/resolve-stacks.py",
                          "bin/rad-convert.exe", "tools/STACKS.md", "tools/support-report.ps1",
                          "tools/validate-rdna4.ps1", "tools/validate-gfx1200.ps1", "tools/stop-server.ps1",
                          "docs/VALIDATE-RDNA4.md", "docs/DASHBOARD.md"):
@@ -218,7 +230,10 @@ class Components(unittest.TestCase):
                     owners[path] = key
             self.assertEqual(set(owners), payload)
             self.assertEqual(owners["bin/brl-stacks.exe"], "server")
-            self.assertEqual(owners["bin/radiance.map"], "diagnostics")
+            for path in c.RANK_MAPS:
+                self.assertEqual(owners[path], "diagnostics", path)
+            for path in c.RANK_DLLS:
+                self.assertEqual(owners[path], "server", path)
             self.assertEqual({p for p in owners if owners[p] == "updater"}, c.UPDATER_FILES)
             self.assertEqual(owners["bin/rad-info.exe"], "diagnostics")
             self.assertEqual(owners["tools/validate-rdna4.ps1"], "diagnostics")

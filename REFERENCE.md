@@ -246,13 +246,13 @@ as `model:` so the Sandbox can carry it with the entry.
 | `# brilliance-env:` | Set `NAME=VALUE` pairs separated by commas. Repeat as needed, without trailing comments. `-Env` overrides these values. | none | NAME=VALUE list | operator | `win/engine/model_files.py:87` |
 | `# brilliance-fetch:` | Declare one model source per profile. A trailing `[archived]` hides Download in Desktop and blocks `-Fetch`. Use the profile with `-Model` and omit `-Fetch`. | none | repo, revision, optional file and marker | operator | `win/engine/model_files.py:27` |
 | `# brilliance-fetch-draft:` | Declare one source for the entry's `draft-model:`. The launcher offers a missing drafter with its download size. | none (plain decoding if missing) | repo, revision, optional file | operator | `win/engine/model_files.py:27` |
-| `# brilliance-draft-note:` | Explain the drafter's speed or how to build it. Repeat inside the model entry. The launcher prints these notes when the drafter is missing. | none | text | operator | `win/engine/model_files.py:317` |
+| `# brilliance-draft-note:` | Explain the drafter's speed or how to build it. Repeat inside the model entry. The launcher prints these notes when the drafter is missing. | none | text | operator | `win/engine/model_files.py:362` |
 | `# brilliance-fetch-template:` | Supply `override-chat-template:`, such as ERNIE-5.5's `ernie55-chat-template.jinja`. The launcher tries the configured file and a namesake beside the model before fetching or using a complete cached copy. It reports replacements through `BRILLIANCE_MODEL_TEMPLATE`. | none | repo, revision, file | operator | `win/engine/model_files.py:27` |
 | `# brilliance-fetch-sidecar:` | Declare one source for `weight-sidecar:`, such as the Mistral Medium 3.5 vision tower. A missing file prompts for download when possible. | none | repo, revision, optional file | operator | `win/engine/model_files.py:27` |
 | `# brilliance-fetch-adapter:` | Declare the Looper `looper-adapter:` file and its matching `.json`. The launcher checks the configured pair, then the repository under the fetch store, package `user\models` and `models` folders and relevant `hf` roots. `-Fetch` verifies both files. Desktop includes them in download review. See `docs/LOOP.md` and `BRILLIANCE_MODEL_ADAPTER`. | none | repo, revision, file | operator | `win/engine/model_files.py:27` |
 | `# brilliance-plugin:` | Select the model patch for a single GPU-backed model outside service mode. `-Plugin` overrides the profile choice. | automatic | plugin name, e.g. `mesh` or `tp4lab` | operator | `win/engine/model_plugins.py:209` |
 | `# brilliance-note:` | Show a model card link and note in Desktop. | none | Hugging Face URL and text | operator | `win/dashboard/catalog.py:28` |
-| `# brilliance-disk-ngram:` | Desktop accounts for the disk-backed table when the container size matches. | none | container bytes and table bytes | operator | `win/dashboard/catalog.py:476` |
+| `# brilliance-disk-ngram:` | Desktop accounts for the disk-backed table when the container size matches. | none | container bytes and table bytes | operator | `win/dashboard/catalog.py:478` |
 
 A normal `-Fetch` refreshes declared drafters and sidecars. With a local
 `-Model` it fetches only missing companions. Substitutions appear in the
@@ -342,10 +342,10 @@ with exit code 2. Choose a path without these characters.
 | `-Bin` | The folder holding `radiance.exe` | required | folder | developer | `win/engine/processes.py:276` |
 | `-Config` | The YAML file | required | path | developer | `win/engine/processes.py:170` |
 | `-Log` | Write the log here. Its final line records `radiance exit status N`. | required | path | developer | `win/engine/processes.py:177` |
-| `-Devices` | Sets `HIP_VISIBLE_DEVICES` (HIP indices) | the caller's | indices | developer | `win/engine/processes.py:379` |
-| `-RadianceHome` | Sets `RADIANCE_HOME` | beside the executable | folder | developer | `win/engine/processes.py:380` |
+| `-Devices` | Sets `HIP_VISIBLE_DEVICES` (HIP indices) | the caller's | indices | developer | `win/engine/processes.py:401` |
+| `-RadianceHome` | Sets `RADIANCE_HOME` | beside the executable | folder | developer | `win/engine/processes.py:402` |
 | `-Append` | Append to an existing log. | off | switch | developer | `win/engine/processes.py:210` |
-| `-Ppc` | Set `BRILLIANCE_PPC=1`. The printed ID identifies the supervisor. | off | switch | developer | `win/engine/processes.py:381` |
+| `-Ppc` | Set `BRILLIANCE_PPC=1`. The printed ID identifies the supervisor. | off | switch | developer | `win/engine/processes.py:403` |
 
 ### `manage.py reload` reread the YAML
 
@@ -371,7 +371,7 @@ Overrides from the original launch still apply on reload.
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `-ProcessId` | The server's process id | required | process id | operator | `win/engine/processes.py:398` |
+| `-ProcessId` | The server's process id | required | process id | operator | `win/engine/processes.py:420` |
 
 ### `manage.py stop` stop a server with Ctrl-Break
 
@@ -391,9 +391,9 @@ The card and host memory can stay occupied until a reboot.
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `-ProcessId` | The server's process id | required | process id | operator | `win/engine/processes.py:398` |
-| `-WaitS` | Wait this many seconds for the server to exit. On timeout, report exit 3 and leave it running. | 120 | whole seconds | operator | `win/engine/processes.py:403` |
-| `-Exe` | The radiance.exe that sends the Ctrl-Break (`radiance --send-ctrl-break`) | the package's `bin\radiance.exe`, else the server's own, else the source tree's build | path | operator | `win/engine/processes.py:291` |
+| `-ProcessId` | The server's process id | required | process id | operator | `win/engine/processes.py:420` |
+| `-WaitS` | Wait this many seconds for the server to exit. On timeout, report exit 3 and leave it running. | 120 | whole seconds | operator | `win/engine/processes.py:425` |
+| `-Exe` | The radiance.exe that sends the Ctrl-Break (`radiance --send-ctrl-break`) | the package's `bin\radiance.exe`, else the server's own, else the source tree's build | path | operator | `win/engine/processes.py:288` |
 
 ### `manage.py pipeline` run a two-stage pipeline
 
@@ -721,59 +721,59 @@ for a YAML anchor. The parser ignores those top-level entries.
 
 | Key | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `server` | Group listener, authentication, HTTP, log and other process-wide settings. |  | map | user | `core/fleet/config.cpp:94` |
-| `log` | Under `server:`, the log level | info | `info` \| `debug` \| `trace` | operator | `core/fleet/config.cpp:448` |
-| `cards` | Limit eligible cards globally or for one model. Use the ordinals visible to Radiance after `-Bus` selection. | all | `all` \| `[N, ...]`, 0-63 | operator | `core/fleet/config.cpp:83` |
-| `capabilities` | A model's declared capabilities for discovery before loading. | none | mapping | operator | `core/fleet/config.cpp:82` |
-| `capabilities-cache` | Optional server file that remembers a loaded model's capabilities for later discovery. | none | path | operator | `core/fleet/config.cpp:458` |
-| `metadata` | Operator metadata included in discovery for this model. | none | mapping | operator | `core/fleet/config.cpp:84` |
-| `plugin-options` | Set options by plugin name at the top level or inside a model. Individual model values take precedence. | none | `{plugin: {key: value}}` | operator | `core/fleet/config.cpp:84` |
-| `request-defaults` | Supply default image and video request fields on a model or virtual ID (`num_inference_steps`, `guidance_scale`, `negative_prompt`, `size`, `loras`, `sampler`, `scheduler`, `shift_terminal`, `rebalance`, `latent_upscale`, `upscale_refine_steps`). Use `recommended_steps` and `recommended_guidance` for the model card. See docs/MULTIMODEL.md. | none | map | operator | `core/fleet/config.cpp:84` |
-| `size` | Under `request-defaults:`, the picture or video size | the model's own | `WIDTHxHEIGHT`, as `1024x1024` | operator | `core/fleet/config.cpp:1012` |
-| `rebalance` | Under `request-defaults:`, the image rebalance mode | the model's own | true \| false \| `legacy` \| `balanced` \| `detail` \| `subtle` | operator | `core/fleet/config.cpp:1025` |
-| `sampler`, `scheduler` | Under `request-defaults:`, select the image sampler and noise schedule by their ComfyUI names. The model must support them. | the model's own | strings | operator | `core/fleet/config.cpp:1021` |
-| `loras` | Under `request-defaults:`, choose the adapters to use when a request omits them. Use `[]` for none. | none | list of `{name, weight}` | operator | `core/fleet/config.cpp:1057` |
-| `memory` | Apply host and disk budgets, per-card reserves and GPU memory settings across models. |  | map | operator | `core/fleet/config.cpp:94` |
-| `host-mib` | Under `memory:`, Fleet's soft host budget for loads and parking. The process pin limit and Fleet's 8 GiB Available floor still apply. | 75% of host RAM, capped by the pin limit | MiB | operator | `core/fleet/config.cpp:722` |
-| `disk-tier` | Under `memory:`, the folder for the prefix cache's disk tier and park files | none | folder | operator | `core/fleet/config.cpp:726` |
-| `card-headroom-mib` | Under `memory:`, override `gpu-headroom-mib` by card ordinal, for example on a display GPU. For one TP model, the smallest remaining space sets the common KV pool. Under `expert_tiered` other cards can use extra room for resident experts. | none | map, as `{0: 4096}` | operator | `core/fleet/config.cpp:752` |
-| `pinned-numa-node` | Under `memory:`, the NUMA node pinned host memory prefers, in place of the node nearest each card. On Windows, no effect. Only the Linux AQL backend places pinned memory by node. | unset (each card's own) | node number, 0-1023 | operator | `core/fleet/config.cpp:730` |
-| `pinned-numa-policy` | Under `memory:`, choose how Linux AQL places pinned memory by NUMA node. `prefer` allows spill to other nodes. `bind` reclaims clean page cache locally. Introduced in Radiance 2.12. No effect on Windows. | prefer | `prefer` \| `bind` | operator | `core/fleet/config.cpp:738` |
-| `queue-reserve` | Under `memory:`, the hardware queues each card keeps ready for a model coming back. On Windows, no effect. The native HIP backend opens no queues of its own. | 8 | 1-24 | operator | `core/fleet/config.cpp:748` |
-| `scheduler` | The fleet scheduler's level |  | map | operator | `core/fleet/config.cpp:94` |
-| `load-timeout` | Under `scheduler:`, how long a request waits for its model to load | 120s | duration | operator | `core/fleet/config.cpp:778` |
-| `swap-hold` | Under `scheduler:`, while another model waits to load, a busy model that would be evicted is held until it has no active or queued requests, up to this long into the waiter's wait. Then eviction proceeds. Must be below `load-timeout`. A pinned or held model is never a candidate anyway | 0 (off) | duration | operator | `core/fleet/config.cpp:780` |
-| `drain-timeout` | Under `scheduler:`, how long a model being evicted may finish its requests | 30s | duration | operator | `core/fleet/config.cpp:779` |
-| `keepalive` | Under `scheduler:`, the SSE comment interval while a request waits | 10s | duration | operator | `core/fleet/config.cpp:781` |
-| `stuck-exit` | Linux queue watchdog timeout under `scheduler:`. On Windows this setting does not terminate a stalled process. | 60s | duration, 0 disables | operator | `core/fleet/config.cpp:782` |
-| `warm-up` | Under `scheduler:`, fill free VRAM, then host RAM, with models at start | true | true \| false | operator | `core/fleet/config.cpp:783` |
-| `max-in-flight` | Under `scheduler:` or a model, limit concurrent requests. New arrivals wait and active requests continue. Adjust live with `POST /admin/max-in-flight`. | `max-num-seqs` | 1 to 4096 | operator | `core/fleet/config.cpp:784` |
-| `defaults` | Share model options. See [YAML inheritance](#the-yaml-profile) for keys that must stay outside this block. |  | map | operator | `core/fleet/config.cpp:94` |
-| `models` | Define models by the IDs clients use in requests. | required | map of name to model keys | user | `core/fleet/config.cpp:94` |
-| `aliases` | On a model, more ids for it | none | list of names | user | `core/fleet/config.cpp:82` |
-| `pool` | On a model with no model source, a virtual id, its members tried in order, the first resident one answering (`via` names the id asked) | none | list of model names | operator | `core/fleet/config.cpp:81` |
-| `balance` | With pool, route to the resident member with the fewest requests in flight. Ties use list order. | false | true \| false | operator | `core/fleet/config.cpp:81` |
-| `pool-spill` | On a virtual pool, start routing to another available member when a resident member is holding this many requests. Zero disables spill. | 0 | whole number | operator | `core/fleet/config.cpp:871` |
-| `preload` | On a model or defaults, control whether it loads before the listener opens. Auto loads a pinned or sole model. | auto | auto \| true \| false | operator | `core/fleet/config.cpp:83` |
-| `priority` | On a model, higher keeps VRAM and takes flex from lower | 0 | whole number | operator | `core/fleet/config.cpp:82` |
-| `pin` | Keep the model resident in Fleet. Separate from pinning host RAM or protecting individual experts in VRAM. | false | true \| false | operator | `core/fleet/config.cpp:83` |
-| `ttl` | On a model, park after this long without requests | never | duration | operator | `core/fleet/config.cpp:83` |
-| `flex` | On a model, set how far its cache and expert allocations may shrink or grow to share space. Use `{kv: {...}, experts: {...}}`. | none | map | operator | `core/fleet/config.cpp:83` |
-| `kv` | Under `flex:`, set `min-tokens`, `max-tokens` and `weight` for the KV cache. |  | map | operator | `core/fleet/config.cpp:1170` |
-| `min-tokens` | Under `flex: kv:`, the fewest KV tokens |  | whole number | operator | `core/fleet/config.cpp:1176` |
-| `max-tokens` | Under `flex: kv:`, the most KV tokens |  | whole number | operator | `core/fleet/config.cpp:1177` |
-| `weight` | Under `flex: kv:`, its share when KV is divided |  | number | operator | `core/fleet/config.cpp:1178` |
-| `experts` | Under `flex:`, set `min-mib` and `max-mib` for expert weights. |  | map | operator | `core/fleet/config.cpp:1170` |
-| `min-mib` | Under `flex: experts:`, the least expert VRAM |  | MiB | operator | `core/fleet/config.cpp:1182` |
-| `max-mib` | Under `flex: experts:`, the most expert VRAM |  | MiB | operator | `core/fleet/config.cpp:1183` |
-| `park` | Set a model's parking policy with `{vram: ..., ram: ..., restore: ..., weights: ...}`. |  | map | operator | `core/fleet/config.cpp:83` |
-| `vram` | Under `park:`, what stays on the card | none | `none` \| `statics` \| MiB | operator | `core/fleet/config.cpp:1216` |
-| `ram` | Under `park:`, whether a parked model's weights go to host RAM | allowed | `required` \| `allowed` \| `never` | operator | `core/fleet/config.cpp:1216` |
-| `restore` | Under `park:`, how it comes back | auto | `auto` \| `full` \| `live` | operator | `core/fleet/config.cpp:1216` |
-| `weights` | Under `park:`, where a parked model's weights wait. `container` leaves those its container can rebuild with no copy, and the restore reads them again at the drive's speed. `ram` copies them to host memory while the host budget has room, and the restore copies them back over the link. New in Radiance 2.12 | container | `container` \| `ram` | operator | `core/fleet/config.cpp:1216` |
-| `groups` | Group models by whether they load and park together (`together:`) or must never be resident at once (`exclusive:`). | none | map | operator | `core/fleet/config.cpp:95` |
-| `together` | Under a group, models loaded and parked together |  | list of names | operator | `core/fleet/config.cpp:848` |
-| `exclusive` | Under a group, models never resident at the same time |  | list of names | operator | `core/fleet/config.cpp:849` |
+| `server` | Group listener, authentication, HTTP, log and other process-wide settings. |  | map | user | `core/fleet/config.cpp:128` |
+| `log` | Under `server:`, the log level | info | `info` \| `debug` \| `trace` | operator | `core/fleet/config.cpp:483` |
+| `cards` | Limit eligible cards globally or for one model. Use the ordinals visible to Radiance after `-Bus` selection. | all | `all` \| `[N, ...]`, 0-63 | operator | `core/fleet/config.cpp:117` |
+| `capabilities` | A model's declared capabilities for discovery before loading. | none | mapping | operator | `core/fleet/config.cpp:116` |
+| `capabilities-cache` | Optional server file that remembers a loaded model's capabilities for later discovery. | none | path | operator | `core/fleet/config.cpp:493` |
+| `metadata` | Operator metadata included in discovery for this model. | none | mapping | operator | `core/fleet/config.cpp:118` |
+| `plugin-options` | Set options by plugin name at the top level or inside a model. Individual model values take precedence. | none | `{plugin: {key: value}}` | operator | `core/fleet/config.cpp:118` |
+| `request-defaults` | Supply default image and video request fields on a model or virtual ID (`num_inference_steps`, `guidance_scale`, `negative_prompt`, `size`, `loras`, `sampler`, `scheduler`, `shift_terminal`, `rebalance`, `latent_upscale`, `upscale_refine_steps`). Use `recommended_steps` and `recommended_guidance` for the model card. See docs/MULTIMODEL.md. | none | map | operator | `core/fleet/config.cpp:118` |
+| `size` | Under `request-defaults:`, the picture or video size | the model's own | `WIDTHxHEIGHT`, as `1024x1024` | operator | `core/fleet/config.cpp:1052` |
+| `rebalance` | Under `request-defaults:`, the image rebalance mode | the model's own | true \| false \| `legacy` \| `balanced` \| `detail` \| `subtle` | operator | `core/fleet/config.cpp:1065` |
+| `sampler`, `scheduler` | Under `request-defaults:`, select the image sampler and noise schedule by their ComfyUI names. The model must support them. | the model's own | strings | operator | `core/fleet/config.cpp:1061` |
+| `loras` | Under `request-defaults:`, choose the adapters to use when a request omits them. Use `[]` for none. | none | list of `{name, weight}` | operator | `core/fleet/config.cpp:1097` |
+| `memory` | Apply host and disk budgets, per-card reserves and GPU memory settings across models. |  | map | operator | `core/fleet/config.cpp:128` |
+| `host-mib` | Under `memory:`, Fleet's soft host budget for loads and parking. The process pin limit and Fleet's 8 GiB Available floor still apply. | 75% of host RAM, capped by the pin limit | MiB | operator | `core/fleet/config.cpp:762` |
+| `disk-tier` | Under `memory:`, the folder for the prefix cache's disk tier and park files | none | folder | operator | `core/fleet/config.cpp:766` |
+| `card-headroom-mib` | Under `memory:`, override `gpu-headroom-mib` by card ordinal, for example on a display GPU. For one TP model, the smallest remaining space sets the common KV pool. Under `expert_tiered` other cards can use extra room for resident experts. | none | map, as `{0: 4096}` | operator | `core/fleet/config.cpp:792` |
+| `pinned-numa-node` | Under `memory:`, the NUMA node pinned host memory prefers, in place of the node nearest each card. On Windows, no effect. Only the Linux AQL backend places pinned memory by node. | unset (each card's own) | node number, 0-1023 | operator | `core/fleet/config.cpp:770` |
+| `pinned-numa-policy` | Under `memory:`, choose how Linux AQL places pinned memory by NUMA node. `prefer` allows spill to other nodes. `bind` reclaims clean page cache locally. Introduced in Radiance 2.12. No effect on Windows. | prefer | `prefer` \| `bind` | operator | `core/fleet/config.cpp:778` |
+| `queue-reserve` | Under `memory:`, the hardware queues each card keeps ready for a model coming back. On Windows, no effect. The native HIP backend opens no queues of its own. | 8 | 1-24 | operator | `core/fleet/config.cpp:788` |
+| `scheduler` | The fleet scheduler's level |  | map | operator | `core/fleet/config.cpp:128` |
+| `load-timeout` | Under `scheduler:`, how long a request waits for its model to load | 120s | duration | operator | `core/fleet/config.cpp:818` |
+| `swap-hold` | Under `scheduler:`, while another model waits to load, a busy model that would be evicted is held until it has no active or queued requests, up to this long into the waiter's wait. Then eviction proceeds. Must be below `load-timeout`. A pinned or held model is never a candidate anyway | 0 (off) | duration | operator | `core/fleet/config.cpp:820` |
+| `drain-timeout` | Under `scheduler:`, how long a model being evicted may finish its requests | 30s | duration | operator | `core/fleet/config.cpp:819` |
+| `keepalive` | Under `scheduler:`, the SSE comment interval while a request waits | 10s | duration | operator | `core/fleet/config.cpp:821` |
+| `stuck-exit` | Linux queue watchdog timeout under `scheduler:`. On Windows this setting does not terminate a stalled process. | 60s | duration, 0 disables | operator | `core/fleet/config.cpp:822` |
+| `warm-up` | Under `scheduler:`, fill free VRAM, then host RAM, with models at start | true | true \| false | operator | `core/fleet/config.cpp:823` |
+| `max-in-flight` | Under `scheduler:` or a model, limit concurrent requests. New arrivals wait and active requests continue. Adjust live with `POST /admin/max-in-flight`. | `max-num-seqs` | 1 to 4096 | operator | `core/fleet/config.cpp:824` |
+| `defaults` | Share model options. See [YAML inheritance](#the-yaml-profile) for keys that must stay outside this block. |  | map | operator | `core/fleet/config.cpp:128` |
+| `models` | Define models by the IDs clients use in requests. | required | map of name to model keys | user | `core/fleet/config.cpp:128` |
+| `aliases` | On a model, more ids for it | none | list of names | user | `core/fleet/config.cpp:116` |
+| `pool` | On a model with no model source, a virtual id, its members tried in order, the first resident one answering (`via` names the id asked) | none | list of model names | operator | `core/fleet/config.cpp:116` |
+| `balance` | With pool, route to the resident member with the fewest requests in flight. Ties use list order. | false | true \| false | operator | `core/fleet/config.cpp:116` |
+| `pool-spill` | On a virtual pool, start routing to another available member when a resident member is holding this many requests. Zero disables spill. | 0 | whole number | operator | `core/fleet/config.cpp:911` |
+| `preload` | On a model or defaults, control whether it loads before the listener opens. Auto loads a pinned or sole model. | auto | auto \| true \| false | operator | `core/fleet/config.cpp:117` |
+| `priority` | On a model, higher keeps VRAM and takes flex from lower | 0 | whole number | operator | `core/fleet/config.cpp:116` |
+| `pin` | Keep the model resident in Fleet. Separate from pinning host RAM or protecting individual experts in VRAM. | false | true \| false | operator | `core/fleet/config.cpp:117` |
+| `ttl` | On a model, park after this long without requests | never | duration | operator | `core/fleet/config.cpp:117` |
+| `flex` | On a model, set how far its cache and expert allocations may shrink or grow to share space. Use `{kv: {...}, experts: {...}}`. | none | map | operator | `core/fleet/config.cpp:117` |
+| `kv` | Under `flex:`, set `min-tokens`, `max-tokens` and `weight` for the KV cache. |  | map | operator | `core/fleet/config.cpp:1210` |
+| `min-tokens` | Under `flex: kv:`, the fewest KV tokens |  | whole number | operator | `core/fleet/config.cpp:1216` |
+| `max-tokens` | Under `flex: kv:`, the most KV tokens |  | whole number | operator | `core/fleet/config.cpp:1217` |
+| `weight` | Under `flex: kv:`, its share when KV is divided |  | number | operator | `core/fleet/config.cpp:1218` |
+| `experts` | Under `flex:`, set `min-mib` and `max-mib` for expert weights. |  | map | operator | `core/fleet/config.cpp:1210` |
+| `min-mib` | Under `flex: experts:`, the least expert VRAM |  | MiB | operator | `core/fleet/config.cpp:1222` |
+| `max-mib` | Under `flex: experts:`, the most expert VRAM |  | MiB | operator | `core/fleet/config.cpp:1223` |
+| `park` | Set a model's parking policy with `{vram: ..., ram: ..., restore: ..., weights: ...}`. |  | map | operator | `core/fleet/config.cpp:117` |
+| `vram` | Under `park:`, what stays on the card | none | `none` \| `statics` \| MiB | operator | `core/fleet/config.cpp:1256` |
+| `ram` | Under `park:`, whether a parked model's weights go to host RAM | allowed | `required` \| `allowed` \| `never` | operator | `core/fleet/config.cpp:1256` |
+| `restore` | Under `park:`, how it comes back | auto | `auto` \| `full` \| `live` | operator | `core/fleet/config.cpp:1256` |
+| `weights` | Under `park:`, where a parked model's weights wait. `container` leaves those its container can rebuild with no copy, and the restore reads them again at the drive's speed. `ram` copies them to host memory while the host budget has room, and the restore copies them back over the link. New in Radiance 2.12 | container | `container` \| `ram` | operator | `core/fleet/config.cpp:1256` |
+| `groups` | Group models by whether they load and park together (`together:`) or must never be resident at once (`exclusive:`). | none | map | operator | `core/fleet/config.cpp:129` |
+| `together` | Under a group, models loaded and parked together |  | list of names | operator | `core/fleet/config.cpp:888` |
+| `exclusive` | Under a group, models never resident at the same time |  | list of names | operator | `core/fleet/config.cpp:889` |
 
 ### Model, files and chat template
 
@@ -1178,24 +1178,25 @@ the `NAME=` prefix. These overrides leave the profile unchanged.
 
 | Variable | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `BRILLIANCE_SERVER_HOST` | The listen address, over `server.host` (`-Listen`) | unset, the profile's | IP address | launcher | `core/fleet/config.cpp:533` |
-| `BRILLIANCE_SERVER_PORT` | The listen port, over `server.port` (`-Port`) | unset, the profile's | 1-65535 | launcher | `core/fleet/config.cpp:535` |
-| `BRILLIANCE_SERVER_API_KEY` | Select `off` for keyless access or `env:NAME` to read a key from the named variable. Overrides `server.api-key` and `api-key-env`. The engine rejects literal keys here. | unset, the profile's | `off` \| `env:NAME` | launcher | `core/fleet/config.cpp:539` |
-| `BRILLIANCE_SERVER_KERNELS` | The kernel libraries, over `server.kernels` (`-Cpu` sets `libavx,libref`) | unset, the profile's | comma-separated library names | launcher | `core/fleet/config.cpp:537` |
-| `BRILLIANCE_MODEL_PATH` | A model file or folder served in place of one model's `model:` (`-Model`, `-Fetch`). The profile is not edited | unset | path | launcher | `core/fleet/config.cpp:570` |
-| `BRILLIANCE_MODEL_NAME` | Which model `BRILLIANCE_MODEL_PATH` replaces when the profile has several (`-ModelName`). Set without `BRILLIANCE_MODEL_PATH` it is refused | unset (the profile's only model) | a name under `models:` | launcher | `core/fleet/config.cpp:571` |
-| `BRILLIANCE_MODEL_PLAN_ONLY` | Apply `plan-only: true` to all models for the advisor without editing YAML. | unset | `1` | launcher | `core/fleet/config.cpp:706` |
-| `BRILLIANCE_MODEL_LINK_PROBE` | Override `link-probe` for all models without editing YAML. | unset (the profile's) | `on` \| `off` | operator | `core/fleet/config.cpp:704` |
-| `BRILLIANCE_MODEL_SPECULATION` | `off` sets every model's `num-speculative-tokens` to 0 and drops `spec-ngram` and `draft-model` (`-Cpu`) | unset | `off` | launcher | `core/fleet/config.cpp:564` |
-| `BRILLIANCE_MODEL_DRAFT` | Override a drafter with `NAME=FILE`. `NAME=off` removes `draft-model` and sets `num-speculative-tokens` to zero. The launcher also uses this for a declined download or a different file path. Unknown models and empty values are refused. | unset | `NAME=off` \| `NAME=FILE`, joined by `\|` | launcher | `core/fleet/config.cpp:603` |
-| `BRILLIANCE_MODEL_SIDECAR` | Replace `weight-sidecar` with `NAME=FILE` or drop it with `NAME=off`. The launcher uses this for `-Sidecar` or a downloaded sidecar at a different path. | unset | `NAME=off` \| `NAME=FILE`, joined by `\|` | launcher | `core/fleet/config.cpp:605` |
-| `BRILLIANCE_MODEL_TEMPLATE` | Use `NAME=FILE` to replace `override-chat-template` or `NAME=off` for the container template. The launcher also uses this for a substitute beside the model or a fetched copy. | unset | `NAME=off` \| `NAME=FILE`, joined by `\|` | launcher | `core/fleet/config.cpp:607` |
+| `BRILLIANCE_SERVER_HOST` | The listen address, over `server.host` (`-Listen`) | unset, the profile's | IP address | launcher | `core/fleet/config.cpp:568` |
+| `BRILLIANCE_SERVER_PORT` | The listen port, over `server.port` (`-Port`) | unset, the profile's | 1-65535 | launcher | `core/fleet/config.cpp:570` |
+| `BRILLIANCE_SERVER_API_KEY` | Select `off` for keyless access or `env:NAME` to read a key from the named variable. Overrides `server.api-key` and `api-key-env`. The engine rejects literal keys here. | unset, the profile's | `off` \| `env:NAME` | launcher | `core/fleet/config.cpp:574` |
+| `BRILLIANCE_SERVER_KERNELS` | The kernel libraries, over `server.kernels` (`-Cpu` sets `libavx,libref`) | unset, the profile's | comma-separated library names | launcher | `core/fleet/config.cpp:572` |
+| `BRILLIANCE_MODEL_PATH` | A model file or folder served in place of one model's `model:` (`-Model`, `-Fetch`). The profile is not edited | unset | path | launcher | `core/fleet/config.cpp:605` |
+| `BRILLIANCE_MODEL_PATHS` | Local files discovered outside the primary model folder in a multi-model profile. An explicit `-Model` wins for its named entry. | unset | NAME=FILE pairs separated by a vertical bar | launcher | `core/fleet/config.cpp:638` |
+| `BRILLIANCE_MODEL_NAME` | Which model `BRILLIANCE_MODEL_PATH` replaces when the profile has several (`-ModelName`). Set without `BRILLIANCE_MODEL_PATH` it is refused | unset (the profile's only model) | a name under `models:` | launcher | `core/fleet/config.cpp:606` |
+| `BRILLIANCE_MODEL_PLAN_ONLY` | Apply `plan-only: true` to all models for the advisor without editing YAML. | unset | `1` | launcher | `core/fleet/config.cpp:743` |
+| `BRILLIANCE_MODEL_LINK_PROBE` | Override `link-probe` for all models without editing YAML. | unset (the profile's) | `on` \| `off` | operator | `core/fleet/config.cpp:741` |
+| `BRILLIANCE_MODEL_SPECULATION` | `off` sets every model's `num-speculative-tokens` to 0 and drops `spec-ngram` and `draft-model` (`-Cpu`) | unset | `off` | launcher | `core/fleet/config.cpp:599` |
+| `BRILLIANCE_MODEL_DRAFT` | Override a drafter with `NAME=FILE`. `NAME=off` removes `draft-model` and sets `num-speculative-tokens` to zero. The launcher also uses this for a declined download or a different file path. Unknown models and empty values are refused. | unset | `NAME=off` \| `NAME=FILE`, joined by `\|` | launcher | `core/fleet/config.cpp:640` |
+| `BRILLIANCE_MODEL_SIDECAR` | Replace `weight-sidecar` with `NAME=FILE` or drop it with `NAME=off`. The launcher uses this for `-Sidecar` or a downloaded sidecar at a different path. | unset | `NAME=off` \| `NAME=FILE`, joined by `\|` | launcher | `core/fleet/config.cpp:642` |
+| `BRILLIANCE_MODEL_TEMPLATE` | Use `NAME=FILE` to replace `override-chat-template` or `NAME=off` for the container template. The launcher also uses this for a substitute beside the model or a fetched copy. | unset | `NAME=off` \| `NAME=FILE`, joined by `\|` | launcher | `core/fleet/config.cpp:644` |
 | `BRILLIANCE_AR_DIAGNOSTICS` | Count TP2 and TP4 checked host exchanges and rewrites by operation on Windows | off | `1` | developer | `libr4d/r4d_ar_entry.hip:1711` |
 | `BRILLIANCE_GPU_PACKETS` | Sample Windows queue and DMA completions during stall monitoring, about once per second | off | `1` | developer | `win/brt/hip_device.cpp:1692` |
 | `BRILLIANCE_RANK_TIMING` | At shutdown, log per-rank timing for the last 64 model steps in each phase | off | `1` | developer | `core/runtime/ctx.cpp:88` |
-| `BRILLIANCE_MODEL_ADAPTER` | Use `NAME=FILE` to replace a Looper adapter found or fetched outside the configured path. The model must already declare `looper-adapter:` in its plugin options. | unset | `NAME=FILE`, joined by `\|` | launcher | `core/fleet/config.cpp:609` |
+| `BRILLIANCE_MODEL_ADAPTER` | Use `NAME=FILE` to replace a Looper adapter found or fetched outside the configured path. The model must already declare `looper-adapter:` in its plugin options. | unset | `NAME=FILE`, joined by `\|` | launcher | `core/fleet/config.cpp:646` |
 | `BRILLIANCE_EXPERT_HISTORY_DIR` | Choose where the expert history preview stores counts when enabled. Setting the directory alone leaves the preview off. A relative path disables history. | `%LOCALAPPDATA%\Brilliance\expert-history` | absolute directory | operator | `core/place/expert_history.cpp:149` |
-| `BRILLIANCE_DEVICE` | `host` serves on the CPU — every card is hidden from HIP and no GPU is touched (`-Cpu`). Anything else stops startup. | unset (the GPUs) | `host` | launcher | `core/main.cpp:118` |
+| `BRILLIANCE_DEVICE` | `host` serves on the CPU — every card is hidden from HIP and no GPU is touched (`-Cpu`). Anything else stops startup. | unset (the GPUs) | `host` | launcher | `core/entry/preflight.cpp:28` |
 
 ### Models and downloads
 
@@ -1206,7 +1207,7 @@ Use [download precedence](#which-setting-wins) for the launcher and
 
 | Variable | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `BRILLIANCE_DESKTOP_FETCH_PLAN` | Restricts a Desktop fetch to the reviewed files and destination. The value `offline` prohibits transfers when reusing a local store. | unset | JSON or offline | internal | `win/engine/model_files.py:441` |
+| `BRILLIANCE_DESKTOP_FETCH_PLAN` | Restricts a Desktop fetch to the reviewed files and destination. The value `offline` prohibits transfers when reusing a local store. | unset | JSON or offline | internal | `win/engine/model_files.py:495` |
 | `BRILLIANCE_HF_CACHE` | Store Hub downloads under `<store>\<owner>\<repo>`. The engine's `server.download-dir` takes priority for repository IDs. Use `-ModelDir` for `-Fetch` or `-Dest` for direct `hfget`. | unset, `XDG_CACHE_HOME\radiance\hf`, else `%LOCALAPPDATA%\radiance\hf` | folder | user | `core/hf_model.cpp:217` |
 | `BRILLIANCE_REPO_ALIASES_TEST` | For tests, the renamed-repository map read in place of the shipped `repo-aliases.json` by `manage.py hfget`, the launcher and the Desktop. Never set in service | unset (`libexec\brilliance\repo-aliases.json`) | path to a JSON map | developer | `win/engine/model_store.py:271` |
 | `BRILLIANCE_FETCH_STATE` | Private progress JSON for the Desktop download that set it | unset | path in the run directory | Desktop | `win/engine/hfget.py:131` |
@@ -1250,7 +1251,7 @@ to the server environment.
 | `RED_W5_PIPE` | Named pipe supplied by the private launch broker to the threaded validation driver | unset | broker pipe path | internal | `win/brt/threaded_broker_win32.h:60` |
 | `BRILLIANCE_PPC_TRACE_PROGRAM` | Log each process-per-card operation and its bands during program setup | unset | any value enables | developer | `core/engine_ppc.cpp:822` |
 | `BRL_BRT_PRIVATE_IMPL` | Retired runtime selector. The launcher refuses a nonempty value. Clear it in the launching shell before starting Brilliance. | unset | unset | internal | `win/engine/settings.py:26` |
-| `BRL_BRT_PPC_BOUND` | Internal marker for a supervisor-bound rank launch. No launcher sets it. Leave unset when launching Brilliance. | unset | `1` | internal | `core/ppc/supervise.cpp:1416` |
+| `BRL_BRT_PPC_BOUND` | Internal marker for a supervisor-bound rank launch. No launcher sets it. Leave unset when launching Brilliance. | unset | `1` | internal | `core/ppc/supervise.cpp:1433` |
 | `BRILLIANCE_SDMA` | `1` keeps the HIP runtime's SDMA copy engines (radiance otherwise sets `PAL_DISABLE_SDMA=1`). With them on, small copies run as kernels (`BRILLIANCE_COPY_KERNELS`). No shipped profile sets it (`flashnext-2card-fast` did until 0.4.1). | off | `1`/`on` (the `env_on` rule — empty, `0`, `off`, `false`, `no` are off) | operator | `win/brt/hip_device.cpp:230` |
 | `BRILLIANCE_COPY_KERNELS` | How the engine's small copies and the step batch's uploads run — `auto` follows the copy engines (kernels when SDMA is on), `on` always as kernels, `off` never (the runtime's copies only, for an A/B) | auto | `auto` \| `on`/`1` \| `off`/`0` | developer | `win/brt/hip_device.cpp:2675` |
 | `BRILLIANCE_VMM` | HIP virtual memory for the pools (elastic memory, parking) — on with one visible card, off with more. `0` turns it off. `1` forces it on, which is not qualified with several cards. | auto | `auto` \| `1` \| `0` (the `env_on` rule) | operator | `win/brt/hip_device.cpp:3297` |
@@ -1297,8 +1298,8 @@ defaults unless diagnosing a problem. See known issue 1 in `SUPPORT.md`.
 | `BRILLIANCE_PPC_LAST_RESORT` | What the process-per-card supervisor does with a rank still running after its graces — on, it saves the rank's stacks (`brl-stacks`, to `<log base>.rank<r>.stacks.txt`), ends the rank's job object (exit code 3) and prints the post-checks (the cards' power and voltage settings, `device_test` on that card). Off, it reports the rank and leaves it running. A rank still running 45 s after its job's abort ends itself only when on. No launcher or model changes it | on | `on` \| `off` (`0`, `false`, `no`) | operator | `core/ppc/life.cpp:248` |
 | `BRILLIANCE_PPC_EXIT_GRACE_MS` | How long a process-per-card rank may stay after its job's abort or its supervisor's death before it ends itself (exit code 3, longer than the supervisor's abort grace, so a living supervisor's last resort comes first) | 45000 | 0-3600000 | developer | `core/ppc/life.cpp:254` |
 | `BRILLIANCE_PPC_TEST_FAIL` | A test hook — `<rank>:<step>` (a bare `<step>` — rank 1) makes that follower fail its step cooperatively, as a step error would, so the job's abort is seen end to end. `<rank>:follow` makes it give up between its start and its first step instead. Rank 0 is refused. Not for serving | unset | `<rank>:<step>` or `<rank>:follow`, rank 1-7 | developer | `core/ppc/life.cpp:394` |
-| `BRILLIANCE_PROBE_TIMEOUT_MS` | How long the supervisor waits for its device probe. A probe that does not answer is reported and left running | 60000 | 100-3600000 | developer | `core/ppc/supervise.cpp:1473` |
-| `BRILLIANCE_TEST_PPC_FAIL_LAUNCH` | Test hook — the supervisor fails to start this rank, to exercise the abandoned launch | unset | a rank | developer | `core/ppc/supervise.cpp:1776` |
+| `BRILLIANCE_PROBE_TIMEOUT_MS` | How long the supervisor waits for its device probe. A probe that does not answer is reported and left running | 60000 | 100-3600000 | developer | `core/ppc/supervise.cpp:1490` |
+| `BRILLIANCE_TEST_PPC_FAIL_LAUNCH` | Test hook — the supervisor fails to start this rank, to exercise the abandoned launch | unset | a rank | developer | `core/ppc/supervise.cpp:1793` |
 | `BRILLIANCE_AR_RESEND` | Disable retry of lost host-collective writes with `0`. A lost write then stops the server with status 70. | on | `0`/`off` (off), anything else on | developer | `libr4d/r4d_ar_entry.hip:4602` |
 | `BRILLIANCE_AR_RESEND_MAX` | re-send requests for one block of one launch before the collective gives up | 8 (the kernel's) | 1-64 | developer | `libr4d/r4d_ar_entry.hip:1858` |
 | `BRILLIANCE_AR4_SHARD_WEIGHTS` | Divides the reduction work for large TP4 two-shot exchanges. `auto` reuses the engine's serial measurements when available and otherwise uses the library probe. If two or three ranks reach at least 80% of the fastest measured rate, they share the reduction equally. For example, 13/26/26/13 GB/s gives `0,1,1,0`. One qualifying rank, four qualifying ranks or an unknown rate keeps the split even. The `four-rank two-shot` log explains the choice. Explicit weights override automatic selection. Messages below `BRILLIANCE_AR4_MIN_ELEMS` or too large for the weighted slot use equal shares. The coded path with `BRILLIANCE_AR_RESEND=0` bypasses weighting. Reduction order, expert ownership and the small fused decode exchange stay unchanged. | `auto` | `auto` \| `off`/`even` \| four weights in rank order (`1,1,1,0`) \| `bus:weight` for every card (`3:1,9:1,6:1,32:0`). Invalid values stop the load. | operator | `libr4d/r4d_ar_entry.hip:1369` |
@@ -1362,7 +1363,7 @@ starts. It logs the remaining values under `device: HIP runtime settings in this
 | `AMD_SERIALIZE_KERNEL` | The runtime serialises kernels. Logged only | the runtime's | the runtime's | developer | `win/brt/hip_device.cpp:262` |
 | `AMD_SERIALIZE_COPY` | The runtime serialises copies. Logged only | the runtime's | the runtime's | developer | `win/brt/hip_device.cpp:263` |
 | `AMD_DIRECT_DISPATCH` | The runtime's direct dispatch. Logged only | the runtime's | the runtime's | developer | `win/brt/hip_device.cpp:263` |
-| `HIP_VISIBLE_DEVICES` | The cards HIP shows the process, by HIP index. Choose cards with `-Bus` (by PCI bus) instead. HIP's numbering changes across boots, and `-Env` refuses this name. Radiance sets `-1` itself for `BRILLIANCE_DEVICE=host`. | unset, the launcher sets every discrete card | HIP indices, comma-separated, `-1` none | operator | `core/main.cpp:116` |
+| `HIP_VISIBLE_DEVICES` | The cards HIP shows the process, by HIP index. Choose cards with `-Bus` (by PCI bus) instead. HIP's numbering changes across boots, and `-Env` refuses this name. Radiance sets `-1` itself for `BRILLIANCE_DEVICE=host`. | unset, the launcher sets every discrete card | HIP indices, comma-separated, `-1` none | operator | `core/entry/preflight.cpp:35` |
 | `ROCR_VISIBLE_DEVICES` | ROCm's device mask on Linux. Named in the diagnostics report only | unset | the runtime's | developer | `core/diag/diagnose.cpp:1079` |
 | `CUDA_VISIBLE_DEVICES` | The selftest's fallback when `HIP_VISIBLE_DEVICES` is unset | unset | indices | developer | `libr4d/r4d_selftest.cpp:52142` |
 
@@ -1831,21 +1832,21 @@ that manifest and set the build variables.
 
 | Variable | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `BRILLIANCE_GPU_TARGETS` | The GPU targets a HIP build compiles for (`RAD_GPU_TARGETS`), a semicolon list | the manifest's (`gfx1201;gfx1200`), or `win\build.ps1 -GpuTargets` | gfx names | build | `win/build.ps1:103` |
+| `BRILLIANCE_GPU_TARGETS` | The GPU targets a HIP build compiles for (`RAD_GPU_TARGETS`), a semicolon list | the manifest's (`gfx1201;gfx1200`), or `win\build.ps1 -GpuTargets` | gfx names | build | `win/build.ps1:106` |
 | `BRILLIANCE_FFMPEG_ROOT` | The FFmpeg build the configure links | the manifest's (`.toolchain\ffmpeg`) | folder | build | `win/cmake/RadWindows.cmake:247` |
 | `BRILLIANCE_LIBOMP_DIR` | The folder holding `lib\libomp.lib` and `bin\libomp.dll` | the manifest's | folder | build | `win/cmake/RadWindowsPlugin.cmake:78` |
 | `BRILLIANCE_VCVARS_DONE` | Marks a shell where the pinned MSVC toolset's vcvars already ran | unset | the toolset version | build | `win/env.ps1:30` |
-| `HIP_PATH` | The HIP SDK. `env.ps1` sets it per shell, and `setup.ps1` warns about a machine-wide one | set by `env.ps1` | folder | build | `win/setup.ps1:208` |
+| `HIP_PATH` | The HIP SDK. `env.ps1` sets it per shell, and `setup.ps1` warns about a machine-wide one | set by `env.ps1` | folder | build | `win/setup.ps1:215` |
 | `VCToolsInstallDir` | The MSVC toolset (from vcvars) | set by vcvars | folder | build | `win/env.ps1:37` |
 | `VCToolsVersion` | The MSVC toolset version (from vcvars) | set by vcvars | version | build | `win/env.ps1:37` |
-| `VCToolsRedistDir` | Where `package.ps1` takes the VC++ runtime DLLs (from vcvars) | set by vcvars | folder | build | `win/package.ps1:268` |
+| `VCToolsRedistDir` | Where `package.ps1 -DeveloperInputs` discovers local VC++ runtime DLLs. Release packaging uses the pinned toolset and DLL hashes. | set by vcvars | folder | build | `win/package.ps1:296` |
 | `VCINSTALLDIR` | Visual Studio's VC folder, where the plugin build looks for libomp (from vcvars) | set by vcvars | folder | build | `win/cmake/RadWindowsPlugin.cmake:80` |
 | `VSINSTALLDIR` | Visual Studio's folder (from vcvars) | set by vcvars | folder | build | `win/cmake/RadWindowsPlugin.cmake:80` |
 | `WindowsSDKVersion` | The Windows SDK version (from vcvars) | set by vcvars | version | build | `win/env.ps1:65` |
 | `ProgramW6432` | The 64-bit Program Files folder — the default install prefix (`Program Files\Brilliance`) | set by Windows | folder | system | `win/cmake/RadWindows.cmake:79` |
-| `ProgramFiles` | Program Files. `-Install` names it when it refuses a program folder others can change, and `build.ps1` finds tools there | set by Windows | folder | system | `win/build.ps1:155` |
+| `ProgramFiles` | Program Files. `-Install` names it when it refuses a program folder others can change, and `build.ps1` finds tools there | set by Windows | folder | system | `win/build.ps1:158` |
 | `PATH` | The search path. `env.ps1` and `build.ps1` put the toolchain first, the launcher the HIP runtime | set by Windows | folders | system | `win/env.ps1:61` |
-| `COMPUTERNAME` | Recorded in the toolchain manifest by `setup.ps1` | set by Windows | name | system | `win/setup.ps1:393` |
+| `COMPUTERNAME` | Recorded in the toolchain manifest by `setup.ps1` | set by Windows | name | system | `win/setup.ps1:400` |
 | `USERPROFILE` | The user's home folder. `validate-rdna4.ps1` replaces it with `<home>` in its report | set by Windows | folder | system | `win/rdna4/validate-rdna4.ps1:133` |
 | `APPDATA` | The roaming data folder. `validate-rdna4.ps1` replaces it with `<appdata>` in its report | set by Windows | folder | system | `win/rdna4/validate-rdna4.ps1:132` |
 | `OneDrive` | The OneDrive folder, when set. `validate-rdna4.ps1` replaces it with `<onedrive>` in its report | set by Windows | folder | system | `win/rdna4/validate-rdna4.ps1:133` |
@@ -1885,7 +1886,7 @@ Leave these values to Windows and the scripts that own them.
 |---|---|---|---|---|---|
 | `SystemRoot` | The Windows folder. The service installer locates system tools here | set by Windows | folder | system | `win/engine/service.py:364` |
 | `ProgramData` | `-Install` keeps a service's YAML, logs and key files under `%ProgramData%\Brilliance` | set by Windows | folder | system | `win/engine/service.py:534` |
-| `TEMP` | `manage.py reload` recognises an older launcher's temporary profile copy here | set by Windows | folder | system | `win/engine/processes.py:351` |
+| `TEMP` | `manage.py reload` recognises an older launcher's temporary profile copy here | set by Windows | folder | system | `win/engine/processes.py:373` |
 | `BRILLIANCE_SERVE_TEST_DEVICES` | For tests, replaces the launcher's card probe with a fixed table, so the tests touch no card | unset | `INDEX:BUS:INTEGRATED,...` \| `none` | developer | `win/engine/cards.py:127` |
 | `BRILLIANCE_SERVE_TEST_INTERACTIVE` | For tests, `1` makes the launcher's drafter check, `-Setup` and the first-run line ask even without a console, reading the answers from the redirected input (and `-Setup` never sets the account's variables) | unset | `1` | developer | `win/engine/settings.py:389` |
 | `BRILLIANCE_SERVE_TEST_NO_START` | For tests, `1` makes a start decide everything (the cards, the drafter answers, the variables), print it as `-WhatIf` does and start nothing | unset | `1` | developer | `win/engine/serve.py:60` |
@@ -1912,28 +1913,28 @@ model options in YAML. The flags below select engine operations.
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `--config` | The YAML file naming every model the process serves | required | path | user | `core/main.cpp:159` |
-| `--check` | Read and validate the file, print what it configures, serve nothing | off | flag | user | `core/main.cpp:155` |
-| `--help`, `-h` | Print the YAML key reference and exit |  | flag | user | `core/main.cpp:141` |
-| `--plan-only` | With `--config`, exits 2 and explains how to put `plan-only: true` in a model entry instead. See the profile planning examples in SUPPORT.md. | off | flag | user | `core/main.cpp:156` |
-| `--machine-report` | Report RAM, DXGI cards and shared memory budgets, process pin limits by card count, job capacity and the suggested layout. Exits without running a GPU workload. | off | flag | user | `core/main.cpp:138` |
-| `--ppc-advise` | Read the plan files from `BRILLIANCE_PLAN_FIGURES` in DIR (`plan-one.rank*.json` and `plan-ppc.rank*.json`), DXGI inventory and YAML. Run `--ppc-advise DIR --config FILE` to compare layouts. The launcher does this for `-Advise`. |  | folder | user | `core/main.cpp:139` |
-| `--ppc-probe` | The process-per-card supervisor's device probe child — print the usable cards as one `ppc-probe ...` line and exit. Not for operators |  | flag | developer | `core/main.cpp:137` |
-| `--ppc-plan` | `--ppc-plan --config FILE` — the child in which `process-per-card: auto` plans the file's models in one process, with no weight loaded. Not for operators |  | flag | developer | `core/main.cpp:157` |
-| `--ppc-rank` | A process-per-card job's rank process — the supervisor starts each rank with `--ppc-rank r`. Rank 0 serves, a follower runs the leader's steps. Not for operators |  | rank number | developer | `core/main.cpp:145` |
-| `--json` | With `--machine-report` or `--ppc-advise`, the report as one JSON object | off | flag | user | `core/main.cpp:140` |
-| `--service` | Run as the Windows service of this name (written by `-Install`) |  | service name, no `/` or `\` | operator | `win/os/service_win32.cpp:48` |
-| `--log` | With `--service`, the log file | beside the YAML | path | operator | `win/os/service_win32.cpp:80` |
-| `--env-from-file` | With `--service`, set variable VAR to the one line in FILE before the YAML is read (a key kept out of the registry). Repeatable. | none | `VAR=FILE` | operator | `win/os/service_win32.cpp:82` |
-| `--stop-timeout` | With `--service`, seconds a stop's drain may take before it is reported | 180 | 1-86400 | operator | `win/os/service_win32.cpp:91` |
-| `--send-ctrl-break` | Use `radiance --send-ctrl-break PID` as `manage.py stop` does. The server treats the console signal as SIGTERM and drains. Exit 0 means sent, 1 invalid PID arguments, 2 attach failure, 4 send failure and 5 failure to shield the sender. Put this switch first. |  | process id | operator | `core/main.cpp:801` |
-| `--list-cards` | Run `radiance --list-cards [--out FILE [--for-pid PID]]` with this switch first. Prints `count N` and one `device D <PCI address> <0/1>` line per HIP device. The last field marks integrated graphics. `-Bus` reads this inventory. No queue, allocation or kernel runs on the card. |  | flag | operator | `core/main.cpp:802` |
+| `--config` | The YAML file naming every model the process serves | required | path | user | `core/entry/arguments.cpp:78` |
+| `--check` | Read and validate the file, print what it configures, serve nothing | off | flag | user | `core/entry/arguments.cpp:74` |
+| `--help`, `-h` | Print the YAML key reference and exit |  | flag | user | `core/entry/arguments.cpp:60` |
+| `--plan-only` | With `--config`, exits 2 and explains how to put `plan-only: true` in a model entry instead. See the profile planning examples in SUPPORT.md. | off | flag | user | `core/entry/arguments.cpp:75` |
+| `--machine-report` | Report RAM, DXGI cards and shared memory budgets, process pin limits by card count, job capacity and the suggested layout. Exits without running a GPU workload. | off | flag | user | `core/entry/arguments.cpp:57` |
+| `--ppc-advise` | Read the plan files from `BRILLIANCE_PLAN_FIGURES` in DIR (`plan-one.rank*.json` and `plan-ppc.rank*.json`), DXGI inventory and YAML. Run `--ppc-advise DIR --config FILE` to compare layouts. The launcher does this for `-Advise`. |  | folder | user | `core/entry/arguments.cpp:58` |
+| `--ppc-probe` | The process-per-card supervisor's device probe child — print the usable cards as one `ppc-probe ...` line and exit. Not for operators |  | flag | developer | `core/entry/arguments.cpp:56` |
+| `--ppc-plan` | `--ppc-plan --config FILE` — the child in which `process-per-card: auto` plans the file's models in one process, with no weight loaded. Not for operators |  | flag | developer | `core/entry/arguments.cpp:76` |
+| `--ppc-rank` | A process-per-card job's rank process — the supervisor starts each rank with `--ppc-rank r`. Rank 0 serves, a follower runs the leader's steps. Not for operators |  | rank number | developer | `core/entry/arguments.cpp:64` |
+| `--json` | With `--machine-report` or `--ppc-advise`, the report as one JSON object | off | flag | user | `core/entry/arguments.cpp:59` |
+| `--service` | Run as the Windows service of this name (written by `-Install`) |  | service name, no `/` or `\` | operator | `win/os/service_win32.cpp:50` |
+| `--log` | With `--service`, the log file | beside the YAML | path | operator | `win/os/service_win32.cpp:82` |
+| `--env-from-file` | With `--service`, set variable VAR to the one line in FILE before the YAML is read (a key kept out of the registry). Repeatable. | none | `VAR=FILE` | operator | `win/os/service_win32.cpp:84` |
+| `--stop-timeout` | With `--service`, seconds a stop's drain may take before it is reported | 180 | 1-86400 | operator | `win/os/service_win32.cpp:93` |
+| `--send-ctrl-break` | Use `radiance --send-ctrl-break PID` as `manage.py stop` does. The server treats the console signal as SIGTERM and drains. Exit 0 means sent, 1 invalid PID arguments, 2 attach failure, 4 send failure and 5 failure to shield the sender. Put this switch first. |  | process id | operator | `core/entry/windows_host.cpp:79` |
+| `--list-cards` | Run `radiance --list-cards [--out FILE [--for-pid PID]]` with this switch first. Prints `count N` and one `device D <PCI address> <0/1>` line per HIP device. The last field marks integrated graphics. `-Bus` reads this inventory. No queue, allocation or kernel runs on the card. |  | flag | operator | `core/entry/windows_host.cpp:80` |
 | `--out` | With `--list-cards`, direct output to FILE through FILE.part. |  | path | internal | `win/device/list_cards.cpp:65` |
 | `--for-pid` | With `--list-cards --out`, discard an answer if process PID has already exited. |  | process id | internal | `win/device/list_cards.cpp:67` |
-| `--service-config` | `radiance --service-config NAME SETTING VALUE...` — one of the service settings sc.exe cannot make, on an installed service (what `-Install` runs. An elevated shell). Exit 0 made, 1 the SCM refused it (the error printed), 2 a command line it does not take. The command line's first word |  | service name | operator | `core/main.cpp:803` |
-| `--failure-actions` | With `--service-config`, `RESET_SECONDS ACTIONS`, the recovery actions in failure order, ACTIONS a comma-separated list of `restart/MS` and `none/MS` (end with `none/0` — the SCM repeats the last action) |  | seconds, actions | operator | `win/os/service_win32.cpp:145` |
-| `--failure-actions-flag` | With `--service-config`, `1` counts a non-zero exit nobody asked for as a failure (FAILURE_ACTIONS_ON_NONCRASH_FAILURES), `0` only a crash |  | 0, 1 | operator | `win/os/service_win32.cpp:177` |
-| `--preshutdown-ms` | With `--service-config`, how long the SCM waits at shutdown (PRESHUTDOWN) for the drain |  | milliseconds | operator | `win/os/service_win32.cpp:184` |
+| `--service-config` | `radiance --service-config NAME SETTING VALUE...` — one of the service settings sc.exe cannot make, on an installed service (what `-Install` runs. An elevated shell). Exit 0 made, 1 the SCM refused it (the error printed), 2 a command line it does not take. The command line's first word |  | service name | operator | `core/entry/windows_host.cpp:81` |
+| `--failure-actions` | With `--service-config`, `RESET_SECONDS ACTIONS`, the recovery actions in failure order, ACTIONS a comma-separated list of `restart/MS` and `none/MS` (end with `none/0` — the SCM repeats the last action) |  | seconds, actions | operator | `win/os/service_win32.cpp:147` |
+| `--failure-actions-flag` | With `--service-config`, `1` counts a non-zero exit nobody asked for as a failure (FAILURE_ACTIONS_ON_NONCRASH_FAILURES), `0` only a crash |  | 0, 1 | operator | `win/os/service_win32.cpp:173` |
+| `--preshutdown-ms` | With `--service-config`, how long the SCM waits at shutdown (PRESHUTDOWN) for the drain |  | milliseconds | operator | `win/os/service_win32.cpp:180` |
 
 ### `rad-convert.exe` checkpoint in, `.rad` out
 
@@ -2066,9 +2067,9 @@ toolchain under `.toolchain\`. You can rerun it.
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `-CheckOnly` | Report only — download, install and change nothing | off | switch | developer | `win/setup.ps1:48` |
-| `-Force` | re-extract and recreate everything under `.toolchain\` (matching downloads are kept) | off | switch | developer | `win/setup.ps1:49` |
-| `-GpuTarget` | Install one pinned ROCm device wheel per selected target. Choose RDNA4 (`gfx1201` for R9700 or RX 9070, `gfx1200` for RX 9060) or use a separate checkout for experimental RDNA3 source builds (`gfx1100` for RX 7900, `gfx1101` for RX 7800 XT). Setup remembers the selection. The ZIP requires both RDNA4 targets. | the previous targets or `gfx1201,gfx1200` on a fresh setup | one or both targets from one family | developer | `win/setup.ps1:50` |
+| `-CheckOnly` | Report only — download, install and change nothing | off | switch | developer | `win/setup.ps1:50` |
+| `-Force` | re-extract and recreate everything under `.toolchain\` (matching downloads are kept) | off | switch | developer | `win/setup.ps1:51` |
+| `-GpuTarget` | Install one pinned ROCm device wheel per selected target. Choose RDNA4 (`gfx1201` for R9700 or RX 9070, `gfx1200` for RX 9060) or use a separate checkout for experimental RDNA3 source builds (`gfx1100` for RX 7900, `gfx1101` for RX 7800 XT or 7700 XT, `gfx1102` for RX 7600 or 7600 XT). Setup remembers the selection. The ZIP requires both RDNA4 targets. | the previous targets or `gfx1201,gfx1200` on a fresh setup | one or more concrete targets from one family | developer | `win/setup.ps1:52` |
 
 ### `win\build.ps1` configure and build (source checkout)
 
@@ -2079,17 +2080,17 @@ the chosen targets.
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `-Flavor` | `host` (no GPU — the host backend, tools and host tests) or `hip` (the GPU build) | host | `host` \| `hip` | developer | `win/build.ps1:52` |
-| `-Test` | Run ctest afterwards | off | switch | developer | `win/build.ps1:53` |
-| `-Jobs` | Parallel jobs for the build and the tests | the logical processor count | whole number | developer | `win/build.ps1:54` |
-| `-Reconfigure` | Delete the CMake cache first | off | switch | developer | `win/build.ps1:55` |
-| `-Target` | Build only these targets | all | target names | developer | `win/build.ps1:56` |
-| `-KeepGoing` | Keep building past failures (`ninja -k 0`) | off | switch | developer | `win/build.ps1:57` |
-| `-GpuTargets` | Override the toolchain's HIP targets. Examples include `gfx1201` for a single RDNA4 chip, `gfx1100` for RX 7900 or `gfx1101` for RX 7800 XT. Keep RDNA3 and RDNA4 builds separate. `win\package.ps1` rejects single-chip trees. | the toolchain's targets | gfx names, comma or semicolon separated | developer | `win/build.ps1:58` |
-| `-Provider` | Build just one native component and its prerequisites | unset | `engine` \| `ktq` | developer | `win/build.ps1:59` |
-| `-StageDir` | Install the selected provider under a new or empty prefix for inspection | unset | directory with `-Provider` | developer | `win/build.ps1:60` |
-| `-CompilerCache` | Select the C/C++ cache policy. See `win/BUILD.md` in the source checkout for setup and fallback. | `default` | `default` \| `off` \| `ccache` | developer | `win/build.ps1:61` |
-| `-CacheRoot` | Project-local directory containing the pinned ccache executable and its bounded store | the project's compiler cache directory | directory | developer | `win/build.ps1:62` |
+| `-Flavor` | `host` (no GPU — the host backend, tools and host tests) or `hip` (the GPU build) | host | `host` \| `hip` | developer | `win/build.ps1:55` |
+| `-Test` | Run ctest afterwards | off | switch | developer | `win/build.ps1:56` |
+| `-Jobs` | Parallel jobs for the build and the tests | the logical processor count | whole number | developer | `win/build.ps1:57` |
+| `-Reconfigure` | Delete the CMake cache first | off | switch | developer | `win/build.ps1:58` |
+| `-Target` | Build only these targets | all | target names | developer | `win/build.ps1:59` |
+| `-KeepGoing` | Keep building past failures (`ninja -k 0`) | off | switch | developer | `win/build.ps1:60` |
+| `-GpuTargets` | Override the toolchain's HIP targets. Examples include `gfx1201` for a single RDNA4 chip, `gfx1100` for RX 7900, `gfx1101` for RX 7800 XT or 7700 XT, and `gfx1102` for RX 7600 or 7600 XT. Use `gfx11-generic` for the experimental discrete RDNA3 baseline after setup with a concrete RDNA3 wheel. Keep RDNA3 and RDNA4 builds separate. `win\package.ps1` rejects single-chip trees. | the toolchain's targets | gfx names, comma or semicolon separated | developer | `win/build.ps1:61` |
+| `-Provider` | Build just one native component and its prerequisites | unset | `engine` \| `ktq` | developer | `win/build.ps1:62` |
+| `-StageDir` | Install the selected provider under a new or empty prefix for inspection | unset | directory with `-Provider` | developer | `win/build.ps1:63` |
+| `-CompilerCache` | Select the C/C++ cache policy. See `win/BUILD.md` in the source checkout for setup and fallback. | `default` | `default` \| `off` \| `ccache` | developer | `win/build.ps1:64` |
+| `-CacheRoot` | Project-local directory containing the pinned ccache executable and its bounded store | the project's compiler cache directory | directory | developer | `win/build.ps1:65` |
 
 ### `win\package.ps1` zip a built tree (source checkout)
 
@@ -2106,16 +2107,17 @@ still work.
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `-Edition` | Windows package selection. Both builds Full and Server from the same engine and checks shared files. | `Full` | `Full`, `Server`, `Both` | developer | `win/package.ps1:98` |
-| `-RuntimeBuildDir` | Build directory for the required CPU-only Brilliance Runtime supervisor | `build-win\brt-package-host` | folder | developer | `win/package.ps1:100` |
-| `-BuildDir` | The built tree | `build-win\hip` | folder | developer | `win/package.ps1:99` |
-| `-Out` | Where the zip goes | `dist\` | folder | developer | `win/package.ps1:101` |
-| `-ComponentRoot` | Also write separate file trees for each component under a new folder per edition | disabled | folder | developer | `win/package.ps1:102` |
-| `-WebView2Sdk` | Extracted WebView2 SDK used for the desktop host and loader | `.toolchain/webview2` | folder | developer | `win/package.ps1:103` |
-| `-UpiExe` | Pinned Windows x64 µPi executable | `.toolchain/upi/upi.exe` | path | developer | `win/package.ps1:104` |
-| `-UpiLicense` | The pinned µPi license text | `LICENSE.txt` beside µPi | path | developer | `win/package.ps1:105` |
-| `-BetterBenchDir` | Local checkout with the pinned BetterBench source and its NumPy install | `BetterBench` beside the Brilliance checkout | folder | developer | `win/package.ps1:106` |
-| `-ZipCompression` | ZIP compression for local package checks. Fast uses deflate level 1. Store leaves files uncompressed. | `Default` (Windows tar default) | `Default`, `Fast`, `Store` | developer | `win/package.ps1:107` |
+| `-Edition` | Windows package selection. Both builds Full and Server from the same engine and checks shared files. | `Full` | `Full`, `Server`, `Both` | developer | `win/package.ps1:102` |
+| `-RuntimeBuildDir` | Build directory for the required CPU-only Brilliance Runtime supervisor | `build-win\brt-package-host` | folder | developer | `win/package.ps1:104` |
+| `-BuildDir` | The built tree | `build-win\hip` | folder | developer | `win/package.ps1:103` |
+| `-Out` | Where the zip goes | `dist\` | folder | developer | `win/package.ps1:105` |
+| `-ComponentRoot` | Also write separate file trees for each component under a new folder per edition | disabled | folder | developer | `win/package.ps1:106` |
+| `-DeveloperInputs` | Use local CRT discovery and an unverified Desktop SDK for development. Release gates refuse these packages. | disabled | switch | developer | `win/package.ps1:107` |
+| `-WebView2Sdk` | Extracted WebView2 SDK used for the desktop host and loader | `.toolchain/webview2` | folder | developer | `win/package.ps1:108` |
+| `-UpiExe` | Pinned Windows x64 µPi executable | `.toolchain/upi/upi.exe` | path | developer | `win/package.ps1:109` |
+| `-UpiLicense` | The pinned µPi license text | `LICENSE.txt` beside µPi | path | developer | `win/package.ps1:110` |
+| `-BetterBenchDir` | Local checkout with the pinned BetterBench source and its NumPy install | `BetterBench` beside the Brilliance checkout | folder | developer | `win/package.ps1:111` |
+| `-ZipCompression` | ZIP compression for local package checks. Fast uses deflate level 1. Store leaves files uncompressed. | `Default` (Windows tar default) | `Default`, `Fast`, `Store` | developer | `win/package.ps1:112` |
 
 ## Keeping this page right
 

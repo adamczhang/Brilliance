@@ -7,7 +7,7 @@
 Reads files only: it runs nothing from the package, uses no GPU and no network. Standard library
 only; lowers its own priority to below normal on Windows. Errors exit 1, warnings exit 0.
 
-  1. licences: every DLL in bin/ has a row in THIRD-PARTY.md's "The DLLs" table; every text that
+  1. licences: every third-party DLL in bin/ has a row in THIRD-PARTY.md's "The DLLs" table; every text that
      index names is in share/doc/radiance/third_party; every text there is named by the index or
      installed by an upstream rule (CMakeLists.txt, win/cmake/RadWindows.cmake); FFmpeg's text is
      the LGPL-2.1, and no excluded encoder's licence ships; the models' licence texts in
@@ -79,8 +79,8 @@ BUILD_LICENCES = {COMGR_LICENCE, FFMPEG_LICENCE}
 FULL_ONLY_LICENCES = {"WebView2.LICENSE.txt", "WebView2.NOTICE.txt", "betterbench.LICENSE", "numpy.LICENSE.txt"}
 VERIFIED_MODELS = "libexec/brilliance/verified-models.json"
 # New ZIPs only. The updater must still recognize these files in older installations.
-ZIP_DEV_FILE = re.compile(r"(^|/)rad-(kbench|yaml|schemas)(\.(exe|pdb|map))?$|\.rkb$", re.I)
-FULL_TOOLS = ("bin/rad-info.exe", "bin/rad-convert.exe", "bin/rad-sidecar.exe", "bin/rad-drafter.exe",
+ZIP_DEV_FILE = re.compile(r"(^|/)rad-(drafter|kbench|yaml|schemas)(\.(exe|pdb|map))?$|\.rkb$", re.I)
+FULL_TOOLS = ("bin/rad-info.exe", "bin/rad-convert.exe", "bin/rad-sidecar.exe",
               "bin/rad-tokcheck.exe", "bin/rad-export", "bin/rad-export.cmd")
 UPI_VERSION = "0.5.15"
 UPI_EXE = "tools/upi/upi.exe"
@@ -198,6 +198,9 @@ def check_runtime_index(index_text, dlls, available, rep, *, hip, server=False):
     if not pats:
         rep.err("licences", "THIRD-PARTY.md has no DLL rows")
     for d in dlls:
+        if "bin/" + d in RANK_POLICY.RANK_DLLS and not desktop_only():
+            # First-party engine code compiled from this checkout, covered by the rank inventory.
+            continue
         if not any(fnmatch.fnmatch(d.lower(), p.lower()) for p in pats):
             rep.err("licences", "bin/%s has no row in THIRD-PARTY.md's DLL table" % d)
     if not desktop_only():
@@ -333,6 +336,80 @@ def check_docs(pkg, root, rep):
     rep.ok("docs", "%d release documents, as docs_check.py lists them" % len(shipped))
 
 
+# Built-in profiles are portable: paths use brl://hf/owner/repo/file URIs or
+# paths relative to profiles/. A drive, share or local root is machine-specific.
+PROFILE_ABS_PATH = re.compile(
+    r"(?<![\w])[A-Za-z]:[\\/]"           # D:/... or C:\...
+    r"|\\\\"                            # \\server\share or \\?\...
+    r"|(?<![\w:])//(?=[\w.?])"           # //server/share, not brl:// or https://
+    r"|(?:^|(?<=[\s\"'(=]))/[^\s\"']"    # /models/..., /home/...
+    r"|\bfile://", re.I)
+PROFILE_YAML_COMMENT = re.compile(r"(?:^|\s)#.*$")
+
+
+def builtin_config(path):
+    path = path.lower()
+    return (path.startswith(("profiles/", "libexec/brilliance/", "libexec/", "components/", "share/"))
+            or path == "manifest.json") and path.endswith(
+                (".json", ".yaml", ".yml"))
+
+
+def profile_absolute_paths(text, yaml=False):
+    """Return machine-specific path snippets in a built-in YAML or expert JSON profile."""
+    found = []
+    if yaml:
+        for line_no, line in enumerate(text.splitlines(), 1):
+            raw = PROFILE_YAML_COMMENT.sub("", line)
+            # Look through YAML double-quoted hex escapes without normalizing paths.
+            decoded = re.sub(r"\\(?:x([0-9a-f]{2})|u([0-9a-f]{4})|U([0-9a-f]{8}))",
+                             lambda m: chr(int(m[1] or m[2] or m[3], 16)), raw, flags=re.I)
+            match = PROFILE_ABS_PATH.search(decoded.replace("\\/", "/"))
+            if match:
+                found.append("line %d: %s" % (line_no, match.group(0)))
+    else:
+        def walk(obj, field=""):
+            if isinstance(obj, dict):
+                for key, value in obj.items():
+                    walk(value, field + "/" + str(key))
+            elif isinstance(obj, list):
+                for value in obj:
+                    walk(value, field)
+            elif isinstance(obj, str):
+                # Architecture metadata describes HTTP routes in prose. A scalar
+                # starting with a slash is still a path, including in a model field.
+                prose = re.sub(r"(?<=[a-zA-Z] )/v1/[a-zA-Z0-9_/-]+", "endpoint", obj)
+                match = PROFILE_ABS_PATH.search(prose)
+                if match:
+                    found.append("%s: %s" % (field or "value", match.group(0)))
+        walk(json.loads(text))
+    return found
+
+
+def check_profile_paths(pkg, rep):
+    """Block machine-specific absolute paths in staged built-in YAML and expert JSON profiles."""
+    profiles = os.path.join(pkg, "profiles")
+    if not os.path.isdir(profiles):
+        return
+    for folder, dirs, names in os.walk(profiles):
+        dirs[:] = [d for d in sorted(dirs) if d.lower() != "red"]  # package.ps1 excludes profiles/red
+        for name in sorted(names):
+            ext = os.path.splitext(name)[1].lower()
+            if ext not in (".yaml", ".yml", ".json"):
+                continue
+            path = os.path.join(folder, name)
+            rel = os.path.relpath(path, pkg).replace("\\", "/")
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    text = handle.read()
+                found = profile_absolute_paths(text, yaml=ext != ".json")
+            except (OSError, UnicodeError, ValueError) as exc:
+                rep.err("profile paths", "%s cannot be checked: %s" % (rel, exc))
+                continue
+            if found:
+                rep.err("profile paths", "%s has machine-specific absolute path (%s); "
+                        "use brl://hf/owner/repo/file or a relative path" % (rel, "; ".join(found[:3])))
+
+
 def vendor_native(rel):
     if rel.startswith("runtime/python/") or rel in {
         "tools/goose/goose-acp.exe", "tools/goose/msvcp140.dll",
@@ -432,6 +509,9 @@ def _load_source_helper(path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+RANK_POLICY = _load_source_helper(WINDOWS / "engine/components.py")
 
 
 def check_components(pkg, m, rep):
@@ -581,13 +661,16 @@ def check_manifest(pkg, rep):
             if not files.get(rel):
                 rep.err("manifest", "missing Full tool " + rel)
     runtime = {k for k in files if k.startswith("runtime/brt/")}
-    if m.get("package") == gpu_name or runtime or "brilliance_runtime" in m:
-        host, rank = "runtime/brt/radiance.exe", "bin/radiance.exe"
-        expected = {"schema": 2, "supervisor": host, "rank": rank, "device": "brt-hip",
-                    "mode": "integrated", "source_commit": m.get("source_commit")}
-        if m.get("brilliance_runtime") != expected or not files.get(host) or not files.get(rank) or (
-                files[host] == files[rank]):
-            rep.err("runtime", "missing or mismatched Brilliance Runtime host, rank or identity")
+    gpu = m.get("package") == gpu_name
+    current = "verified_inputs" in m or "developer_inputs" in m
+    private = any(RANK_POLICY.RANK_FILE.search(p) for p in files)
+    if gpu or runtime or "brilliance_runtime" in m or current or private:
+        try:
+            RANK_POLICY.rank_images(m, current=current, gpu=gpu or bool(runtime))
+        except ValueError as exc:
+            rep.err("runtime", f"missing or mismatched Brilliance Runtime: {exc}")
+    if gpu or runtime or "brilliance_runtime" in m:
+        host = "runtime/brt/radiance.exe"
         launch = ["libexec/brilliance/native-local.yaml"]
         if "edition" in m:
             launch.append("engine/model_plugins.py")
@@ -601,7 +684,7 @@ def check_manifest(pkg, rep):
             if not path.startswith("bin/") or not path.lower().endswith(".dll"):
                 continue
             name = path[4:]
-            if name.lower() == "webview2loader.dll" or name.lower() in HIP_DLLS:
+            if path in RANK_POLICY.RANK_DLLS or name.lower() == "webview2loader.dll" or name.lower() in HIP_DLLS:
                 continue
             peer = "runtime/brt/" + name
             required.add(peer)
@@ -753,6 +836,9 @@ def check_desktop(pkg, rep):
         # The engine-free stage has no receipt. Hash its vendor files directly.
         files = {rel: sha256(full) if rel in (UPI_EXE, UPI_LICENSE) else None for rel, full in walk(pkg)}
         check_upi(files, rep)
+        for rel in files:
+            if RANK_POLICY.RANK_FILE.search(rel):
+                rep.err("Desktop", rel + " belongs to the rank, not a Desktop-only stage")
         for engine_only in ("runtime/brt", "bin/brl-stacks.exe", "Brilliance Server.cmd", VERIFIED_MODELS, "serve.ps1", "bin/radiance.exe", "libexec/brilliance/update.ps1",
                             "runtime/python/Lib/site-packages/betterbench", "runtime/python/Lib/site-packages/numpy",
                             "bin/rad-info.exe", "bin/rad-convert.exe"):
@@ -991,6 +1077,7 @@ def main():
     check_model_licences(pkg, root, rep)
     check_encoders(pkg, rep)
     check_docs(pkg, root, rep)
+    check_profile_paths(pkg, rep)
     check_internal(pkg, rep)
     if not desktop_only():
         check_server(pkg, rep)

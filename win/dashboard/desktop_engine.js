@@ -37,6 +37,12 @@ function setFeedback(text, kind = "") {
   feedbackKind = kind;
 }
 
+function showPendingSelection() {
+  if (savedSelection === startupSelection) setFeedback("");
+  else if (savedSelection) setFeedback(SAVED_FEEDBACK, "saved");
+  else setFeedback(CLEARED_FEEDBACK, "cleared");
+}
+
 function setInput(value) {
   if (!input) return;
   input.value = value;
@@ -110,10 +116,10 @@ function build() {
   });
   clearButton?.addEventListener("click", () => void save("", { clearing: true }));
 
-  // Stale selection feedback must not survive reopening Settings.
+  // Discard abandoned edits and errors, but keep a pending restart visible.
   const resetSettingsFeedback = () => {
     if (busy) return;
-    setFeedback("", "");
+    showPendingSelection();
     setInput(savedSelection);
     const status = document.getElementById("settings-status");
     if (status) {
@@ -175,10 +181,10 @@ async function save(root, { clearing = false } = {}) {
     const confirmed = result && Object.prototype.hasOwnProperty.call(result, "selection")
       ? (typeof result.selection === "string" ? result.selection : "")
       : cleaned;
+    if (result?.engine) update(result.engine, { syncSelection: false });
     savedSelection = confirmed;
     setInput(confirmed);
-    setFeedback(clearing || !confirmed ? CLEARED_FEEDBACK : SAVED_FEEDBACK);
-    if (result?.engine) update(result.engine, { syncSelection: false });
+    showPendingSelection();
   } catch (error) {
     setFeedback(error?.message || "Could not save the engine selection.", "error");
   } finally {

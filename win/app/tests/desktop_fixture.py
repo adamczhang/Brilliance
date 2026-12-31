@@ -20,9 +20,26 @@ def main():
     assert Path(sys.executable).is_file() and received.upi.is_file()
     assert received.upi == Path(__file__).resolve().parents[1] / "tools/upi/upi.exe"
 
+    if os.environ.get("BRILLIANCE_D4_FIXTURE_HOLD_STARTUP") == "1":
+        # Remain before READY until the native window closes. No browser or listener.
+        if not sys.stdin.readline(72).startswith("AUTH "):
+            raise RuntimeError("Missing fixture handshake")
+        assert os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") == (
+            "--disable-gpu --disable-gpu-compositing --force-renderer-accessibility")
+        assert "WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER" not in os.environ
+        assert "WEBVIEW2_WAIT_FOR_SCRIPT_DEBUGGER" not in os.environ
+        if sys.stdin.readline() != "QUIT\n":
+            raise RuntimeError("Expected cooperative shutdown during startup")
+        return
+
     from d1_dashboard import Dashboard, Server
 
     with Server(0, None) as server:
+        import re
+        line = sys.stdin.readline(72)
+        if not re.fullmatch(r"AUTH [0-9a-f]{64}\n", line):
+            raise RuntimeError("Missing fixture handshake")
+        server.api_token = line[5:-1]
         received.port = server.server_port
         received.model_dir = []
         received.engine_port = 18338

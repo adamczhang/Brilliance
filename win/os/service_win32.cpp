@@ -11,6 +11,8 @@
 #include "os/service.h"
 #include "os/os.h"
 
+#include "../../core/modules/service.h"
+
 #include <windows.h>
 #include <fcntl.h>
 #include <io.h>
@@ -154,26 +156,20 @@ bool parse_config(int argc, char** argv, ConfigArgs* a, std::string* why) {
             *why = "--failure-actions: the reset period is whole seconds, not '" + v + "'";
             return false;
         }
-        const std::string list = argv[5];
-        size_t at = 0;
-        while (at <= list.size()) {
-            const size_t comma = std::min(list.find(',', at), list.size());
-            const std::string item = list.substr(at, comma - at);
-            const size_t slash = item.find('/');
-            const std::string kind = item.substr(0, slash);
-            uint32_t ms = 0;
-            if (slash == std::string::npos || (kind != "restart" && kind != "none") ||
-                !parse_u32(item.substr(slash + 1), 0xFFFFFFFFu, &ms)) {
-                *why = "--failure-actions: an action is restart/MS or none/MS, not '" + item + "'";
-                return false;
-            }
-            a->actions.emplace_back(kind == "restart" ? 1u : 0u, ms);
-            at = comma + 1;
+        brl_service_action actions[BRL_SERVICE_MAX_ACTIONS];
+        const char* bad = nullptr;
+        const int count = brl_service_actions_v1(argv[5], actions, &bad);
+        if (!count) {
+            const std::string item(bad, std::strcspn(bad, ","));
+            *why = "--failure-actions: an action is restart/MS or none/MS, not '" + item + "'";
+            return false;
         }
-        if (a->actions.size() > 8) {
+        if (count < 0) {
             *why = "--failure-actions: at most 8 actions";
             return false;
         }
+        for (int i = 0; i < count; ++i)
+            a->actions.emplace_back(actions[i].restart, actions[i].delay_ms);
     } else if (s == "--failure-actions-flag") {
         a->kind = ConfigArgs::Kind::NonCrashFlag;
         if (v != "0" && v != "1") {
@@ -239,14 +235,6 @@ void rotate_log(const std::string& path) {
 
 /* ------------------------------------------------------------------------- the state */
 namespace {
-const char* control_name(uint32_t c) {
-    switch (c) {
-        case kControlStop: return "STOP";
-        case kControlShutdown: return "SHUTDOWN";
-        case kControlPreshutdown: return "PRESHUTDOWN";
-        default: return "?";
-    }
-}
 std::string seconds(int64_t ms) { return std::to_string((ms + 500) / 1000) + " s"; }
 }   // namespace
 
@@ -256,9 +244,9 @@ Control::Control(Hooks hooks, int64_t stop_timeout_ms, long pid)
 void Control::report_locked(uint32_t state, uint32_t wait_hint_ms) {
     if (st_.state == kStopped) return;   // nothing after STOPPED: the process may be ended any time
     st_.state = state;
-    st_.accepted = state == kRunning ? (kAcceptStop | kAcceptPreshutdown | kAcceptShutdown) : 0;
     st_.wait_hint_ms = wait_hint_ms;
-    st_.checkpoint = (state == kStartPending || state == kStopPending) ? next_checkpoint_++ : 0;
+    brl_service_status_v1(state, stop_asked_, st_.specific, &next_checkpoint_, &st_.accepted,
+                          &st_.checkpoint, &st_.exit_code);
     if (h_.report) h_.report(st_);
 }
 
@@ -274,9 +262,9 @@ void Control::running() {
 }
 
 uint32_t Control::control(uint32_t code) {
-    if (code == kControlInterrogate) return kNoError;
-    if (code != kControlStop && code != kControlShutdown && code != kControlPreshutdown)
-        return kErrorCallNotImplemented;
+    const char* stop_name = nullptr;
+    const uint32_t result = brl_service_control_v1(code, &stop_name);
+    if (!stop_name) return result;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (stop_asked_ || st_.state == kStopped) return kNoError;   // one drain, however asked
@@ -284,7 +272,7 @@ uint32_t Control::control(uint32_t code) {
         report_locked(kStopPending, (uint32_t)kWaitHintMs);
     }
     if (h_.log)
-        h_.log(std::string(control_name(code)) + ": draining -- the engine finishes the step in flight, "
+        h_.log(std::string(stop_name) + ": draining -- the engine finishes the step in flight, "
                "ends its requests and releases the cards");
     const bool now = h_.terminate && h_.terminate(SIGTERM);
     if (!now && h_.log)
@@ -329,15 +317,12 @@ void Control::stopped(int engine_rc) {
     std::string line;
     st_.specific = (uint32_t)engine_rc;
     if (engine_rc == 0) {
-        st_.exit_code = kNoError;
         line = stop_asked_ ? "stopped"
                            : "the engine returned 0 (in a console, Ctrl-C or Ctrl-Break stops it directly); stopped";
     } else if (stop_asked_) {
-        st_.exit_code = kNoError;
         line = "ended with status " + std::to_string(engine_rc) +
                " after a requested stop; reported as stopped, so the recovery actions do not restart it";
     } else {
-        st_.exit_code = kErrorServiceSpecific;
         line = "ended with status " + std::to_string(engine_rc) +
                " without a stop being asked: reported as a failure (service-specific error " +
                std::to_string(engine_rc) + "), which the recovery actions answer";
@@ -591,46 +576,21 @@ int service_config_main(int argc, char** argv) {
         std::fprintf(stderr, "radiance --service-config: %s\n", why.c_str());
         return 2;
     }
-    auto refused = [&](const char* call) {
-        const DWORD err = GetLastError();
-        std::fprintf(stderr, "radiance --service-config %s: %s: %s (error %lu)\n", a.name.c_str(), call,
-                     win32_message(err).c_str(), err);
-        return 1;
-    };
-    // Connect only; the service itself is opened for changing its configuration and, since a
-    // restart action needs it, for starting it.
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return refused("OpenSCManager");
-    SC_HANDLE svc = OpenServiceW(scm, widen(a.name).c_str(), SERVICE_CHANGE_CONFIG | SERVICE_START);
-    if (!svc) {
-        const int rc = refused("OpenService");
-        CloseServiceHandle(scm);
-        return rc;
-    }
-    BOOL ok = FALSE;
-    const char* call = "ChangeServiceConfig2";
-    if (a.kind == service::ConfigArgs::Kind::FailureActions) {
-        std::vector<SC_ACTION> acts;
-        for (const auto& [type, ms] : a.actions)
-            acts.push_back(SC_ACTION{type == 1 ? SC_ACTION_RESTART : SC_ACTION_NONE, ms});
-        SERVICE_FAILURE_ACTIONSW fa{};
-        fa.dwResetPeriod = a.reset_s;
-        fa.cActions = (DWORD)acts.size();
-        fa.lpsaActions = acts.data();
-        ok = ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
-    } else if (a.kind == service::ConfigArgs::Kind::NonCrashFlag) {
-        SERVICE_FAILURE_ACTIONS_FLAG f{};
-        f.fFailureActionsOnNonCrashFailures = a.value ? TRUE : FALSE;
-        ok = ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &f);
-    } else {
-        SERVICE_PRESHUTDOWN_INFO p{};
-        p.dwPreshutdownTimeout = a.value;
-        ok = ChangeServiceConfig2W(svc, SERVICE_CONFIG_PRESHUTDOWN_INFO, &p);
-    }
-    const int rc = ok ? 0 : refused(call);
-    CloseServiceHandle(svc);
-    CloseServiceHandle(scm);
-    return rc;
+    // The parser enforces the limit and accepts only these three SCM settings.
+    using Kind = service::ConfigArgs::Kind;
+    static_assert(static_cast<uint32_t>(Kind::FailureActions) == BRL_SERVICE_FAILURE_ACTIONS &&
+                  static_cast<uint32_t>(Kind::NonCrashFlag) == BRL_SERVICE_NON_CRASH_FLAG &&
+                  static_cast<uint32_t>(Kind::Preshutdown) == BRL_SERVICE_PRESHUTDOWN);
+    brl_service_action actions[BRL_SERVICE_MAX_ACTIONS];
+    for (size_t i = 0; i < a.actions.size(); ++i)
+        actions[i] = {a.actions[i].first, a.actions[i].second};
+    const char* call = nullptr;
+    const DWORD err = brl_service_configure_v1(widen(a.name).c_str(), static_cast<uint32_t>(a.kind),
+        a.kind == Kind::FailureActions ? a.reset_s : a.value, actions, (uint32_t)a.actions.size(), &call);
+    if (!err) return 0;
+    std::fprintf(stderr, "radiance --service-config %s: %s: %s (error %lu)\n", a.name.c_str(), call,
+                 win32_message(err).c_str(), err);
+    return 1;
 }
 
 int service_main(int argc, char** argv, int (*run_engine)(int, char**)) {

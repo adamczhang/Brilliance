@@ -20,6 +20,8 @@ USER.EnumWindows.argtypes = (WINDOW_CALLBACK, wintypes.LPARAM)
 USER.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
 USER.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
 USER.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+USER.IsWindowVisible.argtypes = (wintypes.HWND,)
+USER.IsIconic.argtypes = (wintypes.HWND,)
 USER.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 KERNEL.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
 KERNEL.OpenProcess.restype = wintypes.HANDLE
@@ -124,6 +126,41 @@ def test_instance(root):
             first.wait(35)
 
 
+def test_early_focus(built, root, version):
+    # Only the private desktop can exercise a visibly restored startup window.
+    if "UAT_LOG_FILE" not in os.environ:
+        print("RESULT early-focus skip requires private_desktop.py", flush=True)
+        return
+    from packaged_desktop import require_private_desktop
+    require_private_desktop()
+    stage(built, root)
+    _winapi.CreateJunction(str(version / "runtime"), str(root / "runtime"))
+    _winapi.CreateJunction(str(version / "tools"), str(root / "tools"))
+    (root / "dashboard").mkdir()
+    shutil.copy2(Path(__file__).with_name("desktop_fixture.py"), root / "dashboard/dashboard.py")
+    env = make_env("uat", root)
+    env.update(BRILLIANCE_D4_FIXTURE_HOLD_STARTUP="1", WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER="fixture",
+               WEBVIEW2_WAIT_FOR_SCRIPT_DEBUGGER="1")
+    env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] += (
+        " --remote-debugging-port=0 --remote-debugging-pipe --force-renderer-accessibility")
+    first = host(root, env)
+    try:
+        wait_for(lambda: marker(root, "WINDOW "), "the starting window")
+        window = find_window(first.pid)
+        check("startup-visible", window and USER.IsWindowVisible(window))
+        check("startup-minimize", USER.PostMessageW(window, 0x0112, 0xF020, 0))  # SC_MINIMIZE
+        wait_for(lambda: USER.IsIconic(window), "minimize during startup")
+        check("startup-relaunch", bootstrap(root, env).wait(10) == 0)
+        wait_for(lambda: marker(root, "FOCUS") and not USER.IsIconic(window), "restore before READY")
+        check("early-focus", USER.IsWindowVisible(window) and trace(root).count("WINDOW ") == 1
+              and not marker(root, "READY ") and first.poll() is None)
+    finally:
+        if first.poll() is None:
+            close_window(first.pid)
+            first.wait(20)
+    check("startup-clean-environment-and-quit", first.returncode == 0 and marker(root, "EXIT ") == "EXIT 0")
+
+
 def test_runtime(built, scratch, without_webview2):
     absent = scratch / "missing"
     stage(built, absent)
@@ -218,6 +255,9 @@ def main():
     stage(built, flat)
     root = scratch / "Brilliance 日本語 é with spaces"
     version = root / "versions/0.4.2"
+    # Match Package::MaxActivePath before the private desktop can block on a modal.
+    if len(str(version.resolve()).encode("utf-16-le")) // 2 > 146:
+        parser.error("The versioned test root exceeds 146 UTF-16 units. Use a shorter --out path.")
     stage(built, version)
     shutil.copy2(built / "Brilliance Desktop.exe", root)
     _winapi.CreateJunction(str(version), str(root / "current"))
@@ -236,6 +276,7 @@ def main():
         print("RESULT d1-native-webview2-navigation skip SDK-free build", flush=True)
     else:
         test_renderer(root, version, options)
+        test_early_focus(built, scratch / "cold", version)
 
 
 if __name__ == "__main__":

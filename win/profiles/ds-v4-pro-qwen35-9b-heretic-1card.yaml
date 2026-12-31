@@ -24,7 +24,7 @@ scheduler:
   load-timeout: 600s
 models:
   ds-v4-pro-qwen35-9b-heretic:
-    model: D:/models/hf/murillojndem/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-rad/ds-v4-pro-qwen35-9b-heretic-iq4r-l-v4.rad
+    model: brl://hf/murillojndem/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-rad/ds-v4-pro-qwen35-9b-heretic-iq4r-l-v4.rad
     tp: 1
     kv-cache-dtype: i6r
     max-num-seqs: 1

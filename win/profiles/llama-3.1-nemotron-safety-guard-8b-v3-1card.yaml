@@ -2,13 +2,13 @@
 # BF16 safety classifier. Send classification prompts to /v1/chat/completions.
 # One request at a time, up to 8,192 tokens.
 # Use a local checkpoint folder containing the weights, configuration and tokenizer.
-#   .\serve.ps1 llama-3.1-nemotron-safety-guard-8b-v3-1card -Bus 3 -Model D:/models/hf/nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3
+#   .\serve.ps1 llama-3.1-nemotron-safety-guard-8b-v3-1card -Bus 3 -Model .\models/nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3
 server:
   host: 127.0.0.1
   port: 8000
 models:
   guard:
-    model: D:/models/hf/nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3
+    model: brl://hf/nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3
     tp: 1
     max-num-seqs: 1
     max-model-len: 8192

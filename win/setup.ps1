@@ -40,8 +40,10 @@
   Re-extract and recreate everything under .toolchain\ (the downloads are kept when they match).
 .PARAMETER GpuTarget
   New installations default to the package pair gfx1201 (R9700 and RX 9070) and
-  gfx1200 (RX 9060). For a separate RDNA3 source build use gfx1100 (RX 7900)
-  or gfx1101 (RX 7800 XT). Repeated setup keeps the last selection.
+  gfx1200 (RX 9060). For a separate RDNA3 source build use gfx1100 (RX 7900),
+  gfx1101 (RX 7800/7700 XT) or gfx1102 (RX 7600/7600 XT/7650 GRE). Repeated setup keeps
+  the last selection. Device wheels are concrete chips only; win\build.ps1
+  -GpuTargets gfx11-generic selects the RDNA3 baseline code object on such a tree.
 #>
 [CmdletBinding()]
 param(
@@ -65,11 +67,11 @@ $Manifest  = Join-Path $Toolchain 'toolchain.json'
 # an array or as one string split on commas or semicolons (powershell -File joins an array into one
 # comma-joined argument).
 $DefaultTargets = @('gfx1201', 'gfx1200')
-$KnownTargets = $DefaultTargets + @('gfx1100', 'gfx1101')
+$KnownTargets = $DefaultTargets + @('gfx1100', 'gfx1101', 'gfx1102')
 function ConvertTo-TargetList([string[]]$Names) {
   $want = @($Names | ForEach-Object { "$_" -split '[,; ]+' } | Where-Object { $_ } | ForEach-Object { $_.Trim().ToLowerInvariant() })
   foreach ($t in $want) { if ($KnownTargets -notcontains $t) { throw "-GpuTarget: '$t' is not one of $($KnownTargets -join ', ')" } }
-  if (($want -match '^gfx110[01]$') -and ($want -match '^gfx12')) {
+  if (($want -match '^gfx11') -and ($want -match '^gfx12')) {
     throw 'Build RDNA3 and RDNA4 in separate checkouts. Choose targets from one family.'
   }
   return @($KnownTargets | Where-Object { $want -contains $_ })
@@ -94,10 +96,12 @@ if (-not $GpuTargets -or $GpuTargets.Count -eq 0) { throw '-GpuTarget names no t
 # ------------------------------------------------------------------------------------------ pins
 $RocmVersion = '10.2.0'
 # One device wheel per target. SHA-256 computed from AMD's Windows wheels, including
-# gfx1200 on 2026-12-10 and gfx1101 on 2026-12-29 (independent check of jazzatar's PR #69).
+# gfx1200 on 2026-12-10, gfx1101 on 2026-12-29 (independent check of jazzatar's PR #69) and
+# gfx1102 on 2026-12-30 (ROCm 10.2.0 from AMD's official index).
 $DeviceSha = @{
   gfx1100 = '3b7e70b6ac994570c3167efd1347501c05fdce81a0c1a52b5befd83a4cab13c7'
   gfx1101 = '4f6d0be252216e5788625591289f2219637a803665e0c15df457ec3a88bd4a85'
+  gfx1102 = 'a48583e408ca559c4c95e4f371a618e8a8a6c62c6750a793072ed175775e2f08'
   gfx1201 = '1a002f3552287c49886f57afc8868db34603cd7189fd3431256dc7c724e57577'
   gfx1200 = '7f1145898c2c7789c96696dcfa7fba2b94326e97fdbfb677ddc6ac6b11c4d3d0'
 }
@@ -190,6 +194,9 @@ Say-Step 'AMD driver'
 function Get-BrillianceSetupChip([string]$Name) {
   if ($Name -match '\bRX\s*7900(?:\s|XT|GRE|$)') { return 'gfx1100' }
   if ($Name -match '\bRX\s*7[78]00\s*XT\b') { return 'gfx1101' }
+  # Match only known desktop variants, including compact names such as RX7650GRE.
+  # Require GRE on the 7650 and reject mobile suffixes and longer model numbers.
+  if ($Name -match '\bRX\s*(?:7600(?:\s*XT)?|7650\s*GRE)\s*$') { return 'gfx1102' }
   if ($Name -match '\bRX\s*9060') { return 'gfx1200' }
   if ($Name -match '\bR9[67]00\b|\bRX\s*9070') { return 'gfx1201' }
 }

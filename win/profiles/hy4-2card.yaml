@@ -53,7 +53,7 @@ scheduler:
   load-timeout: 1200s
 models:
   hy4-flash:
-    model: D:/models/hf/keptn/hy4-flash-iqr-v4/hy4-flash-iqr-v4-u3.rad
+    model: brl://hf/keptn/hy4-flash-iqr-v4/hy4-flash-iqr-v4-u3.rad
     tp: 2
     tp-wire: exact
     p2p: off

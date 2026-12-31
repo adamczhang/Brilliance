@@ -42,8 +42,10 @@ class PackageFilesTests(unittest.TestCase):
         self.assertTrue((WIN / "updater/build.ps1").is_file())
         self.assertIn("'README-desktop.txt'", STAGE)
         self.assertTrue((WIN / "app/README-desktop.txt").is_file())
+        stems = (WIN / "cmake/rank-modules.txt").read_text(encoding="utf-8").splitlines()
+        rank_files = [f"brl_{stem}.{ext}" for stem in ("engine", *stems) for ext in ("dll", "map")]
         for item in ("BetterBenchDir", "stage-betterbench.ps1", "STACKS.md", "VALIDATE-RDNA4.md",
-                     "VALIDATE-GFX1200.md", "brl-stacks.exe", "radiance.map", "resolve-stacks.py"):
+                     "VALIDATE-GFX1200.md", "brl-stacks.exe", "radiance.map", *rank_files, "rank-modules.txt", "resolve-stacks.py"):
             self.assertNotIn(item.lower(), (entry + STAGE).lower())
         self.assertNotRegex(STAGE, r"(?i)Copy-Item[^\n]*Updater\.exe")
         calls = re.findall(r"(?m)^\s*& .*'stage-python\.ps1'.*$", STAGE)

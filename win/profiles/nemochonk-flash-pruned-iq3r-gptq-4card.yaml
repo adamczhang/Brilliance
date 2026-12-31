@@ -14,7 +14,7 @@ scheduler:
   load-timeout: 1200s
 models:
   nemochonk-flash-iq3r:
-    model: D:/models/hf/Pearcenator/NemoChonk-Flash-422B-Pruned-IQ3R-GPTQ-RAD/nemochonk-flash-422b-pruned-iq3r-gptq.rad
+    model: brl://hf/Pearcenator/NemoChonk-Flash-422B-Pruned-IQ3R-GPTQ-RAD/nemochonk-flash-422b-pruned-iq3r-gptq.rad
     tp: 4
     tp-wire: exact
     p2p: off

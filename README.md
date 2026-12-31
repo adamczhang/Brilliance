@@ -1,8 +1,3 @@
-> [!WARNING]
-> **December 30, 2026 — We’ve rolled back Brilliance 3 (v2026.12.30).**
-> We’re sorry for the disruption. Please **[use v2026.12.27](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.27)** for now and wait for the next release before upgrading.
-> If you already installed the December 30 build, see the [rollback announcement](https://github.com/adamczhang/Brilliance/discussions/74).
-
 ![Brilliance](docs/img/banner.png)
 
 <p align="center">
@@ -12,16 +7,36 @@
 
 # Brilliance 3
 
-The instructions below describe the withdrawn Brilliance 3 release. For the previous version, follow the **[December 27 setup guide](https://github.com/adamczhang/Brilliance/blob/v2026.12.27/README.md)**.
+> [!IMPORTANT]
+> **Keep your existing installation while you set up Brilliance 3.**
+> Choose your GPU below before downloading. Use a new, empty folder.
+> You can reuse your models. [Back up settings and custom profiles before updating](#updating).
 
 Run AI models on Windows 11 x64 with AMD Radeon GPUs. Chat in **Desktop**, connect an
 API client, or run a **Server** for other machines on your network. Inference stays on
 your hardware. Download a verified model in the app or open a local `.rad` file.
 
-**[Download Brilliance v2026.12.27 for Windows](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.27)**
+## Choose your Windows download
+
+### RDNA 4 | Radeon AI PRO R9700, RX 9070 and RX 9060 series
+
+**[Download Brilliance Full for Windows](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.31)** ·
+[Download Server only](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.31)
 
 [Choose an edition](#choose-an-edition) · [Install](#installation) · [First chat](#first-chat-in-desktop) ·
 [First API request](#4-start-a-server) · [Get help](#getting-help)
+
+Choose **Full** for Desktop or **Server** for an API host. Both are ready to
+run. RX 9070 and RX 9060 series support is in preview. For CPU use, see the
+[CPU preview](#serving-on-the-cpu).
+
+### RDNA 3 | Radeon RX 7000 desktop cards
+
+[![Download RDNA 3 source ZIP (build required)](docs/img/rdna3-source.svg)](https://github.com/adamczhang/Brilliance/archive/refs/tags/v2026.12.31.zip)
+
+**Build required.** [Find your card and follow the Windows build steps](#rdna-3-on-windows).
+This ZIP contains source code for experimental use with one GPU.
+The Full and Server downloads above only include RDNA 4 GPU kernels.
 
 ## Documentation
 
@@ -36,19 +51,26 @@ your hardware. Download a verified model in the app or open a local `.rad` file.
 
 ## Choose an edition
 
+For RX 7000 GPU acceleration, use the [RDNA 3 source build](#rdna-3-on-windows).
+The editions below cover RDNA 4 and the CPU preview.
+
 | Choose | Download suffix | What you can do |
 |---|---|---|
 | **Full** for this PC | `-win64-full.zip` | Chat in Desktop, measure speed with BetterBench, inspect or convert models and use everything in Server. See **Tools** in the extracted `README.txt`. |
 | **Server** for an API host | `-win64-server.zip` | Run the same models, open the Fleet web dashboard, manage downloads, collect reports and run a Windows service. |
 
-Pick **Full** if you're unsure. Both editions include Python, FFmpeg and an updater.
+For RDNA 4 or CPU use, pick **Full** if you're unsure. Both editions include Python, FFmpeg and an updater.
 **Check the filename ending even when the dates match.** Full and Server are Brilliance 3.
 The [original December 27 release](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.27) had only `-win64.zip`, a complete Brilliance 2 installation with its own instructions.
-There is no plain `-win64.zip` for v2026.12.30.
+A plain `-win64.zip` for a new release is only for the legacy updater. Choose Full or Server for a manual installation.
 
 ## Status
 
-This guide covers Brilliance 2026.12.30. The date is the source version.
+This guide covers Brilliance 2026.12.31. The date is the source version.
+Built-in profiles now resolve `brl://hf/` under your model folder.
+For example, keep a model in `owner\repository\model.rad` under that folder.
+Choose the folder in Desktop or pass `-ModelDir` to the launcher.
+These references are local. Downloading still requires a separate request.
 Brilliance 3 is the product generation. The first line of the extracted `README.txt` names the edition.
 [Earlier release notes](#release-history) describe the software as it shipped.
 
@@ -89,7 +111,7 @@ Use a writable folder on Windows 11 x64. The tested AMD driver is Adrenalin 26.1
 |---|---|
 | Radeon AI PRO R9700, 32 GB, `gfx1201` | Tested on one, two and four cards. Start with MiniCPM5-2B. |
 | RX 9070 series or RX 9060 series | Preview. Check [16 GB cards](#16-gb-cards) and the [Full validation guide](win/rdna4/VALIDATE-RDNA4.md). |
-| RX 7900 series | Experimental [single-card source build](#rx-7900-source-build). The ZIP targets `gfx1200` and `gfx1201`. |
+| RX 7900 series, 7800 XT, 7700 XT, 7600, 7600 XT or 7650 GRE | [RDNA 3 source build](#rdna-3-on-windows), experimental on one GPU. |
 | Other GPUs or no supported GPU | Try the [CPU preview](#serving-on-the-cpu) with a small model. |
 
 Check available system RAM as well as VRAM. Large models can use tens of GiB of
@@ -99,7 +121,7 @@ temporary parts. [Memory planning](win/SUPPORT.md#windows-memory-budget)
 
 ### 2. Get the package
 
-1. Download the ZIP for [Full or Server](#brilliance-3). Save the matching [Full checksum](https://github.com/adamczhang/Brilliance/releases/download/v2026.12.30/Brilliance-2026.12.30-c78c9e9-win64-full.zip.sha256) or [Server checksum](https://github.com/adamczhang/Brilliance/releases/download/v2026.12.30/Brilliance-2026.12.30-c78c9e9-win64-server.zip.sha256) in the same folder as the ZIP.
+1. Download the ZIP for [Full or Server](#choose-your-windows-download). Save the matching [Full checksum](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.31) or [Server checksum](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.31) in the same folder as the ZIP.
 2. Open PowerShell there and paste the whole block. Enter the filename or paste Explorer's **Copy as path** result. Continue only if you see `Verified`.
 
 ```powershell
@@ -329,15 +351,12 @@ backend. Allow more time for generation.
 
 ### Updating
 
-**Coming from Brilliance 2?** The December 27 updater looks for a single package
-ending in `-win64.zip`. Brilliance 3 ships separate Full and Server ZIPs, so the old
-updater skips v2026.12.30.
-
-Ignore the automatic migration steps in the v2026.12.30 guides. Back up your settings
-and custom profiles, then [install in a fresh folder](win/TROUBLESHOOTING.md#install-in-a-fresh-folder-or-change-editions)
-or [build from source](docs/WINDOWS-CORE.md#building-from-source). Point the new installation
-at your existing models. Copy only your own profiles into `user\profiles` and reapply
-compatible settings. Leave the old program files and rollback folders untouched.
+**Coming from Brilliance 2?** Back up your settings and custom profiles first.
+For a manual installation, [use a fresh folder](win/TROUBLESHOOTING.md#install-in-a-fresh-folder-or-change-editions).
+Point it at your existing models and copy only your own profiles into `user\profiles`.
+Leave the old program files and rollback folders untouched. For the December 27 updater,
+[review the migration steps and rollback limits](win/TROUBLESHOOTING.md#move-from-the-december-27-portable-release)
+before accepting any update.
 
 **Already using Brilliance 3?** You can still [update, repair or roll back](win/TROUBLESHOOTING.md#updates-and-recovery)
 within the same edition. To switch between Full and Server, use a separate folder.
@@ -560,6 +579,37 @@ environment with torch and safetensors. See [export options](REFERENCE.md#rad-ex
 See [requirements](#1-requirements), [third-party components](win/licenses/THIRD-PARTY.md)
 and the [engine notices](NOTICE).
 
+## RDNA 3 on Windows
+
+For GPU acceleration on one of the cards below, [download the source ZIP](https://github.com/adamczhang/Brilliance/archive/refs/tags/v2026.12.31.zip)
+and extract it into a new folder. Keep it separate from any other Brilliance installation.
+If you already have this release's source, skip the download. Check the
+[build prerequisites](docs/WINDOWS-CORE.md#what-you-need-to-build-from-source) and
+[card-specific test results](win/SUPPORT.md#windows-and-gpu-requirements).
+
+| Desktop Radeon | Build target |
+|---|---|
+| RX 7900 XTX, RX 7900 XT or RX 7900 GRE | `gfx1100` |
+| RX 7800 XT or RX 7700 XT | `gfx1101` |
+| RX 7600, RX 7600 XT or RX 7650 GRE | `gfx1102` |
+
+Open PowerShell in the extracted folder that contains `win`. This example uses
+an RX 7800 XT. Set `$chip` to your row before running the commands. Setup downloads
+the pinned dependencies after you install the prerequisites. Stop if any command fails.
+
+```powershell
+$chip = 'gfx1101'
+.\win\setup.ps1 -GpuTarget $chip
+.\win\build.ps1 -Flavor hip -GpuTargets $chip
+.\win\serve.cmd -ListProfiles
+```
+
+The last command lists profiles offline. It does not test GPU inference.
+Run from this source folder with `.\win\serve.cmd`. Skip the packaging step.
+Choose a single-card profile that fits your VRAM and supports RDNA 3.
+Keep RDNA 4 plugins out of this build. If you prefer to skip compilation,
+the [CPU preview](#serving-on-the-cpu) is available in the Windows packages.
+
 ### RX 7900 source build
 
 See the [single-card build and driver notes](docs/WINDOWS-CORE.md#rx-7900-source-build)
@@ -658,7 +708,7 @@ Thank you to everyone who helped bring Brilliance to Windows. Our release snapsh
 | <a href="https://github.com/sreerag8710"><img src="https://github.com/sreerag8710.png?size=80" width="40" height="40" alt=""><br>sreerag8710</a> | Retested RX 9070 XT releases and shared a stable 153,600-token workaround. [#23](https://github.com/adamczhang/Brilliance/issues/23) · [#24](https://github.com/adamczhang/Brilliance/issues/24) · [#27](https://github.com/adamczhang/Brilliance/issues/27) · [#29](https://github.com/adamczhang/Brilliance/issues/29) |
 | <a href="https://github.com/ssenthilanand"><img src="https://github.com/ssenthilanand.png?size=80" width="40" height="40" alt=""><br>ssenthilanand</a> | Validated 2026.12.18-r2 on an RX 9060 XT, including Qwen4-35B with the 16 GB profile. [#47](https://github.com/adamczhang/Brilliance/issues/47) |
 | <a href="https://github.com/kaczy44"><img src="https://github.com/kaczy44.png?size=80" width="40" height="40" alt=""><br>kaczy44</a> | Identified the unused Pixtral encoder in NemoChonk Nano IQ8R and requested picture support in [#54](https://github.com/adamczhang/Brilliance/issues/54). |
-| <a href="https://github.com/satorill"><img src="https://github.com/satorill.png?size=80" width="40" height="40" alt=""><br>satorill</a> | Shared Qwen4 IQ8R benchmarks and memory limits on RX 9070 XT in [Discussion #55](https://github.com/adamczhang/Brilliance/discussions/55). |
+| <a href="https://github.com/satorill"><img src="https://github.com/satorill.png?size=80" width="40" height="40" alt=""><br>satorill</a> | Shared Qwen4 IQ8R benchmarks and memory limits on RX 9070 XT in [Discussion #55](https://github.com/adamczhang/Brilliance/discussions/55). Contributed RX 7650 GRE detection and tested MiniCPM5-2B on an 8 GB card with a Windows gfx1102 source build and a custom 6,656 MiB GPU budget in [#73](https://github.com/adamczhang/Brilliance/pull/73). |
 | <a href="https://github.com/leo-3889"><img src="https://github.com/leo-3889.png?size=80" width="40" height="40" alt=""><br>leo-3889</a> | Proposed a KTQ r0.7.5 update in [#56](https://github.com/adamczhang/Brilliance/pull/56). Brilliance integrated the later KTQ updates separately. |
 | <a href="https://github.com/timharry"><img src="https://github.com/timharry.png?size=80" width="40" height="40" alt=""><br>timharry</a> | Validated 2026.12.20 on an RX 9070 XT that also drives the display. [#51](https://github.com/adamczhang/Brilliance/issues/51) |
 | <a href="https://github.com/bulletenator"><img src="https://github.com/bulletenator.png?size=80" width="40" height="40" alt=""><br>bulletenator</a> | Reported the Bailing plugin target mismatch on an RX 9060 XT and helped improve the device test report. [#58](https://github.com/adamczhang/Brilliance/issues/58) |

@@ -348,6 +348,24 @@ before the matrix multiply. Host and device tests pass, and the change builds fo
 The reporter [confirmed the fix on an RX 7900 XT](https://github.com/adamczhang/Brilliance/issues/44#issuecomment-7874807350).
 The R9700 build does not include `libr3d`.
 
+### RX 7600 and RX 7600 XT source build
+
+Use a separate checkout for RDNA3, as for `gfx1100` and `gfx1101`. Setup installs the pinned
+ROCm 10.2.0 `rocm-sdk-device-gfx1102` device wheel, detected from the `RX 7600`, `RX 7600 XT` and `RX 7650 GRE`
+names. From the repository root in PowerShell, run
+
+```powershell
+.\win\setup.ps1 -GpuTarget gfx1102
+.\win\build.ps1 -Flavor hip -GpuTargets gfx1102
+```
+
+Setup keeps device wheels concrete. To compile the RDNA3 baseline code object on that same
+RDNA3 toolchain instead of the exact `gfx1102` build, use
+`win\build.ps1 -Flavor hip -GpuTargets gfx11-generic`. Keep RDNA3 and RDNA4 in separate
+checkouts and build trees. This is experimental single-card source support. The Windows ZIP and
+RDNA4 model patches do not apply. Native Windows inference on the RX 7600 and 7600 XT remains
+unverified.
+
 ### What you need to build from source
 
 - **Git.**
@@ -358,7 +376,7 @@ The R9700 build does not include `libr3d`.
 
 | `.toolchain\` | Version |
 |---|---|
-| `rocm-venv` | ROCm 10.2.0 (TheRock wheels: ROCm's clang, the SDK, and the `gfx1201` and `gfx1200` device libraries) |
+| `rocm-venv` | ROCm 10.2.0 (TheRock wheels: ROCm's clang, the SDK, and the `gfx1201` and `gfx1200` device libraries; an RDNA3 source build selects one concrete `gfx1100`, `gfx1101` or `gfx1102` wheel with `-GpuTarget`) |
 | `cmake` | CMake 4.4.5 |
 | `ninja` | Ninja 1.13.2 |
 | `ffmpeg` | FFmpeg 8.1.3, Brilliance's LGPL shared build ([win/ffmpeg](../win/ffmpeg/)), pinned by the zip's SHA-256 |
@@ -366,6 +384,9 @@ The R9700 build does not include `libr3d`.
 | `downloads` | the archives themselves, kept so a reinstall needs no network |
 
 ## Building from source
+
+**RX 7000 desktop GPU?** Follow the [RDNA 3 instructions](../README.md#rdna-3-on-windows)
+instead of the default RDNA 4 commands below. Use `gfx1102` for the RX 7650 GRE.
 
 From PowerShell, with the build prerequisites [above](#what-you-need-to-build-from-source):
 

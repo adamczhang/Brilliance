@@ -4,7 +4,7 @@ import re
 from pathlib import PurePosixPath
 
 from docs_check import PACKAGE_DOC_PATHS
-from package_audit import LICENCE_LINK_RE, MODELS, MODELS_SRC
+from package_audit import LICENCE_LINK_RE, MODELS, MODELS_SRC, profile_absolute_paths, builtin_config
 
 CHECK_ID = "profile-scope"
 PRE_SNAPSHOT = True
@@ -36,7 +36,10 @@ def profile_models(text):
             # Keep the complete repository-relative path, including quant subfolders.
             parts = PurePosixPath(file).parts
             library = len(parts) >= 6 and parts[1:3] == ("models", "hf")
-            routes[route] = "/".join(parts[3:] if library else parts[-3:])
+            if file.startswith("brl://hf/"):
+                routes[route] = file.removeprefix("brl://hf/")
+            else:
+                routes[route] = "/".join(parts[3:] if library else parts[-3:])
         elif not line.startswith("    ") or model or line.startswith("    model:"):
             raise ValueError(f"unexpected models map line {line.strip()!r}")
     if not routes or None in routes.values():
@@ -144,6 +147,15 @@ def run(ctx):
     profile_dir = prefix + "profiles/"
     files = {}
     for path in map(PurePosixPath, sorted(names)):
+        if not ctx.zip and path.parts[:3] == ("win", "profiles", "red"):
+            continue  # Private source files are excluded at packaging. Inspect every final ZIP entry.
+        if path.as_posix().startswith(prefix) and builtin_config(path.as_posix()[len(prefix):]):
+            try:
+                hits = profile_absolute_paths(read_text(path.as_posix()), yaml=path.suffix.lower() != ".json")
+                if hits:
+                    errors.append(f"{path}: machine-specific path in {hits[:3]}")
+            except ValueError as exc:
+                errors.append(f"{path}: {exc}")
         if ctx.zip and path.as_posix().startswith(profile_dir):
             relative = path.relative_to("profiles")
             if "-b32" in path.name.lower() or "red" in (part.lower() for part in relative.parts):

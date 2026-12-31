@@ -17,7 +17,7 @@ scheduler:
   load-timeout: 600s
 models:
   ornith-1.5-9b:
-    model: D:/models/hf/keptn/ornith-1.5-9b-iq8r/ornith-1.5-9b-iq8r.rad
+    model: brl://hf/keptn/ornith-1.5-9b-iq8r/ornith-1.5-9b-iq8r.rad
     tp: 1
     max-model-len: 131072
     max-num-seqs: 8

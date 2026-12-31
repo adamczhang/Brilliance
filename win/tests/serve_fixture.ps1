@@ -9,3 +9,8 @@ function Install-ServeFixture([Parameter(Mandatory)][string]$Root) {
   & (Get-ServePython) -I -B (Join-Path $PSScriptRoot 'dashboard_fixture.py') $Root
   if ($LASTEXITCODE -ne 0) { throw "Cannot install the manager fixture in $Root (exit $LASTEXITCODE)" }
 }
+
+function Install-RuntimeFixtures([Parameter(Mandatory)][string]$Root) {
+  & (Get-ServePython) -I -B (Join-Path $PSScriptRoot 'runtime_fixtures.py') $Root
+  if ($LASTEXITCODE -ne 0) { throw "Cannot install the runtime validator fixtures in $Root (exit $LASTEXITCODE)" }
+}

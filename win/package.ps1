@@ -15,10 +15,10 @@
   -ComponentRoot also writes separate owned file trees under a fresh folder for each edition.
 
   Contents of Full:
-    bin\              radiance.exe, selected rad-* tools, the HIP runtime the tree was built against
+    bin\              radiance.exe, brl_engine.dll, rank modules, selected rad-* tools, the HIP runtime
                       (amdhip64_7, amd_comgr, rocm_kpack), libomp, and the VC++ runtime DLLs copied
                       app-locally, so a machine without the redistributable runs it; brl-stacks.exe
-                      and radiance.map, radiance's link map, which name a hung process's frames
+                      and matching link maps for the launcher, engine and rank modules
                       (tools\STACKS.md)
     runtime\brt\     the HIP-free supervisor for supported process-per-card launches
     share\radiance\   the plugin home radiance finds beside its bin\ (kernels, architectures,
@@ -41,7 +41,7 @@
     share\doc\radiance\  LICENSE, NOTICE and the third-party licenses NOTICE names
     profiles\         the qualified YAML profiles (win\profiles)
     libexec\brilliance\  hfget.ps1, the Hugging Face fetcher a repo-id --model runs (with repo-aliases.json, renamed repositories),
-                      resolve-stacks.py, which names brl-stacks' frames from radiance.map, and
+                      resolve-stacks.py, which names brl-stacks' frames from the link maps, and
                       update.ps1, serve.ps1 -Update and Updater.exe -Notice, and settings.ps1,
                       user\settings.json and serve.ps1 -Setup
     libexec\brilliance\recommended.json  what -Setup suggests, from README's tables
@@ -89,6 +89,10 @@
 
   Windows PowerShell 5.1 compatible; ASCII only.
 
+.PARAMETER DeveloperInputs
+  For local development only. Discover the CRT and use an unverified extracted Desktop SDK.
+  The resulting manifest is marked developer_inputs and the release kit refuses it.
+
 .PARAMETER ZipCompression
   Default keeps Windows tar's normal ZIP compression. For local checks, Fast
   uses deflate level 1 and Store skips compression. Both make larger archives.
@@ -100,6 +104,7 @@ param(
   [string]$RuntimeBuildDir = '',
   [string]$Out = '',
   [string]$ComponentRoot = '',
+  [switch]$DeveloperInputs,
   [string]$WebView2Sdk = '',
   [string]$UpiExe = '',
   [string]$UpiLicense = '',
@@ -113,19 +118,32 @@ if (-not $RuntimeBuildDir) { $RuntimeBuildDir = Join-Path $repo 'build-win\brt-p
 if (-not $BuildDir) { $BuildDir = Join-Path $repo 'build-win\hip' }
 if (-not $Out) { $Out = Join-Path $repo 'dist' }
 $toolchain = Join-Path $repo '.toolchain\toolchain.json'
+. (Join-Path $PSScriptRoot 'package-inputs.ps1')
+# The kit deliberately junctions .toolchain. Keep its manifest open across
+# env.ps1 and the separate launcher builds, which all reread this same file.
+$toolchainHandle = $null
+try {
+if (!$DeveloperInputs) {
+  $pins = Read-ReleaseLock
+  $toolchainHandle = [IO.File]::Open($toolchain, 'Open', 'Read', 'Read')
+  $tc = [IO.File]::ReadAllText($toolchain) | ConvertFrom-Json
+  $crt = Resolve-ReleaseCrt $tc $pins
+}
 if ($Edition -ne 'Server') {
   if (-not $WebView2Sdk) { $WebView2Sdk = Join-Path $repo '.toolchain\webview2' }
   if (-not $UpiExe) { $UpiExe = Join-Path $repo '.toolchain\upi\upi.exe' }
   if (-not $UpiLicense) { $UpiLicense = Join-Path (Get-Item -LiteralPath $UpiExe).DirectoryName 'LICENSE.txt' }
   if (-not $BetterBenchDir) { $BetterBenchDir = Join-Path (Split-Path -Parent $repo) 'BetterBench' }
-  $BetterBenchDir = (Resolve-Path -LiteralPath $BetterBenchDir).Path
+  $BetterBenchDir = (Resolve-Path -LiteralPath $BetterBenchDir).ProviderPath
+  $WebView2Sdk = (Resolve-Path -LiteralPath $WebView2Sdk).ProviderPath
+  if (!$DeveloperInputs) { Assert-ReleaseSdk $WebView2Sdk $pins }
   foreach ($inputPath in $UpiExe, $UpiLicense, (Join-Path $WebView2Sdk 'LICENSE.txt'), (Join-Path $WebView2Sdk 'NOTICE.txt')) {
     if (-not (Test-Path -LiteralPath $inputPath -PathType Leaf)) {
       throw "Dashboard packaging input is missing: $inputPath. See win/app/README.md for the pinned local inputs."
     }
   }
 }
-$BuildDir = (Resolve-Path $BuildDir).Path
+$BuildDir = (Resolve-Path -LiteralPath $BuildDir).ProviderPath
 $cache = Join-Path $BuildDir 'CMakeCache.txt'
 if (-not (Test-Path $cache)) { throw "$BuildDir is not a configured build tree" }
 if (-not (Test-Path (Join-Path $BuildDir 'bin\radiance.exe'))) { throw "no bin\radiance.exe in $BuildDir -- run win\build.ps1 first" }
@@ -179,7 +197,8 @@ $baseName = "Brilliance-$version-$short$(if ($dirty) { '-dirty' })-win64"
 New-Item -ItemType Directory -Force $Out | Out-Null
 # Absolute, so the manifest's paths (cut from the stage's full names below) are right for a
 # relative -Out too.
-$Out = (Resolve-Path $Out).Path
+$Out = (Resolve-Path -LiteralPath $Out).ProviderPath
+if (!$DeveloperInputs) { $null = Get-DirectInputPath $Out }
 
 . (Join-Path $PSScriptRoot 'env.ps1') | Out-Null
 $ErrorActionPreference = 'Stop'
@@ -199,10 +218,18 @@ $desktopBuild = Join-Path $BuildDir 'dashboard-app'
 $updaterBuild = Join-Path $BuildDir 'updater'
 & (Join-Path $PSScriptRoot 'updater\build.ps1') -Toolchain $toolchain -OutDir $updaterBuild
 if (-not $?) { throw 'Updater build failed' }
-$tc = Get-Content -LiteralPath $toolchain -Raw | ConvertFrom-Json
+if ($DeveloperInputs) { $tc = [IO.File]::ReadAllText($toolchain) | ConvertFrom-Json }
 $py = $(if ($tc.python -and (Test-Path $tc.python)) { $tc.python } else { 'python' })
 $fullOnly = & $py -I -B (Join-Path $PSScriptRoot 'tools\update_policy.py') --full-only-path
 if ($LASTEXITCODE -or -not $fullOnly) { throw 'Missing or stale edition policy' }
+# Only the rank loads these DLLs. The CMake list also fixes the order in the runtime manifest.
+$rankStems = [IO.File]::ReadAllLines((Join-Path $PSScriptRoot 'cmake\rank-modules.txt'))
+if ($rankStems.Count -ne 2 -or $rankStems[0] -cne 'service' -or $rankStems[1] -cne 'diagnostics') {
+  throw 'Expected rank modules service and diagnostics in that order'
+}
+$rankModules = @($rankStems | ForEach-Object { "bin/brl_$($_).dll" })
+$rankDlls = @('bin/brl_engine.dll') + $rankModules
+$rankImages = @('bin/radiance.exe') + $rankDlls
 $editions = if ($Edition -eq 'Both') { 'full', 'server' } else { $Edition.ToLowerInvariant() }
 foreach ($currentEdition in $editions) {
   $server = $currentEdition -eq 'server'
@@ -243,7 +270,7 @@ foreach ($currentEdition in $editions) {
 
   # Filter only the verified ZIP stage, before collecting DLLs and hashing components.
   # Keep historical Diagnostics ownership intact for repair and rollback.
-  $devFile = '(^|/)rad-(kbench|yaml|schemas)(\.(exe|pdb|map))?$|\.rkb$'
+  $devFile = '(^|/)rad-(drafter|kbench|yaml|schemas)(\.(exe|pdb|map))?$|\.rkb$'
   foreach ($file in Get-ChildItem -LiteralPath $stage -File -Recurse -Force) {
     $rel = $file.FullName.Substring($stage.Length + 1).Replace('\','/')
     if ($rel -match $devFile -or ($server -and $rel -match $fullOnly)) {
@@ -265,13 +292,21 @@ foreach ($currentEdition in $editions) {
   # are imported by whichever module uses that part of the library; the import check holds the
   # package to it.
   $bin = Join-Path $stage 'bin'
-  $redist = Get-ChildItem -Path (Join-Path $env:VCToolsRedistDir 'x64') -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue | Select-Object -First 1
-  if (-not $redist) { throw 'the VC++ runtime DLLs were not found under VCToolsRedistDir' }
-  Get-ChildItem -Path $redist.FullName -Filter *.dll | Copy-Item -Destination $bin
+  if ($DeveloperInputs) {
+    $redist = Get-ChildItem -LiteralPath (Join-Path $env:VCToolsRedistDir 'x64') -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $redist) { throw 'the VC++ runtime DLLs were not found under VCToolsRedistDir' }
+    Get-ChildItem -LiteralPath $redist.FullName -Filter *.dll | Copy-Item -Destination $bin
+  } else {
+    $crt = Resolve-ReleaseCrt $tc $pins
+    foreach ($dll in $pins.dlls.PSObject.Properties) {
+      $dst = Join-Path $bin $dll.Name
+      Copy-PinnedFile (Join-Path $crt $dll.Name) $dst $dll.Value
+    }
+  }
 
   # Engine plugins share the loader's bin search path. Keep this inventory
   # separate from private runtimes and helper processes staged below.
-  $engineModules = @(Get-ChildItem -Path $stage -Recurse -Include *.exe, *.dll)
+  $engineModules = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object Extension -In '.exe','.dll')
 
   # THE FFMPEG DLLS ARE THE PINNED BUILD. The install rules name the FFmpeg tree the build was
   # configured against, so a tree configured before win\setup.ps1 replaced .toolchain\ffmpeg (or
@@ -320,18 +355,26 @@ foreach ($currentEdition in $editions) {
   Copy-Item (Join-Path $PSScriptRoot 'support\contract\v1\policy.json') (Join-Path $stage 'libexec\brilliance\support-v1.json')
   $required = 'bin\brl-stacks.exe', 'libexec\brilliance\hfget.ps1', 'libexec\brilliance\repo-aliases.json',
               'libexec\brilliance\update.ps1', 'libexec\brilliance\settings.ps1'
+  # CMake installs the rank in both editions, including CPU builds. Match the installed
+  # bytes to the build before taking maps from it or copying dependencies to the supervisor.
+  foreach ($module in $rankImages) {
+    $image = Join-Path $BuildDir $module
+    $installed = Join-Path $stage $module
+    if (!(Test-Path -LiteralPath $installed -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $installed).Hash -cne (Get-FileHash -LiteralPath $image).Hash) {
+      throw "Missing or mismatched rank image $module"
+    }
+    if (-not $server) {
+      $map = [IO.Path]::ChangeExtension($image, '.map')
+      if (!(Test-Path -LiteralPath $map -PathType Leaf) -or
+          (Get-Item -LiteralPath $map).LastWriteTimeUtc -lt (Get-Item -LiteralPath $image).LastWriteTimeUtc.AddSeconds(-5)) {
+        throw "Missing or stale link map for $module"
+      }
+      Copy-Item -LiteralPath $map -Destination $bin
+    }
+  }
   if (-not $server) {
     Copy-Item (Join-Path $PSScriptRoot 'tools\stacks\README.md') (Join-Path $stage 'tools\STACKS.md')
-
-    # A hung server's stacks are read from outside (bin\brl-stacks.exe) and named from radiance's link
-    # map; the map must come from the same link as the radiance.exe beside it, so it is taken from the
-    # build tree with it, and both are checked present.
-    $map = Join-Path $BuildDir 'bin\radiance.map'
-    if (-not (Test-Path $map)) { throw "no bin\radiance.map in $BuildDir -- rebuild radiance (win\build.ps1)" }
-    if ((Get-Item $map).LastWriteTimeUtc -lt (Get-Item (Join-Path $BuildDir 'bin\radiance.exe')).LastWriteTimeUtc.AddSeconds(-5)) {
-      throw 'bin\radiance.map is older than bin\radiance.exe: they are not from the same link'
-    }
-    Copy-Item $map $bin
     $required += 'libexec\brilliance\resolve-stacks.py', 'bin\rad-info.exe'
     $required += 'bin\rad-export', 'bin\rad-export.cmd',
                     'bin\tekken-to-hf.cmd', 'libexec\brilliance\tekken_to_hf.py', 'share\radiance\recipes'
@@ -387,6 +430,7 @@ foreach ($currentEdition in $editions) {
     New-Item -ItemType Directory -Force (Join-Path $stage 'user') | Out-Null
   } else {
     # win/tools/gate_checks/runtime_licences.py checks win/package.ps1 for these two copy rules.
+    if (!$DeveloperInputs) { Assert-ReleaseSdk $WebView2Sdk $pins }
     # stage-desktop.ps1 copies the same two texts for the stage-only Desktop build.
     Copy-Item -LiteralPath (Join-Path $WebView2Sdk 'LICENSE.txt') -Destination (Join-Path $thirdParty 'WebView2.LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $WebView2Sdk 'NOTICE.txt') -Destination (Join-Path $thirdParty 'WebView2.NOTICE.txt')
@@ -394,7 +438,7 @@ foreach ($currentEdition in $editions) {
     # Diagnostics owns BetterBench. Desktop only supplies the optional UI adapter.
     $betterbench = & (Join-Path $PSScriptRoot 'app\stage-betterbench.ps1') -Repo $BetterBenchDir -BuildDir $desktopBuild -PythonDir $pythonStage.pythonDir -Notices $thirdParty
     if (-not $?) { throw 'BetterBench staging failed' }
-    $desktopStage = & (Join-Path $PSScriptRoot 'app\stage-desktop.ps1') -StageDir $stage -DesktopBuildDir $desktopBuild -Toolchain $toolchain -WebView2Sdk $WebView2Sdk -UpiExe $UpiExe -UpiLicense $UpiLicense
+    $desktopStage = & (Join-Path $PSScriptRoot 'app\stage-desktop.ps1') -StageDir $stage -DesktopBuildDir $desktopBuild -Toolchain $toolchain -WebView2Sdk $WebView2Sdk -UpiExe $UpiExe -UpiLicense $UpiLicense -DeveloperInputs:$DeveloperInputs
     if (-not $?) { throw 'win/app/stage-desktop.ps1 failed' }
   }
   Copy-Item -LiteralPath (Join-Path $updaterBuild 'Updater.exe') -Destination $stage
@@ -414,7 +458,7 @@ foreach ($currentEdition in $editions) {
     New-Item -ItemType Directory -Path $rt -Force | Out-Null
     Copy-Item -LiteralPath $rtHost -Destination (Join-Path $rt 'radiance.exe')
     foreach ($lib in Get-ChildItem -LiteralPath $bin -Filter '*.dll' -File) {
-      if ($lib.Name -eq 'WebView2Loader.dll') { continue }
+      if ($lib.Name -eq 'WebView2Loader.dll' -or "bin/$($lib.Name)" -in $rankDlls) { continue }
       if ($lib.Name -notin 'amdhip64_7.dll','amd_comgr.dll','rocm_kpack.dll') {
         Copy-Item -LiteralPath $lib.FullName -Destination $rt
       }
@@ -499,9 +543,9 @@ foreach ($currentEdition in $editions) {
   $hipv = (Get-Item (Join-Path $bin 'amdhip64_7.dll') -ErrorAction SilentlyContinue).VersionInfo.FileVersion
   $drv = (Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'Radeon' -and $_.Name -notmatch 'Graphics$' } | Select-Object -First 1).DriverVersion
   $files = [ordered]@{}
-  foreach ($f in (Get-ChildItem -Path $stage -Recurse -File | Sort-Object FullName)) {
+  foreach ($f in (Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName)) {
     $rel = $f.FullName.Substring($stage.Length + 1).Replace('\', '/')
-    $files[$rel] = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLowerInvariant()
+    $files[$rel] = (Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash.ToLowerInvariant()
   }
   $manifest = [ordered]@{
     package        = $name
@@ -518,6 +562,9 @@ foreach ($currentEdition in $editions) {
     driver_on_build_machine = $drv
     files          = $files
   }
+  if (!$DeveloperInputs) {
+    $manifest['verified_inputs'] = Get-VerifiedInputs $pins $server
+  } else { $manifest['developer_inputs'] = $true }
   if (-not $server) {
     $manifest['betterbench'] = $betterbench
     if ($desktopStage.upi.sha256 -cne $files.'tools/upi/upi.exe') { throw 'microPi executable changed after staging' }
@@ -546,7 +593,8 @@ foreach ($currentEdition in $editions) {
   }
   if ($hip) {
     $manifest['brilliance_runtime'] = [ordered]@{
-      schema = 2; supervisor = 'runtime/brt/radiance.exe'; rank = 'bin/radiance.exe'
+      schema = 4; supervisor = 'runtime/brt/radiance.exe'; rank = 'bin/radiance.exe'
+      engine = 'bin/brl_engine.dll'; modules = $rankModules
       device = 'brt-hip'; mode = 'integrated'; source_commit = $sha
     }
   }
@@ -562,6 +610,11 @@ foreach ($currentEdition in $editions) {
   & $py -I -B (Join-Path $PSScriptRoot 'engine\components.py') --stage $stage --root $repo --check
   if ($LASTEXITCODE -ne 0) { throw 'win\engine\components.py --stage --check failed; the package was not made' }
 
+  if (!$DeveloperInputs) {
+    # Check the serialized manifest after the component writer as release intake does.
+    $written = [IO.File]::ReadAllText((Join-Path $stage 'MANIFEST.json')) | ConvertFrom-Json
+    Assert-ReleasePackageInputs $written $currentEdition $stage $pins
+  }
   if ($ComponentRoot) {
     $output = Join-Path $ComponentRoot $name
     & $py -I -B (Join-Path $PSScriptRoot 'tools\stage_components.py') $stage $output
@@ -586,14 +639,17 @@ foreach ($currentEdition in $editions) {
   # path: from Git Bash, PATH finds Git's GNU tar first, which reads "C:" as a remote host.
   $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
   if (-not (Test-Path -LiteralPath $tar)) { throw "Windows' tar.exe is missing ($tar; in Windows since 1803); the package was not zipped" }
-  $top = @(Get-ChildItem -Path $stage | ForEach-Object { $_.Name })
+  $top = @(Get-ChildItem -LiteralPath $stage | ForEach-Object { $_.Name })
   $zipOptions = @()
   if ($ZipCompression -eq 'Fast') { $zipOptions = @('--options', 'zip:compression-level=1') }
   if ($ZipCompression -eq 'Store') { $zipOptions = @('--options', 'zip:compression=store') }
   & $tar -a -c @zipOptions -f $zip -C $stage @top
   if ($LASTEXITCODE -ne 0) { throw "$tar failed to write the zip" }
-  $mb = [math]::Round((Get-Item $zip).Length / 1MB, 1)
+  $mb = [math]::Round((Get-Item -LiteralPath $zip).Length / 1MB, 1)
   Write-Host "done: $zip ($mb MiB, $($files.Count) files)"
   $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
   [IO.File]::WriteAllText("$zip.sha256", "$digest  $name.zip`n", [Text.UTF8Encoding]::new($false))
+}
+} finally {
+  if ($toolchainHandle) { $toolchainHandle.Dispose() }
 }

@@ -55,13 +55,14 @@ class ModelFilesTest(unittest.TestCase):
         self.transfer = offline.start()
         self.addCleanup(offline.stop)
 
-    def launch(self, text, **overrides):
+    def launch(self, text, settings_hf_cache="", **overrides):
         options = dict(profile="example", model="", modeldir="", modelname="", draft="", sidecar="",
                        noprompt=True, cpu=False, check=False, whatif=False, install=False, advise=False,
                        fetch=False, keepparts=False, estimatedir="", bound=set())
         options.update(overrides)
         with redirect_stdout(io.StringIO()):
-            return files.resolve_model_files(self.root, self.user, argparse.Namespace(**options), text.splitlines())
+            return files.resolve_model_files(self.root, self.user, argparse.Namespace(**options), text.splitlines(),
+                                             settings_hf_cache=settings_hf_cache)
 
     def aliases(self):
         put(self.config / "repo-aliases.json", json.dumps({"renamed": [
@@ -71,6 +72,102 @@ class ModelFilesTest(unittest.TestCase):
     def catalog(self, rows):
         return put(self.config / "model-catalog.json", json.dumps(
             {"schema": 1, "version": "1.0.0", "downloads": rows, "variants": {}}))
+
+    def test_portable_local_only_and_precedence(self):
+        text = "models:\n  a:\n    model: brl://hf/org/model/m.rad\n"
+        put(self.store / "org/model/m.rad")
+        other = self.root / "nondefault store"
+        selected = put(other / "org/model/m.rad")
+        self.assertEqual(self.launch(text, modeldir=str(other)).env["BRILLIANCE_MODEL_PATH"], str(selected))
+        self.assertEqual(self.launch(text, model=str(self.model)).env["BRILLIANCE_MODEL_PATH"], str(self.model))
+        custom = text.replace("brl://hf/org/model/m.rad", str(self.model))
+        self.assertEqual(self.launch(custom).served[0].model, str(self.model))
+        second = put(self.user / "models/org/second/s.rad")
+        multi = text + "  b:\n    model: brl://hf/org/second/s.rad\n"
+        resolved = self.launch(multi, modelname="a", model=str(self.model), install=True)
+        self.assertEqual(resolved.env["BRILLIANCE_MODEL_PATHS"], f"b={second}")
+        self.assertEqual(resolved.env["BRILLIANCE_HF_CACHE"], str(self.store))
+        with self.assertRaisesRegex(ValueError, "Invalid local"):
+            self.launch(text.replace("org/model", "org/.."))
+        self.transfer.assert_not_called()
+
+    def test_portable_looper_pair(self):
+        text = (WIN / "profiles/qwen4-35b-1card-df2-hc-cascade.yaml").read_text(encoding="utf-8")
+        (entry, items), = files.model_entries(text.splitlines())
+        base = put(self.store / entry.model.removeprefix(files.PORTABLE))
+        adapter = put(self.store / items["adapter"].file.removeprefix(files.PORTABLE))
+        with self.assertRaisesRegex(ValueError, "adapter.*missing"):
+            self.launch(text)
+        put(adapter.with_suffix(".json"))
+        os.environ["BRILLIANCE_DESKTOP_FETCH_PLAN"] = "offline"
+        paths = self.launch(text).env
+        self.assertEqual(paths["BRILLIANCE_MODEL_PATH"], str(base))
+        self.assertEqual(paths["BRILLIANCE_MODEL_ADAPTER"], f"{entry.name}={adapter}")
+        self.transfer.assert_not_called()
+
+    def test_portable_reference_table_matches_native_reader(self):
+        """Read the same cases as tests/fleet_config_test.cpp (tests/portable_model_refs.tsv)."""
+        table = Path(__file__).resolve().parents[2] / "tests" / "portable_model_refs.tsv"
+        rows = [line.split("\t", 1) for line in table.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.startswith("#")]
+        valid = sum(1 for expected, _ in rows if expected == "valid")
+        invalid = sum(1 for expected, _ in rows if expected == "invalid")
+        self.assertGreaterEqual(valid, 4)
+        self.assertGreaterEqual(invalid, 20)
+        for expected, raw in rows:
+            relative = raw.replace("\\t", "\t").replace("\\s", " ")
+            target = "brl://hf/" + relative
+            with self.subTest(target=target):
+                if expected == "valid":
+                    self.assertEqual(files._relative(target), relative)
+                    if relative.endswith(".rad"):
+                        path = put(self.store / relative)
+                    else:
+                        path = self.store / relative
+                        path.mkdir(parents=True, exist_ok=True)
+                    self.assertEqual(files.select_local_model(target, [self.store], self.root), path)
+                else:
+                    with self.assertRaises(ValueError):
+                        files._relative(target)
+
+    def test_portable_saved_store_and_service_environment(self):
+        from engine import service
+        rel = "org/model/rev-1/m.rad"
+        saved = put(self.store / rel)
+        put(self.root / "models" / rel, "other store")
+        text = (f"models:\n  alpha:\n    model: brl://hf/{rel}\n"
+                "    draft-model: brl://hf/org/draft/optional.rad\n")
+        with patch.dict(os.environ, BRILLIANCE_HF_CACHE=""):
+            for install in (False, True):
+                result = self.launch(text, settings_hf_cache=str(self.store), install=install)
+                self.assertEqual(result.served[0].model, str(saved))
+                self.assertEqual(result.sources["BRILLIANCE_MODEL_PATH"], "model folder")
+                self.assertEqual(result.env["BRILLIANCE_MODEL_DRAFT"], "alpha=off")
+            explicit = self.launch(text, settings_hf_cache=str(self.store), model=str(self.model))
+            self.assertEqual(explicit.served[0].model, str(self.model))
+            self.assertEqual(explicit.served[0].source, "-Model")
+        with patch.object(service, "machine_home", return_value=""), patch.dict(os.environ, BRILLIANCE_HF_CACHE="other"):
+            entries, child = service._environment(dict(env=result.env, apikey="off", mask=""))
+        self.assertIn(f"BRILLIANCE_HF_CACHE={self.store}", entries)
+        self.assertEqual(child["BRILLIANCE_MODEL_PATH"], str(saved))
+        missing = self.launch(text.replace(rel, "org/model/rev-1/absent.rad"))
+        self.assertEqual(missing.served[0].model, str(self.store / "org/model/rev-1/absent.rad"))
+        self.transfer.assert_not_called()
+
+    def test_portable_multi_model_override_and_working_directories(self):
+        from contextlib import chdir
+        rel = "org/model/rev-1/a.rad"
+        fallback = put(self.root / "models" / rel)
+        text = (f"models:\n  alpha:\n    model: brl://hf/{rel}\n"
+                "  beta:\n    model: brl://hf/org/beta/rev-2/b.rad\n")
+        for cwd in (self.root, self.model.parent):
+            with chdir(cwd):
+                result = self.launch(text, model=str(self.model), modelname="beta")
+            self.assertEqual(result.env["BRILLIANCE_MODEL_PATHS"], f"alpha={fallback}")
+            self.assertEqual(result.env["BRILLIANCE_MODEL_NAME"], "beta")
+            self.assertEqual({m.name: m.model for m in result.served},
+                             {"alpha": str(fallback), "beta": str(self.model)})
+        self.transfer.assert_not_called()
 
     def test_optional_stream_profile_resolution_and_help(self):
         base = "sample-2card"
@@ -122,6 +219,11 @@ class ModelFilesTest(unittest.TestCase):
         put(self.store / "base.rad")
         put(current / "base.rad")
         self.assertIsNone(files.select_local_model("base.rad", [self.store], self.root, second))
+        portable = "brl://hf/new/model/base.rad"
+        self.assertIsNone(files.select_local_model(portable, [self.store], self.root, second))
+        self.assertEqual(files.select_local_model(portable, [self.store], self.root, first), current / "base.rad")
+        loose = put(self.root / "loose/base.rad")
+        self.assertIsNone(files.select_local_model(portable, [loose.parent], self.root, first))
         new = put(current / "v2/base.rad")
         self.assertEqual(files.select_local_model("base.rad", [self.store], self.root, second), new)
         for broken in ([first, dict(second, local_dir="../outside")], [first, first],

@@ -27,7 +27,7 @@ server:
   port: 8000
 models:
   embeddinggemma2:
-    model: D:/models/hf/google/embeddinggemma-2/embeddinggemma2-bf16.rad
+    model: brl://hf/google/embeddinggemma-2/embeddinggemma2-bf16.rad
     tp: 1
     max-num-seqs: 64
     max-num-batched-tokens: 8192

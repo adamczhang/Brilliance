@@ -7,6 +7,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include "../core/gpu_family.h"
 #include "../core/plugin/plugin_dlopen.h"
 #include <initializer_list>
 #include <map>
@@ -96,17 +97,10 @@ inline std::map<std::string, const RadOpSchema*> load_raw_schemas(const char* li
 }
 
 /* Whether `arch` (RadDeviceProps::arch) is among `targets`, a plugin's build_target: names separated
- * by spaces or commas, "host" for CPU kernels that run anywhere. */
+ * by spaces, commas or semicolons, "host" for CPU kernels that run anywhere. Uses the loader's
+ * matcher so gfx11-generic means the same thing for test selection and the loader's warning. */
 inline bool rad_targets_have(const std::string& targets, const char* arch) {
-    size_t i = 0;
-    while (i < targets.size()) {
-        const size_t j = targets.find_first_of(" ,", i);
-        const std::string t = targets.substr(i, j == std::string::npos ? std::string::npos : j - i);
-        if (t == "host" || (!t.empty() && t == arch)) return true;
-        if (j == std::string::npos) break;
-        i = j + 1;
-    }
-    return false;
+    return brl_target_covers(targets, arch) || brl_target_covers(targets, "host");
 }
 
 /* The build_target of the kernel plugin at `path`, "" when it cannot be read or names none. */

@@ -224,7 +224,7 @@ $UpdInstallState = @('.update-tmp', '.update.lock', 'current', 'current.new', 'c
 $UpdManager = 'engine/manage.py'
 $UpdManagedEntries = @('engine/manage.py', 'engine/hfget.py', 'engine/serve.py', 'engine/update.py', 'engine/forward.ps1', 'bin/brl-stacks.exe')
 $UpdProductDesktop = '^(?:dashboard/|tools/(?:upi/|goose/|dashboard\.ps1$)|Brilliance Desktop\.exe$|bin/(?:BrillianceDashboard\.exe|WebView2Loader\.dll)$|share/doc/radiance/third_party/WebView2\.|docs/(?:DASHBOARD|DEEPSEEK-COMPUTER-USE)\.md$)'
-$UpdProductDiagnostics = '^(?:tools/(?:validate|STACKS\.md$)|bin/(?:radiance\.map|tekken-to-hf\.cmd|device_test\.exe|r4d_selftest\.exe|rad-(?:info|convert|export|sidecar|drafter|kbench|schemas|tokcheck|yaml)(?:\.[^/]*)?)$|libexec/brilliance/(?:resolve-stacks|tekken_to_hf)\.py$|share/radiance/(?:quantizers|recipes|fixtures)/|runtime/python/Lib/site-packages/(?:betterbench|numpy)(?:[./-]|$)|share/doc/radiance/third_party/(?:betterbench|numpy)\.|docs/VALIDATE-(?:RDNA4|GFX1200)\.md$)|\.rkb$|(?:^|/)libquant\.dll$'
+$UpdProductDiagnostics = '^(?:tools/(?:validate|STACKS\.md$)|bin/(?:(?:radiance|brl_(?:engine|service|diagnostics))\.map|tekken-to-hf\.cmd|device_test\.exe|r4d_selftest\.exe|rad-(?:info|convert|export|sidecar|drafter|kbench|schemas|tokcheck|yaml)(?:\.[^/]*)?)$|libexec/brilliance/(?:resolve-stacks|tekken_to_hf)\.py$|share/radiance/(?:quantizers|recipes|fixtures)/|runtime/python/Lib/site-packages/(?:betterbench|numpy)(?:[./-]|$)|share/doc/radiance/third_party/(?:betterbench|numpy)\.|docs/VALIDATE-(?:RDNA4|GFX1200)\.md$)|\.rkb$|(?:^|/)libquant\.dll$'
 $UpdFullOnlyPath = '^(?:dashboard/|tools/(?:upi/|goose/|dashboard\.ps1$|validate)|Brilliance Desktop\.exe$|bin/(?:BrillianceDashboard\.exe|WebView2Loader\.dll|tekken-to-hf\.cmd|device_test\.exe|r4d_selftest\.exe|rad-(?:convert|export|sidecar|drafter|kbench|schemas|tokcheck|yaml)(?:\.[^/]*)?)$|libexec/brilliance/tekken_to_hf\.py$|share/radiance/(?:quantizers|recipes|fixtures)/|runtime/python/Lib/site-packages/(?:betterbench|numpy)(?:[./-]|$)|share/doc/radiance/third_party/(?:WebView2|betterbench|numpy)\.|docs/(?:DASHBOARD|DEEPSEEK-COMPUTER-USE)\.md$)|\.rkb$|(?:^|/)libquant\.dll$'
 $UpdProviderFiles = @{
   'engine' = @('share/radiance/architectures/ernie55.dll', 'share/radiance/architectures/qwen4exp_fp8.dll', 'share/radiance/architectures/relicy2k.dll', 'share/radiance/kernels/glm.dll', 'share/radiance/kernels/libavx.dll', 'share/radiance/kernels/libref.dll', 'share/radiance/kernels/spechub.dll', 'share/radiance/quantizers/libquant.dll')
@@ -689,34 +689,92 @@ function Test-UpdProducts($products, $fileProps, [string]$release, [bool]$server
     if ($entry.Value -cne $digest) { return "stale product receipt: $receipt" }
   }
 }
-# Full and Server GPU editions postdate BRT. For older or CPU packages
-# the runtime is optional, but any declared runtime has the same closed inventory.
+$UpdRankModules = @('service','diagnostics') |
+  ForEach-Object { "bin/brl_$_.dll" }
+$UpdPrivateFile = '(^|[\\/])(?:brl_[^\\/]*\.(?:dll|map)|radiance\.map)\z'
+function Test-UpdDistinctBinaries($files, [string[]]$binaries) {
+  $digests = @{}
+  foreach ($rel in $binaries) {
+    $digest = $files.$rel
+    if (-not (Test-UpdShaHex $digest) -or $digest.Length -ne 64 -or $digests.ContainsKey($digest)) { return $false }
+    $digests[$digest] = $true
+  }
+  return $true
+}
 function Test-UpdRuntime($man) {
   # Filter a collection even for a single-file legacy manifest. Scalar
   # -like returns a Boolean, and @($false).Count is one.
   $names = @($man.files.PSObject.Properties.Name)
-  $runtime = @($names -like 'runtime/brt/*')
+  $runtime = @($names -match '^runtime[\\/]brt[\\/]')
+  $engine = 'bin/brl_engine.dll'
+  $cpu = $UpdSuffix -like '*-cpu'
+  $privateFiles = @($names -match $UpdPrivateFile)
+  # Input provenance distinguishes current packages even if every private
+  # DLL is missing. Historical schemas 2 and 3 remain rollback targets.
+  $dlls = @()
+  $schema = 2
+  $legacy = @('bin/radiance.map', $engine, 'bin/brl_engine.map')
+  if ($man.PSObject.Properties['verified_inputs'] -or $man.PSObject.Properties['developer_inputs'] -or
+      ($cpu -and $privateFiles -ccontains $engine) -or @($privateFiles | Where-Object { $_ -cnotin $legacy }).Count) {
+    $dlls = @($engine) + $UpdRankModules
+    $schema = 4
+  } elseif ($privateFiles -ccontains $engine) {
+    $dlls += $engine
+    $schema = 3
+  }
+  $allowed = $dlls
+  if ($UpdEdition -ceq 'full') {
+    $allowed += 'bin/radiance.map'
+    $allowed += @($dlls -replace '\.dll\z', '.map')
+  }
+  foreach ($rel in $privateFiles) {
+    if ($rel -cnotin $allowed) { return 'invalid Brilliance Runtime identity' }
+  }
+  if ($schema -eq 4 -and $privateFiles.Count -ne $allowed.Count) { return 'invalid Brilliance Runtime identity' }
+  if ($cpu) {
+    if ($runtime.Count -or $man.PSObject.Properties['brilliance_runtime'] -or
+        ($dlls.Count -and -not (Test-UpdDistinctBinaries $man.files (@('bin/radiance.exe') + $dlls)))) {
+      return 'invalid Brilliance Runtime identity'
+    }
+    return
+  }
   $gpu = $man.PSObject.Properties['edition'] -and $UpdSuffix -in '-full', '-server'
-  if (-not $gpu -and -not $runtime.Count -and -not $man.PSObject.Properties['brilliance_runtime']) { return }
+  if (-not $gpu -and -not $runtime.Count -and -not $man.PSObject.Properties['brilliance_runtime'] -and -not $dlls.Count) { return }
   $rt = $man.brilliance_runtime
   $keys = 'schema', 'mode', 'device', 'supervisor', 'rank', 'source_commit'
+  if ($schema -ge 3) { $keys += 'engine' }
+  if ($schema -eq 4) { $keys += 'modules' }
   if ($man.PSObject.Properties['brilliance_runtime'].Name -cne 'brilliance_runtime' -or
-      -not (Test-UpdProductKeys $rt $keys) -or -not (Test-UpdIntEq $rt.schema 2) -or
+      -not (Test-UpdProductKeys $rt $keys) -or $rt.schema -is [decimal] -or
+      -not (Test-UpdIntEq $rt.schema $schema) -or
+      ($dlls.Count -and ($rt.engine -isnot [string] -or -not $engine.Equals($rt.engine))) -or
       -not 'integrated'.Equals($rt.mode) -or -not 'brt-hip'.Equals($rt.device) -or
       -not 'runtime/brt/radiance.exe'.Equals($rt.supervisor) -or -not 'bin/radiance.exe'.Equals($rt.rank) -or
       $man.source_commit -isnot [string] -or -not $man.source_commit -or
-      -not $man.source_commit.Equals($rt.source_commit) -or
-      $man.files.'runtime/brt/radiance.exe' -eq $man.files.'bin/radiance.exe') {
+      -not $man.source_commit.Equals($rt.source_commit)) {
     return 'invalid Brilliance Runtime identity'
   }
-  $required = @('runtime/brt/radiance.exe', 'bin/radiance.exe', 'libexec/brilliance/native-local.yaml')
+  if ($schema -eq 4) {
+    if ($rt.modules -isnot [array] -or $rt.modules.Count -ne $UpdRankModules.Count) {
+      return 'invalid Brilliance Runtime identity'
+    }
+    for ($i = 0; $i -lt $UpdRankModules.Count; $i++) {
+      if ($rt.modules[$i] -isnot [string] -or -not $UpdRankModules[$i].Equals($rt.modules[$i])) {
+        return 'invalid Brilliance Runtime identity'
+      }
+    }
+  }
+  $binaries = @($rt.supervisor, $rt.rank) + $dlls
+  $required = $binaries + 'libexec/brilliance/native-local.yaml'
   if ($man.PSObject.Properties['edition']) { $required += 'engine/model_plugins.py' }
   if ($UpdEdition -eq 'full') { $required += 'dashboard/model_plugins.py' }
   foreach ($rel in $required) {
     if (-not $man.files.$rel) { return "$rel is not in MANIFEST.json" }
   }
+  if (-not (Test-UpdDistinctBinaries $man.files $binaries)) { return 'invalid Brilliance Runtime identity' }
   $expected = @{'runtime/brt/radiance.exe' = $true}
   foreach ($name in @($names -like 'bin/*.dll')) {
+    if ($name -in $dlls) { continue }
     $dll = $name.Substring(4)
     if ($dll -in 'WebView2Loader.dll','amdhip64_7.dll','amd_comgr.dll','rocm_kpack.dll') { continue }
     $expected["runtime/brt/$dll"] = $true
@@ -727,6 +785,17 @@ function Test-UpdRuntime($man) {
   }
 }
 function Test-UpdRuntimeTree([string]$dir, $man) {
+  # Rollback tolerates user files, but never unmanaged private DLLs beside the rank.
+  if (-not (Test-UpdSafePath $dir 'bin' -AllowMissing)) { return 'unsafe or linked managed path: bin' }
+  $bin = Join-Path $dir 'bin'
+  if ([IO.Directory]::Exists($bin)) {
+    foreach ($path in [IO.Directory]::GetFileSystemEntries($bin)) {
+      $rel = 'bin/' + [IO.Path]::GetFileName($path)
+      if ($rel -notmatch $UpdPrivateFile) { continue }
+      if (-not (Test-UpdSafePath $dir $rel)) { return "unsafe or linked managed path: $rel" }
+      if (-not $rel.Equals($man.files.PSObject.Properties[$rel].Name)) { return "$rel is not in MANIFEST.json" }
+    }
+  }
   if (-not (Test-UpdSafePath $dir 'runtime/brt' -AllowMissing)) { return 'unsafe or linked runtime/brt' }
   $privateDir = Join-Path $dir 'runtime\brt'
   if (-not (Test-Path -LiteralPath $privateDir)) { return }

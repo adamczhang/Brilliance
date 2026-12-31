@@ -9,6 +9,7 @@
 
 #include "cpp-httplib/httplib.h"
 
+#include <cerrno>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -1308,17 +1309,30 @@ TEST(a_realtime_message_over_the_bound_closes_the_socket) {
         f.append(n, 'x');
         return f;
     };
-    auto received = [](int fd, int timeout_ms) {
+    /* Brilliance: use one budget for the socket and the reply. A shorter socket
+     * timeout can leave the first reply queued for the oversized-frame check. */
+    constexpr int reply_seconds = 5;
+    enum class Reply { invalid_json, closed, unexpected };
+    auto received = [=](int fd) {
         std::string got;
         char buf[4096];
-        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(reply_seconds);
         while (std::chrono::steady_clock::now() < until) {
             const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
-            if (n <= 0) break;
+            if (n <= 0) {
+                // An unread oversized frame can cause a reset. A timeout proves no closure.
+                if (n == 0) return Reply::closed;
+#if defined(_WIN32)
+                if (WSAGetLastError() == WSAECONNRESET) return Reply::closed;
+#else
+                if (errno == ECONNRESET) return Reply::closed;
+#endif
+                break;
+            }
             got.append(buf, (size_t)n);
-            if (has(got, "invalid_json")) break;
+            if (has(got, "invalid_json")) return Reply::invalid_json;
         }
-        return got;
+        return Reply::unexpected;
     };
     /* Brilliance: a browser opens a socket to any host with no preflight, so another origin's page
      * is refused at the upgrade; the server's own page is not. */
@@ -1333,7 +1347,7 @@ TEST(a_realtime_message_over_the_bound_closes_the_socket) {
         CHECK(has(response_head(up), answer));
         sock_close(up);
     }
-    const int fd = dial(srv->port(), 2);
+    const int fd = dial(srv->port(), reply_seconds);
     REQUIRE(fd >= 0);
     CHECK(send_all(fd, "GET /v1/realtime HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\n"
                        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
@@ -1341,10 +1355,10 @@ TEST(a_realtime_message_over_the_bound_closes_the_socket) {
     CHECK(has(response_head(fd), " 101 "));
     /* Under the bound a message that is not JSON is read and answered with an error... */
     CHECK(send_all(fd, frame((size_t)1 << 20)));
-    CHECK(has(received(fd, 5000), "invalid_json"));
+    CHECK(received(fd) == Reply::invalid_json);
     /* ...and over it the connection is closed, the message unread. */
     send_all(fd, frame((size_t)3 << 20));
-    CHECK(!has(received(fd, 5000), "invalid_json"));
+    CHECK(received(fd) == Reply::closed);
     sock_close(fd);
 
     srv->stop();

@@ -57,8 +57,8 @@ def version(s) -> Version | None:
 
 def installed_version(s) -> Version | None:
     v = version(s)
-    # This published respin counts as stable only when already installed.
-    return v._replace(pre="") if v and v.text == "2026.12.18-r2" else v
+    # Never offer the original same-day build as an upgrade to an installed respin.
+    return v._replace(pre="") if v and v.text in {"2026.12.18-r2", "2026.12.30-r2"} else v
 
 
 def compare(a: Version, b: Version) -> int:

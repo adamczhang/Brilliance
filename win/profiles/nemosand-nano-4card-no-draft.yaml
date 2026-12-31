@@ -17,7 +17,7 @@ scheduler:
   load-timeout: 600s
 models:
   nemosand:
-    model: D:/models/hf/dad-vibes/NemoSand-Nano-KTQ_H385-Q8_0-Radiance/NemoSand-Nano-KTQ_H385-Q8_0-Radiance.rad
+    model: brl://hf/dad-vibes/NemoSand-Nano-KTQ_H385-Q8_0-Radiance/NemoSand-Nano-KTQ_H385-Q8_0-Radiance.rad
     no-prefix-cache: true
     tp: 4
     tp-wire: exact

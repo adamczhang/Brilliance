@@ -178,7 +178,7 @@ function UpdMockProducts([string]$dir, $m) {
     $owner = UpdOwner $path
     if ($owner -eq 'updater') { $groups.updater += $path }
     elseif ($owner -in 'desktop', 'upi', 'goose') { $groups.desktop += $path }
-    elseif ($owner -eq 'betterbench' -or $path -eq 'share/radiance/quantizers/libquant.dll') { $groups.diagnostics += $path }
+    elseif ($owner -eq 'betterbench' -or $path -match $UpdProductDiagnostics) { $groups.diagnostics += $path }
     else { $groups.server += $path }
   }
   $products = [ordered]@{}
@@ -264,10 +264,12 @@ New-Item -ItemType Directory $env:LOCALAPPDATA | Out-Null
 $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
 
 # A package folder of version $ver: what -Update checks for, and the scripts under test.
+$script:rankModules = @('service','diagnostics') |
+  ForEach-Object { "bin/brl_$_.dll" }
 function New-Package([string]$dir, [string]$ver, [switch]$MissingScheduler, [string]$Variant = '',
                      [switch]$BundledAcp, [string[]]$OmitFiles = @(), [switch]$WithLegacyCli, [switch]$EmptyStub,
                      [switch]$Components, [switch]$BadComponents, [switch]$Combined, [switch]$Retired,
-                     [string]$Edition = '') {
+                     [string]$Edition = '', [switch]$SplitEngine) {
   $server = $Edition -ceq 'server'
   if ($server) { $Components = $true; $MissingScheduler = $true }
   $useUpi = $Components -and -not ($server -or $Combined -or $BundledAcp)
@@ -359,6 +361,13 @@ exit $LASTEXITCODE
       WriteText (Join-Path $dir $name) "stub $name $ver"
     }
   }
+  if ($SplitEngine) {
+    foreach ($rel in (@('bin/brl_engine.dll') + $script:rankModules)) {
+      WriteText (Join-Path $dir $rel) "stub $rel $ver"
+      if (-not $server) { WriteText (Join-Path $dir ($rel -replace '\.dll$', '.map')) "map $rel $ver" }
+    }
+    if (-not $server) { WriteText "$dir\bin\radiance.map" "map radiance $ver" }
+  }
   if ($brt) {
     WriteText "$dir\runtime\brt\radiance.exe" "stub supervisor $ver"
     WriteText "$dir\libexec\brilliance\native-local.yaml" "stub local $ver"
@@ -372,6 +381,7 @@ exit $LASTEXITCODE
   }
   $suffix = if ($Variant) { "-$Variant" } elseif ($Edition) { "-$Edition" } else { '' }
   $m = [ordered]@{ package = "Brilliance-$ver-abcdef1-win64$suffix"; brilliance = $ver; files = $files }
+  if ($SplitEngine) { $m.developer_inputs = $true }
   if ($Edition) { $m.edition = $Edition }
   if ($useUpi) { $m.upi = [ordered]@{ version = '0.5.15'; sha256 = $files.'tools/upi/upi.exe' } }
   if ($server -or $ver -match '^2027\.(05|06)\.') {
@@ -388,6 +398,11 @@ exit $LASTEXITCODE
   if ($brt) {
     $m.brilliance_runtime = @{schema=2; mode='integrated'; device='brt-hip'; supervisor='runtime/brt/radiance.exe';
                               rank='bin/radiance.exe'; source_commit=$m.source_commit}
+    if ($SplitEngine) {
+      $m.brilliance_runtime.schema = 4
+      $m.brilliance_runtime.engine = 'bin/brl_engine.dll'
+      $m.brilliance_runtime.modules = $script:rankModules
+    }
   }
   if ($BundledAcp -and -not $MissingScheduler) {
     $m.goose_scheduler = @{runtime='native-acp'; delivery='bundled-acp'; launcher_sha256=$files.'tools/goose/goose.exe'}
@@ -417,7 +432,7 @@ function Add-Release([string]$ver, [switch]$Pre, [switch]$BadSha, [switch]$NoSha
                      [string]$InsideVariant = '', [switch]$BundledAcp, [string[]]$OmitFiles = @(), [switch]$WithLegacyCli, [switch]$EmptyStub,
                      [switch]$Components, [switch]$BadComponents, [switch]$Retired,
                      [string]$Edition = 'full', [string]$InsideEdition = '', [string]$InjectPath = '',
-                     [switch]$Bootstrap, [scriptblock]$MutateManifest) {
+                     [switch]$Bootstrap, [scriptblock]$MutateManifest, [switch]$SplitEngine) {
   $suffix = if ($Bootstrap) { '' } elseif ($Variant) { "-$Variant" } else { "-$Edition" }
   $name = "Brilliance-$ver-abcdef1-win64$suffix.zip"
   if ($Bootstrap) { $Edition = '' }
@@ -426,7 +441,7 @@ function Add-Release([string]$ver, [switch]$Pre, [switch]$BadSha, [switch]$NoSha
   $inside = $(if ($InsideVariant -eq 'none') { '' } elseif ($InsideVariant) { $InsideVariant } else { $Variant })
   New-Package $stage $(if ($ClaimVer) { $ClaimVer } else { $ver }) -MissingScheduler:$MissingScheduler -Variant $inside `
               -BundledAcp:$BundledAcp -OmitFiles $OmitFiles -WithLegacyCli:$WithLegacyCli -EmptyStub:$EmptyStub `
-              -Components:$Components -BadComponents:$BadComponents -Retired:$Retired -Edition $InsideEdition
+              -Components:$Components -BadComponents:$BadComponents -Retired:$Retired -Edition $InsideEdition -SplitEngine:$SplitEngine
   if ($Bootstrap -or $MutateManifest) {
     $m = ReadJson "$stage\MANIFEST.json"
     if ($Bootstrap) { $m | Add-Member -NotePropertyName handoff -NotePropertyValue 'legacy-to-full' }
@@ -658,7 +673,97 @@ function Snapshot([string]$dir) {
   return (($out | Sort-Object) -join "`n")
 }
 
+# One focused check over the shared Full/Server runtime fixtures, invoking
+# update.ps1's independent validator functions on every positive and negative case.
+function Check-UpdSharedRuntimeFixtures([string]$root) {
+  . (Join-Path $win 'libexec\update.ps1')
+  Check ('bin/radiance.map' -match $UpdProductDiagnostics) 'Diagnostics owns the launcher map'
+  foreach ($rel in (@('bin/brl_engine.dll') + $script:rankModules)) {
+    Check (($rel -replace '\.dll$', '.map') -match $UpdProductDiagnostics -and
+           $rel -notmatch $UpdProductDiagnostics) "Diagnostics owns the map and Server keeps $rel"
+  }
+  Install-RuntimeFixtures $root
+  $index = ReadJson (Join-Path $root 'index.json')
+  foreach ($edition in 'full','server') {
+    foreach ($mutation in 'pass','module_order','module_hash_collision','missing_module','supervisor_copy','extra_module','wrong_maps') {
+      Check ($null -ne $index.PSObject.Properties["$edition-$mutation"]) "$edition includes the $mutation fixture"
+    }
+  }
+  foreach ($case in $index.PSObject.Properties.Name) {
+    $row = $index.$case
+    $UpdEdition = $row.edition
+    $UpdSuffix = "-$UpdEdition"
+    $stage = Join-Path $root $case
+    $m = ReadJson (Join-Path $stage 'MANIFEST.json')
+    $errors = @(Test-UpdRuntime $m) + @(Test-UpdRuntimeTree $stage $m)
+    Check (($errors -join ', ') -ceq $row.updater) "shared runtime fixture $case expected '$($row.updater)', got '$errors'"
+    if ($case -notlike '*-pass') { continue }
+    $mutations = [ordered]@{
+      'missing engine field' = { $rt.PSObject.Properties.Remove('engine') }
+      'wrong engine path' = { $rt.engine = 'bin/BRL_ENGINE.dll' }
+      'extra key' = { $rt | Add-Member -NotePropertyName extra -NotePropertyValue 1 }
+      'missing engine file' = { $m.files.PSObject.Properties.Remove($rt.engine) }
+      'missing modules field' = { $rt.PSObject.Properties.Remove('modules') }
+      'scalar modules field' = { $rt.modules = $rt.modules[0] }
+      'short modules array' = { $rt.modules = @($rt.modules[0]) }
+      'extra module entry' = { $rt.modules += $rt.engine }
+      'duplicate module entry' = { $rt.modules[0] = $rt.modules[1] }
+      'wrong module case' = { $rt.modules[0] = 'bin/BRL_SERVICE.dll' }
+      'nested module array' = { $rt.modules[0] = @($rt.modules[0]) }
+      'module matches engine' = { $m.files.'bin/brl_service.dll' = $m.files.'bin/brl_engine.dll' }
+      'module matches module' = { $m.files.'bin/brl_diagnostics.dll' = $m.files.'bin/brl_service.dll'.ToUpperInvariant() }
+      'module matches supervisor' = { $m.files.'bin/brl_service.dll' = $m.files.'runtime/brt/radiance.exe' }
+      'misplaced module' = { $m.files | Add-Member -NotePropertyName 'tools/BRL_DIAGNOSTICS.dll' -NotePropertyValue ('b' * 64) }
+      'schema 3 with modules' = { $rt.schema = 3; $rt.PSObject.Properties.Remove('modules') }
+      'engine matches rank' = { $m.files.'bin/brl_engine.dll' = $m.files.'bin/radiance.exe'.ToUpperInvariant() }
+      'engine matches supervisor' = { $m.files.'bin/brl_engine.dll' = $m.files.'runtime/brt/radiance.exe' }
+      'rank matches supervisor' = { $m.files.'bin/radiance.exe' = $m.files.'runtime/brt/radiance.exe' }
+      'private engine copy' = {
+        $m.files | Add-Member -NotePropertyName 'runtime/brt/brl_engine.dll' -NotePropertyValue $m.files.'bin/brl_engine.dll'
+      }
+      'schema 2 with engine' = { $rt.schema = 2; $rt.PSObject.Properties.Remove('engine') }
+    }
+    if ($UpdEdition -eq 'full') {
+      $mutations['missing launcher map'] = { $m.files.PSObject.Properties.Remove('bin/radiance.map') }
+    }
+    foreach ($fault in $mutations.Keys) {
+      $m = ReadJson (Join-Path $stage 'MANIFEST.json')
+      $rt = $m.brilliance_runtime
+      & ($mutations[$fault])
+      Check (@(Test-UpdRuntime $m).Count -eq 1) "$case refuses $fault"
+    }
+    $m = ReadJson (Join-Path $stage 'MANIFEST.json')
+    $rt = $m.brilliance_runtime
+    foreach ($rel in $rt.modules) {
+      $m.files.PSObject.Properties.Remove($rel)
+      $m.files.PSObject.Properties.Remove(($rel -replace '\.dll$', '.map'))
+    }
+    $rt.PSObject.Properties.Remove('modules')
+    $rt.schema = 3
+    Check (@(Test-UpdRuntime $m).Count -eq 0) "$case accepts historical schema 3"
+    Check (@(Test-UpdRuntimeTree $stage $m).Count -eq 1) "$case refuses private files left beside a schema 3 rank"
+    $m | Add-Member -NotePropertyName verified_inputs -NotePropertyValue @{}
+    Check (@(Test-UpdRuntime $m).Count -eq 1) "$case refuses a current package downgraded to schema 3"
+
+    $m = ReadJson (Join-Path $stage 'MANIFEST.json')
+    $UpdSuffix = if ($UpdEdition -eq 'server') { '-server-cpu' } else { '-cpu' }
+    $m.package = 'Brilliance-win64' + $UpdSuffix
+    $m.PSObject.Properties.Remove('brilliance_runtime')
+    foreach ($rel in @($m.files.PSObject.Properties.Name -like 'runtime/brt/*')) { $m.files.PSObject.Properties.Remove($rel) }
+    Check (@(Test-UpdRuntime $m).Count -eq 0) "$case accepts split CPU without a supervisor"
+    $m.files.'bin/brl_diagnostics.dll' = $m.files.'bin/radiance.exe'
+    Check (@(Test-UpdRuntime $m).Count -eq 1) "$case CPU refuses duplicate image hashes"
+    $m.files.PSObject.Properties.Remove('bin/brl_diagnostics.dll')
+    Check (@(Test-UpdRuntime $m).Count -eq 1) "$case CPU refuses partial modules"
+    foreach ($rel in @($m.files.PSObject.Properties.Name -match $UpdPrivateFile)) { $m.files.PSObject.Properties.Remove($rel) }
+    Check (@(Test-UpdRuntime $m).Count -eq 0) "$case accepts historical CPU without private DLLs"
+    $m | Add-Member -NotePropertyName developer_inputs -NotePropertyValue $true
+    Check (@(Test-UpdRuntime $m).Count -eq 1) "$case refuses a current CPU package missing every private DLL"
+  }
+}
+
 function Test-Upgrade {
+  Check-UpdSharedRuntimeFixtures (Join-Path $tmp 'runtime validator fixtures')
   # ============================================================== a fresh unzipped package
   $Root = Join-Path $tmp 'Brilliance 0.4.2 here'
   New-Package $Root '0.4.2'
@@ -1040,8 +1145,8 @@ function Test-Upgrade {
   }
 
   Add-Release '2027.06.12' -Bootstrap
-  Add-Release '2027.06.12' -Edition server -AddAsset
-  Add-Release '2027.06.12' -Edition full -Components -AddAsset
+  Add-Release '2027.06.12' -Edition server -AddAsset -SplitEngine
+  Add-Release '2027.06.12' -Edition full -Components -AddAsset -SplitEngine
   Add-Release '2027.06.13-rc.1' -Pre -Bootstrap
   Add-Release '2027.06.13-rc.1' -Pre -Components -AddAsset
   Add-Release '2027.06.13-rc.1' -Pre -Edition server -AddAsset
@@ -1090,10 +1195,13 @@ function Test-Upgrade {
   WriteText "$sv\profiles\local.yaml" '# my profile'
   $r = Run "$sv\serve.ps1" @('-Update')
   Check ($r.Rc -eq 0 -and (ReadJson "$sv\current\MANIFEST.json").edition -ceq 'server' -and
+         (Test-Path "$sv\current\bin\brl_engine.dll") -and -not (Test-Path "$sv\current\runtime\brt\brl_engine.dll") -and
          (Test-Path "$sv\user\profiles\local.yaml") -and (Test-Path "$sv\Updater.exe") -and
          (Test-Path "$sv\Brilliance Server.cmd") -and -not (Test-Path "$sv\Brilliance Desktop.exe") -and
          -not (Has ([IO.File]::ReadAllText("$sv\README.txt")) 'Desktop')) "Server migrates with its launchers and profiles: $($r.Out)"
   WriteText "$sv\current\bin\radiance.exe" 'damaged'
+  [IO.File]::Delete("$sv\current\bin\brl_engine.dll")
+  [IO.File]::Delete("$sv\current\bin\brl_diagnostics.dll")
   $paired = $script:releases
   Add-Release '2027.06.12' -Edition server -InsideEdition full -Components
   $r = Upd "$sv\current" @('-Repair')
@@ -1115,8 +1223,15 @@ function Test-Upgrade {
   $r = Upd "$sv\versions\2027.06.11" @('-WhatIf')
   Check ($r.Rc -eq 1 -and (Has $r.Out 'wrong edition')) "an inactive Full cannot drive a Server update: $($r.Out)"
   WriteText $priorMf $serverManifest
+  $strayEngine = "$sv\versions\2027.06.11\bin\brl_engine.dll"
+  WriteText $strayEngine 'unmanaged'
+  $r = Upd "$sv\current" @('-Rollback')
+  Check ($r.Rc -eq 1 -and (Has $r.Out 'bin/brl_engine.dll is not in MANIFEST.json') -and
+         (LinkTarget "$sv\current") -eq "$sv\versions\2027.06.12") "schema 2 rollback rejects an unlisted engine: $($r.Out)"
+  [IO.File]::Delete($strayEngine)
   $r = Run "$sv\serve.ps1" @('-Update', '-Rollback')
   Check ($r.Rc -eq 0 -and (LinkTarget "$sv\current") -eq "$sv\versions\2027.06.11" -and
+         -not (Test-Path "$sv\current\bin\brl_engine.dll") -and
          -not (Test-Path "$sv\Brilliance Desktop.exe")) "Server rolls back to Server: $($r.Out)"
   $kernel = "$sv\current\share\radiance-ktq\kernels\ktqi.dll"
   WriteText $kernel 'damaged'
@@ -1460,7 +1575,7 @@ function Test-Repair {
            ($insp.products | ConvertTo-Json -Depth 5 -Compress) -ceq $expectedProducts) 'Full -Inspect reports all four product contracts'
 
     $cpuDir = Join-Path $tmp 'standalone cpu'
-    New-Package $cpuDir '2027.05.01' -Components -Variant 'cpu'
+    New-Package $cpuDir '2027.05.01' -Components -Variant 'cpu' -SplitEngine
     $r = Upd $cpuDir @('-Verify')
     $cpuInfo = $r.Out | ConvertFrom-Json
     Check ($r.Rc -eq 0 -and $cpuInfo.components.providers.ktq -ceq 'ktq' -and

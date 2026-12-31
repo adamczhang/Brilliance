@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <fstream>
 #include <map>
 #include <memory>
 #include <string>
@@ -1940,6 +1941,102 @@ TEST(duration_cap_yaml_fanout_guard_misplaced_queue_reserve_and_yaml12_types) {
     CHECK_EQ(wmeta.size(), (size_t)200);
     CHECK_EQ(wmeta.at("k0").get<int>(), 0);
     CHECK_EQ(wmeta.at("k199").get<int>(), 199);
+}
+
+/* Portable model references: the shared table tests/portable_model_refs.tsv is read by both
+ * this test and win/tests/model_files_test.py (contract in win/SERVER.md). Direct native
+ * configuration expands a valid reference against hf_default_download_dir() alone -- no
+ * settings, aliases or fallback roots. The Windows manager resolves the syntax over its
+ * stores before launch. */
+// Windows prefers BRILLIANCE_HF_CACHE. Other hosts use the XDG location.
+#if defined(_WIN32)
+static const char* portable_root = "/hf/store/";
+#else
+static const char* portable_root = "/hf/store/radiance/hf/";
+#endif
+
+static std::string portable_unescape(std::string s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\\' && i + 1 < s.size()) {
+            if (s[i + 1] == 't') { out.push_back('\t'); ++i; continue; }
+            if (s[i + 1] == 's') { out.push_back(' '); ++i; continue; }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+TEST(portable_model_reference_shares_the_python_component_rules) {
+    const radtest::ScopedEnv cache("BRILLIANCE_HF_CACHE", "/hf/store");
+    const radtest::ScopedEnv xdg("XDG_CACHE_HOME", "/hf/store");
+    std::ifstream in(RAD_CHAT_FIXTURES "/../../portable_model_refs.tsv", std::ios::binary);
+    REQUIRE(in.is_open());
+    int valid = 0, invalid = 0;
+    for (std::string line; std::getline(in, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        const size_t tab = line.find('\t');
+        REQUIRE(tab != std::string::npos);
+        const std::string expected = line.substr(0, tab);
+        const std::string relative = portable_unescape(line.substr(tab + 1));
+        const std::string ref = "brl://hf/" + relative;
+        fleet::FleetConfig fc;
+        if (expected == "valid") {
+            ++valid;
+            REQUIRE_EQ(yload("models:\n  a: {model: '" + ref + "'}\n", &fc), RAD_OK);
+            CHECK_EQ(fc.models[0].cfg.model, portable_root + relative);
+        } else {
+            REQUIRE_EQ(expected, "invalid");
+            ++invalid;
+            CHECK_EQ(yload("models:\n  a: {model: '" + ref + "'}\n", &fc), RAD_E_INVAL);
+        }
+    }
+    CHECK(valid >= 4);
+    CHECK(invalid >= 20);
+    /* Exercise control-character rejection without YAML scalar rules in the way. */
+    {
+        const radtest::ScopedEnv path("BRILLIANCE_MODEL_PATH", "brl://hf/org/m\tr.rad");
+        fleet::FleetConfig fc;
+        CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &fc), RAD_E_INVAL);
+    }
+}
+
+TEST(portable_model_reference_expands_every_model_path_field) {
+    const radtest::ScopedEnv cache("BRILLIANCE_HF_CACHE", "/hf/store");
+    const radtest::ScopedEnv xdg("XDG_CACHE_HOME", "/hf/store");
+    const std::string store = portable_root;
+    const std::string yaml =
+        "models:\n  alpha:\n"
+        "    model: brl://hf/org/model/m.rad\n"
+        "    draft-model: brl://hf/org/draft/d.rad\n"
+        "    weight-sidecar: brl://hf/org/side/s.rad\n"
+        "    override-chat-template: brl://hf/org/chat/t.jinja\n"
+        "    plugin-options:\n      qwen4exp_fp8:\n"
+        "        looper-adapter: brl://hf/org/adapt/a.safetensors\n"
+        "  beta:\n    model: brl://hf/org/beta/rev-2/b.rad\n";
+    fleet::FleetConfig fc;
+    REQUIRE_EQ(yload(yaml, &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), (size_t)2);
+    CHECK_EQ(fc.models[0].cfg.model, store + "org/model/m.rad");
+    CHECK_EQ(fc.models[0].cfg.draft_model, store + "org/draft/d.rad");
+    CHECK_EQ(fc.models[0].cfg.weight_sidecar, store + "org/side/s.rad");
+    CHECK_EQ(fc.models[0].cfg.override_chat_template, store + "org/chat/t.jinja");
+    CHECK_EQ(fc.models[0].cfg.plugin_options.at("qwen4exp_fp8").at("looper-adapter").value,
+             store + "org/adapt/a.safetensors");
+    CHECK_EQ(fc.models[1].cfg.model, store + "org/beta/rev-2/b.rad");
+
+    /* A concrete per-model override from the manager wins over the profile's portable entry,
+     * and BRILLIANCE_HF_CACHE still pins the one root used for other portable references. */
+    {
+        const radtest::ScopedEnv name("BRILLIANCE_MODEL_NAME", "beta");
+        const radtest::ScopedEnv path("BRILLIANCE_MODEL_PATH", "/other/store/org/beta/other.rad");
+        fleet::FleetConfig overridden;
+        REQUIRE_EQ(yload(yaml, &overridden), RAD_OK);
+        REQUIRE_EQ(overridden.models.size(), (size_t)2);
+        CHECK_EQ(overridden.models[0].cfg.model, store + "org/model/m.rad");
+        CHECK_EQ(overridden.models[1].cfg.model, "/other/store/org/beta/other.rad");
+    }
 }
 
 RAD_TEST_MAIN()

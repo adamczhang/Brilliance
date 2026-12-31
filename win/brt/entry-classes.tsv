@@ -26,12 +26,12 @@
 # An executable that imports the HIP runtime or carries the gate and is not here fails the
 # inventory, as does one whose binary contradicts its class.
 executable	entry	class	install	owner	source	anchor	reason
-radiance	console	host	package	radiance	core/main.cpp	return radiance_hosted(argc, argv);	Every command line after the three startup verbs (--config, --check, --machine-report, --ppc-probe, --ppc-advise, --estimate-gpu-memory): radiance_hosted runs process_bootstrap before radiance_main reads it.
-radiance	--service	host	package	radiance	core/main.cpp	rad::os::service_main(argc, argv, radiance_hosted)	The Windows service: the host starts on the service thread through radiance_hosted, after --env-from-file has set the service's variables.
-radiance	--ppc-rank	host	package	radiance	core/main.cpp	!std::strcmp(argv[i], "--ppc-rank")	A process-per-card rank or pipeline stage is the same main: radiance_hosted starts its host before radiance_main reads --ppc-rank.
-radiance	--list-cards	host	package	radiance	core/main.cpp	return list_cards_hosted(argc, argv);	The card probe asks HIP directly (win/device/list_cards.cpp), so list_cards_hosted starts its host before the command line and before any HIP call.
-radiance	--send-ctrl-break	none	package	radiance	core/main.cpp	return rad::os::send_ctrl_break_main(argc, argv);	Startup verb run before any host for win\tools\stop-server.ps1: console signals only, never the device.
-radiance	--service-config	none	package	radiance	core/main.cpp	return rad::os::service_config_main(argc, argv);	Startup verb run before any host for serve.ps1 -Install: service settings only, never the device.
+radiance	console	host	package	radiance	core/entry/windows_host.cpp	return radiance_hosted(argc, argv);	Every command line after the three startup verbs (--config, --check, --machine-report, --ppc-probe, --ppc-advise, --estimate-gpu-memory): radiance_hosted runs process_bootstrap before radiance_main reads it.
+radiance	--service	host	package	radiance	core/entry/windows_host.cpp	rad::os::service_main(argc, argv, radiance_hosted)	The Windows service: the host starts on the service thread through radiance_hosted, after --env-from-file has set the service's variables.
+radiance	--ppc-rank	host	package	radiance	core/entry/windows_host.cpp	return radiance_entry(argc, argv);	A process-per-card rank or pipeline stage is the same main: radiance_hosted starts its host before radiance_main reads --ppc-rank.
+radiance	--list-cards	host	package	radiance	core/entry/windows_host.cpp	return list_cards_hosted(argc, argv);	The card probe asks HIP directly (win/device/list_cards.cpp), so list_cards_hosted starts its host before the command line and before any HIP call.
+radiance	--send-ctrl-break	none	package	radiance	core/entry/windows_host.cpp	return rad::os::send_ctrl_break_main(argc, argv);	Startup verb run before any host for win\tools\stop-server.ps1: console signals only, never the device.
+radiance	--service-config	none	package	radiance	core/entry/windows_host.cpp	return rad::os::service_config_main(argc, argv);	Startup verb run before any host for serve.ps1 -Install: service settings only, never the device.
 rad-convert	*	host	package	radiance	tools/rad_convert.cpp	brl::brt::process_bootstrap("rad-convert", &why)	Host-only conversion: its host refuses a selection at entry, then HIP_VISIBLE_DEVICES=-1 and dev_host_only keep HIP unasked; --gpus is refused.
 rad-info	--plugins	gate	package	radiance	tools/rad_info.cpp	if (plugins) return print_plugins(home);	The plugin load marks device code (dev_code_mark) before any dlopen, and that first device call passes the gate.
 rad-info	<container>	none	package	radiance	tools/rad_info.cpp	int s = f.open(path.c_str());	The container modes (the listing, --meta, --vocab, --recipe, --planes, --unreferenced) read the .rad file only.
@@ -39,7 +39,7 @@ rad-kbench	*	gate	package	radiance	tools/rad_kbench.cpp	if (o_.skip_without_card
 rad-tune	*	gate	not-packaged	radiance	tools/rad_tune.cpp	rad_dev_props(0, &dp0)	Kernel tuning: the plugin load and rad_dev_props pass the gate first. win\package.ps1 removes it from the package.
 rad-sidecar	--quant, --recipe	gate	package	radiance	tools/rad_sidecar.cpp	if (!recipe.rules().empty() && rad_load_quantizers(reg, home) < 0) return 1;	A recipe loads the quantizers, whose device-code mark passes the gate before the model is opened (whether it should be host-only like rad-convert is open: O1).
 rad-sidecar	--add, --mmproj	none	package	radiance	tools/rad_sidecar.cpp	return rad_sidecar_mmproj(in, mmproj, out, longest_edge, plan_only) < 0 ? 1 : 0;	--mmproj, and --add with no rule, quantise nothing and never reach dispatch.
-rad-drafter	*	gate	package	brilliance	tools/rad_drafter.cpp	if (rad_load_quantizers(reg, home) < 0) return 1;	The quantizer load, after its input is read, passes the gate before any backend (O1 as for rad-sidecar).
+rad-drafter	*	gate	not-packaged	brilliance	tools/rad_drafter.cpp	if (rad_load_quantizers(reg, home) < 0) return 1;	Source-only EAGLE converter on Windows. The quantizer load passes the gate before any backend.
 rad-chatparse	serve	gate	build-tree	radiance	tools/chatparse_serve.cpp	if (rad_tools_load_plugins(home.empty() ? rad_home(hierarchy, &f) : home, hierarchy,	Serve mode with a plugin (the default) loads the architecture plugin, which passes the gate.
 rad-chatparse	<other modes>	none	build-tree	radiance	tools/rad_chatparse.cpp	int serve_main(int argc, char** argv);	The parse and check modes read text only.
 rad-yaml	*	none	package	radiance	tools/rad_yaml.cpp	usage: rad-yaml FLAGS...	Prints the YAML its flags configure; dispatch is linked but never called. HIP builds still register kernels before main.
@@ -54,7 +54,7 @@ brt_host_test	*	gate	build-tree	brilliance	win/tests/brt_host_test.cpp	-	The run
 brt_ledger_test	*	gate	build-tree	brilliance	win/tests/brt_ledger_test.cpp	-	The session ledger test links the runtime host and gate only, without device dispatch.
 brt_threaded	*	host	build-tree	brilliance	win/brt/threaded_main.cpp	brl::brt::process_bootstrap(	Private HIP validation hosts one monitored threaded TP2 or TP4 launch.
 brt_card_attempt	*	host	build-tree	brilliance	win/tests/brt_card_attempt.cpp	brl::brt::process_bootstrap(	Private HIP TP1 attempt stops at the pre-pool sink.
-brt_card_cli	*	host	build-tree	brilliance	core/main.cpp	brl::brt::process_bootstrap(	Private HIP --config qualification hosts one monitored TP1 attempt in the CLI process.
+brt_card_cli	*	host	build-tree	brilliance	core/entry/windows_host.cpp	brl::brt::process_bootstrap(	Private HIP --config qualification hosts one monitored TP1 attempt in the CLI process.
 brt_card_observe	*	host	build-tree	brilliance	win/tests/brt_card_observe.cpp	brl::brt::process_bootstrap(	Private HIP card observation after process bootstrap and dispatch.
 brt_live_cards_test	*	gate	build-tree	brilliance	win/tests/brt_live_cards_test.cpp	-	This test uses a fake card probe and links the runtime host and gate without device dispatch.
 brt_live_job_room_test	*	gate	build-tree	brilliance	win/tests/brt_live_job_room_test.cpp	-	The read-only job room test links the runtime host and gate without device dispatch.

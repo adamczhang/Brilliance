@@ -16,6 +16,7 @@ WIN = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(WIN), str(WIN / "tests")]
 from engine import components, update, update_verify as verify  # noqa: E402
 from components_test import fixture, h, legacy_manifest, prior_ktq, stage_files  # noqa: E402
+import runtime_fixtures as runtime  # noqa: E402
 
 
 class UpdateVerify(unittest.TestCase):
@@ -208,13 +209,109 @@ class UpdateVerify(unittest.TestCase):
             man["components"] = components.build_components(man)
             self.assertEqual(verify.components_problems(man, edition, ""), ["invalid Brilliance Runtime identity"])
 
+    def test_historical_runtime_rollback(self):
+        man = self.legacy()
+        args = self.root, man["brilliance"], "full", ""
+        host, rank, engine = "runtime/brt/radiance.exe", "bin/radiance.exe", "bin/brl_engine.dll"
+        man["source_commit"] = "a" * 40
+        man["brilliance_runtime"] = dict(schema=2, mode="integrated", device="brt-hip",
+                                         supervisor=host, rank=rank, source_commit=man["source_commit"])
+        for path in (host, "libexec/brilliance/native-local.yaml", "dashboard/model_plugins.py"):
+            man["files"][path] = h(path)
+        stage_files(self.root, man)
+        self.assertEqual(verify.package(*args, hashes=True), [])
+        self.assertEqual(verify.package(*args), [])
+        for marker in ("verified_inputs", "developer_inputs"):
+            self.assertEqual(verify._runtime_problems({**man, marker: {}}, man["files"], "full", ""),
+                             [runtime.INVALID])
+        (self.root / engine).write_bytes(engine.encode())
+        self.assertIn(engine + " is not in MANIFEST.json", verify.package(*args))
+        man["files"][engine] = h(engine)
+        self.write(man)
+        self.assertIn("invalid Brilliance Runtime identity", verify.package(*args))
+        man["brilliance_runtime"].update(schema=3, engine=engine)
+        self.write(man)
+        self.assertEqual(verify.package(*args), [])
+        for name in ("bin/brl_service.dll", "bin/brl_unknown.dll", "runtime/brt/brl_diagnostics.dll"):
+            with self.subTest(unmanaged=name):
+                (self.root / name).write_bytes(b"unmanaged")
+                self.assertIn(name + " is not in MANIFEST.json", verify.package(*args))
+                (self.root / name).unlink()
+        (self.root / engine).write_bytes(b"damaged")
+        self.assertIn(engine + " does not match MANIFEST.json", verify.package(*args))
+        (self.root / engine).unlink()
+        self.assertIn(engine + " is missing", verify.package(*args))
+
+    def test_runtime_identity_is_closed(self):
+        host, rank, engine = "runtime/brt/radiance.exe", "bin/radiance.exe", "bin/brl_engine.dll"
+        modules = list(runtime.MODULES)
+        for edition in ("full", "server"):
+            man = runtime.manifest_for(edition, "pass")
+            rt = man["brilliance_runtime"]
+            files = {p.casefold(): d for p, d in man["files"].items()}
+            self.assertEqual(verify._runtime_problems(man, files, edition, ""), [])
+            for change in (dict(schema=2), dict(schema=3), dict(schema=4.0), dict(schema="4"), dict(schema=5),
+                           dict(engine="bin/BRL_ENGINE.dll"), dict(engine=rank),
+                           dict(engine=[engine]), dict(extra=True), dict(modules=None), dict(modules=modules[0]),
+                           dict(modules=modules[::-1]), dict(modules=modules[:-1]), dict(modules=modules + [engine]),
+                           dict(modules=[modules[0].upper(), *modules[1:]]), dict(modules=[modules[1], *modules[1:]])):
+                with self.subTest(edition=edition, change=change):
+                    altered = dict(man, brilliance_runtime=dict(rt, **change))
+                    self.assertEqual(verify._runtime_problems(altered, files, edition, ""),
+                                     ["invalid Brilliance Runtime identity"])
+            for dest, src in ((rank, host), (engine, host), (engine, rank), (modules[0], host),
+                              (modules[0], rank), (modules[0], engine), (modules[-1], modules[0])):
+                altered = {**files, dest: files[src].upper()}
+                self.assertEqual(verify._runtime_problems(man, altered, edition, ""),
+                                 ["invalid Brilliance Runtime identity"])
+
+    def test_private_inventory(self):
+        for edition in ("full", "server"):
+            for cpu in (True, False):
+                man = runtime.manifest_for(edition, "pass")
+                if cpu:
+                    del man["brilliance_runtime"]
+                    man["package"] = "Brilliance-win64-" + ("cpu" if edition == "full" else "server-cpu")
+                    man["files"] = {p: d for p, d in man["files"].items() if not p.startswith("runtime/brt/")}
+
+                def check(files):
+                    folded = {p.casefold(): d for p, d in files.items()}
+                    return verify._runtime_problems(dict(man, files=files), folded, edition, "")
+
+                files = man["files"]
+                self.assertEqual(check(files), [])
+                man["developer_inputs"] = True
+                self.assertEqual(check(files), [])
+                self.assertEqual(check({p: d for p, d in files.items() if not components.RANK_FILE.search(p)}),
+                                 [runtime.INVALID])
+                required = (runtime.ENGINE, *runtime.MODULES)
+                if edition == "full":
+                    required += runtime.MAPS
+                for missing in required:
+                    with self.subTest(edition=edition, cpu=cpu, missing=missing):
+                        self.assertEqual(check({p: d for p, d in files.items() if p != missing}), [runtime.INVALID])
+                extras = ("runtime/brt/brl_engine.dll", "tools/BRL_ENGINE.dll", "runtime/brt/brl_diagnostics.dll",
+                          "tools/BRL_SERVICE.DLL", r"bin\brl_service.dll", "bin/brl_extra.dll",
+                          "bin/brl_extra.map", "tools/brl_diagnostics.map")
+                if edition == "server":
+                    extras += runtime.MAPS
+                for extra in extras:
+                    with self.subTest(edition=edition, cpu=cpu, extra=extra):
+                        self.assertEqual(check({**files, extra: h(extra)}), [runtime.INVALID])
+                self.assertEqual(check({**files, runtime.MODULES[0]: files[runtime.RANK].upper()}), [runtime.INVALID])
+                if cpu:
+                    man["brilliance_runtime"] = runtime.manifest_for(edition, "pass")["brilliance_runtime"]
+                    self.assertEqual(check(files), [runtime.INVALID])
+
     def test_full_products_and_runtime(self):
         man = fixture()
         files = man["files"]
-        for path in ("libexec/brilliance/native-local.yaml", "dashboard/model_plugins.py"):
+        for path in ("libexec/brilliance/native-local.yaml", "dashboard/model_plugins.py",
+                     runtime.ENGINE, *runtime.MODULES, *runtime.MAPS):
             files[path] = h(path)
         files["runtime/brt/avcodec-62.dll"] = files["bin/avcodec-62.dll"]
-        man["brilliance_runtime"] = dict(schema=2, mode="integrated", device="brt-hip",
+        man["brilliance_runtime"] = dict(schema=4, mode="integrated", device="brt-hip", engine=runtime.ENGINE,
+                                         modules=list(runtime.MODULES),
                                          supervisor="runtime/brt/radiance.exe", rank="bin/radiance.exe",
                                          source_commit=man["source_commit"])
         stage_files(self.root, man)
@@ -224,6 +321,14 @@ class UpdateVerify(unittest.TestCase):
         self.write(man)
         args = self.root, man["brilliance"], "full", ""
         self.assertEqual(verify.package(*args, hashes=True), [])
+        service, diagnostics = runtime.MODULES
+        (self.root / service).write_bytes(diagnostics.encode())
+        (self.root / diagnostics).write_bytes(service.encode())
+        for hashes in (True, False):
+            self.assertCountEqual(verify.package(*args, hashes=hashes),
+                                  [f"{path} does not match MANIFEST.json" for path in runtime.MODULES])
+        for path in runtime.MODULES:
+            (self.root / path).write_bytes(path.encode())
         extra = "runtime/brt/extra.dll"
         (self.root / extra).write_bytes(extra.encode())
         self.assertIn(extra + " is not in MANIFEST.json", verify.package(*args))
@@ -264,6 +369,22 @@ class UpdateVerify(unittest.TestCase):
         self.assertTrue(verify.components_problems(dict(man, variant=None), "server", ""))
         man["files"]["tools/UPI/upi.exe"] = h(3)
         self.assertIn("server edition forbids", verify.components_problems(man, "server", "")[0])
+
+
+class SharedRuntimeFixtures(unittest.TestCase):
+    def test_runtime_manifest_and_tree(self):
+        """Run update_verify's independent runtime checks on the shared fixtures."""
+        with tempfile.TemporaryDirectory(dir=os.environ["RAD_TEST_TMPDIR"]) as tmp:
+            index = runtime.install_all(Path(tmp))
+            self.assertEqual(len(index), len(runtime.EDITIONS) * len(runtime.CASES))
+            for case, row in sorted(index.items()):
+                with self.subTest(case=case):
+                    stage = Path(tmp) / case
+                    man = json.loads((stage / "MANIFEST.json").read_text(encoding="utf-8"))
+                    files = {p.replace("\\", "/").casefold(): v for p, v in man["files"].items()}
+                    errors = verify._runtime_problems(man, files, man["edition"], "")
+                    errors += verify.runtime_tree_problems(stage, man)
+                    self.assertEqual(errors, [row["updater"]] if row["updater"] else [])
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 #include "webview.h"
 
 #include <dwmapi.h>
+#include <bcrypt.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
@@ -223,11 +224,29 @@ public:
         if (!window) win_error(L"Could not create the desktop window");
         apply_theme(theme_);
         place_initial_window();
+        // Paint the native startup status before waiting for Python or WebView2.
+        // READY must not undo a minimize or steal focus back from another app.
+        if (mode_.empty() || mode_ == L"uat") {
+            ShowWindow(window_, restore_maximized_ ? SW_MAXIMIZE : SW_SHOWNORMAL);
+            UpdateWindow(window_);
+        }
 
         try {
             if (!SetTimer(window, Poll, 100, nullptr)) win_error(L"Could not monitor the dashboard companion");
             trace(package_, mode_, L"WINDOW " + std::to_wstring(GetCurrentProcessId()));
-            if (mode_ != L"instance") companion_.start(package_, L"0");
+            if (mode_ != L"instance") {
+                UCHAR bytes[32]{};
+                if (BCryptGenRandom(nullptr, bytes, sizeof bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+                    throw Error{L"Could not initialize the private dashboard session."};
+                constexpr char hex[] = "0123456789abcdef";
+                for (auto b : bytes) {
+                    session_ += hex[b >> 4];
+                    session_ += hex[b & 15];
+                }
+                SecureZeroMemory(bytes, sizeof bytes);
+                companion_.start(package_, L"0");
+                companion_.send("AUTH " + session_ + "\n");
+            }
         } catch (...) {
             DestroyWindow(window);
             throw;
@@ -407,7 +426,7 @@ private:
     }
 
     void activate() {
-        if ((!mode_.empty() && mode_ != L"uat") || (!ready_ && !failed_)) return;
+        if (!mode_.empty() && mode_ != L"uat") return;
         ShowWindow(window_, IsIconic(window_) ? SW_RESTORE : SW_SHOW);
         if (!SetForegroundWindow(window_)) FlashWindow(window_, TRUE);
         if (view_ && loaded_ && !closing_) {
@@ -673,9 +692,6 @@ private:
         port_ = port;
         trace(package_, mode_, L"READY " + std::to_wstring(port));
         if (closing_) return;
-        if (mode_.empty() || mode_ == L"uat") {
-            ShowWindow(window_, restore_maximized_ ? SW_MAXIMIZE : SW_SHOWNORMAL);
-        }
         open_view();
     }
 
@@ -685,7 +701,8 @@ private:
             // Recover outside WebView2's event callback: recovery can destroy the view.
             PostMessageW(window, RecoverView, static_cast<WPARAM>(kind), 0);
         });
-        view_->open(window_, L"http://127.0.0.1:" + std::to_wstring(port_), package_.state() / L"webview2",
+        view_->open(window_, L"http://127.0.0.1:" + std::to_wstring(port_),
+            std::wstring(session_.begin(), session_.end()), package_.state() / L"webview2",
             [this](std::wstring error) {
                 if (closing_) return;
                 if (!error.empty()) {
@@ -847,6 +864,7 @@ private:
     UINT focus_message_;
     UINT taskbar_created_;
     unsigned port_ = 0;
+    std::string session_;
     HWND window_ = nullptr;
     std::unique_ptr<WebView> view_;
     Companion companion_;

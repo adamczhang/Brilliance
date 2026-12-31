@@ -63,7 +63,8 @@ def read(path):
 
 
 def hub_path(path):
-    match = re.fullmatch(r"[A-Za-z]:/models/hf/(.+)", path.replace("\\", "/"))
+    """Hub-relative path from either a legacy <drive>:/models/hf/... or portable brl://hf/... location."""
+    match = re.fullmatch(r"(?:[A-Za-z]:/models/hf/|brl://hf/)(.+)", path.replace("\\", "/"))
     require(match and all(token(p) for p in match[1].split("/")), "Review unexpected model location")
     return match[1]
 

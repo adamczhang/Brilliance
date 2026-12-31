@@ -121,21 +121,47 @@ TEST(ppc_images_requires_startup_and_live_importers) {
         REQUIRE(images::expected(x.family, inv.build_root, inv.homes, files));
         const auto n = inv.images.size();
         const auto root = images::id::path(inv.build_root);
-        unsigned char bases[80]{};
+        const auto exe = files.size() - 1;
+        const auto other = files.size();
+        std::vector<unsigned char> bases(other + 1);
         auto base = [&](size_t i) { return reinterpret_cast<HMODULE>(&bases[i]); };
         std::vector<void*> live(n);
         std::vector<images::Module> mods;
         auto add = [&](size_t i) { mods.push_back({base(i), files.at(i).name}); };
         auto match = [&](bool trusted = true) {
-            return images::match_modules(files, root, base(n+9), live, mods,
+            return images::match_modules(files, root, base(exe), live, mods,
               [&](size_t i, HMODULE h) { return trusted && base(i) == h; });
         };
-        for (size_t i = 1; i <= 9; ++i) if (i != 5) add(n+i);
+        size_t omp = 0;
+        for (size_t i = n+1; i <= exe; ++i) {
+            if (images::id::leaf(files[i].name) == L"libomp.dll") omp = i;
+            else add(i);
+        }
+        REQUIRE(omp);
+        auto startup = [&](bool trusted = true) {
+            return images::id::rank_modules(files, mods,
+                [&](size_t i, HMODULE h) { return trusted && base(i) == h; });
+        };
         REQUIRE(match());
+        REQUIRE(startup());
+        CHECK(!startup(false));
+        for (size_t i = 0; i < mods.size(); ++i) {
+            const auto saved = mods[i];
+            const auto leaf = images::id::leaf(saved.path);
+            if (!images::id::rank_dll(leaf)) continue;
+            mods[i].path = L"C:\\other\\" + std::wstring(leaf);
+            CHECK(!match() && !startup());
+            mods[i] = {base(other), L"C:\\Windows\\normal.dll"};
+            CHECK(!match() && !startup());
+            mods[i] = saved;
+            mods.push_back({base(other), saved.path});
+            CHECK(!match() && !startup());
+            mods.pop_back();
+        }
         CHECK(!match(false));
         for (auto& m : mods) {
             const auto saved = m;
-            m = {base(79), L"C:\\Windows\\normal.dll"};
+            m = {base(other), L"C:\\Windows\\normal.dll"};
             CHECK(!match());
             m = saved;
         }
@@ -147,7 +173,7 @@ TEST(ppc_images_requires_startup_and_live_importers) {
         for (auto name : {L"C:\\else\\amdhip64_8.dll", L"C:\\else\\brilliance_host.dll",
                           L"C:\\fixture\\bin\\extra.dll", L"C:\\else\\avutil-60.dll",
                           L"C:\\else\\LIBOMP.DLL", L"C:\\else\\glm.dll", L""}) {
-            mods.push_back({base(79), name});
+            mods.push_back({base(other), name});
             CHECK(!match());
             mods.pop_back();
         }
@@ -159,9 +185,9 @@ TEST(ppc_images_requires_startup_and_live_importers) {
             CHECK(!match()); // preloaded candidate
             live[i] = base(i);
             CHECK(!match()); // importer without OpenMP
-            add(n+5);
+            add(omp);
             CHECK(match());
-            live[i] = base(79);
+            live[i] = base(other);
             CHECK(!match());
             mods.pop_back();
             mods.pop_back();
@@ -174,12 +200,40 @@ TEST(ppc_images_requires_startup_and_live_importers) {
             live[i] = base(i);
         }
         CHECK(!match());
-        add(n+5);
+        add(omp);
         REQUIRE(match());
         std::swap(mods.front(), mods.back());
         CHECK(match());
         mods.pop_back();
         CHECK(!match());
+    }
+}
+
+TEST(ppc_threaded_images_exclude_rank_dlls) {
+    namespace images = brl::brt::ppc_images::detail;
+    namespace id = images::id;
+    Fixture x(false);
+    const auto& inv = x.inventory;
+    images::List files;
+    REQUIRE(images::expected(x.family, inv.build_root, inv.homes, files));
+    std::erase_if(files, [](const auto& f) { return id::rank_dll(f.role); });
+    const auto root = id::path(inv.build_root);
+    files.back().name = root + L"\\bin\\brt_threaded.exe";
+    REQUIRE(files.size() == 75);
+    std::vector<void*> live(inv.images.size());
+    std::vector<unsigned char> bases(files.size()+1);
+    auto base = [&](size_t i) { return reinterpret_cast<HMODULE>(&bases[i]); };
+    std::vector<images::Module> mods;
+    for (size_t i = live.size(); i < files.size(); ++i) mods.push_back({base(i), files[i].name});
+    auto match = [&] {
+        return images::match_modules<id::Program::Threaded>(files, root, base(files.size()-1), live, mods,
+            [&](size_t i, HMODULE h) { return h == base(i); });
+    };
+    REQUIRE(match());
+    for (auto name : id::kRankDlls) {
+        mods.push_back({base(files.size()), std::wstring(L"C:\\else\\") + name});
+        CHECK(!match());
+        mods.pop_back();
     }
 }
 
@@ -190,7 +244,8 @@ TEST(ppc_images_exact_discovery_and_dependency_order) {
         const auto& inv = x.inventory;
         images::List files;
         REQUIRE(images::expected(x.family, inv.build_root, inv.homes, files));
-        REQUIRE(files.size() == inv.images.size() + 10);
+        REQUIRE(std::size(images::id::kRankDlls) == 3);
+        REQUIRE(files.size() == inv.images.size() + std::size(images::adjacent) + 1);
         for (size_t i = 0; i < inv.images.size(); ++i) {
             const auto& image = inv.images[i];
             CHECK(files[i].name == images::id::path(image.path));
@@ -199,7 +254,9 @@ TEST(ppc_images_exact_discovery_and_dependency_order) {
                                     images::Role::Quantizer));
         }
         for (size_t i = inv.images.size(); i + 1 < files.size(); ++i) {
-            CHECK(files[i].role == images::Role::Adjacent);
+            const auto name = images::id::leaf(files[i].name);
+            CHECK(files[i].role == (name == L"brl_engine.dll" ? images::Role::Engine :
+                  name.starts_with(L"brl_") ? images::Role::Private : images::Role::Adjacent));
             if (i > inv.images.size()) CHECK(files[i-1].name < files[i].name);
         }
         CHECK(files.back().role == images::Role::Exe);
@@ -215,7 +272,8 @@ TEST(ppc_images_compare_all_files_before_projecting_plugins) {
         const auto& inv = x.inventory;
         images::Observation local{inv.binding, {}};
         for (const auto& image : inv.images) local.bytes.push_back(image.sha);
-        for (std::uint8_t i = 100; i < 110; ++i) local.bytes.push_back({i});
+        for (size_t i = 0; i <= std::size(images::detail::adjacent); ++i)
+            local.bytes.push_back({static_cast<std::uint8_t>(100+i)});
         auto peer = local;
         auto manifest = local.bytes;
         order::Inventory out;

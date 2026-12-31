@@ -43,10 +43,10 @@ scheduler:
   load-timeout: 900s
 models:
   mistral-medium-3.5:
-    model: D:/models/hf/dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad/mistral-medium-3.5-128b-q4_k_m.rad
-    weight-sidecar: D:/models/hf/dad-vibes/Mistral-Medium-3.5-128B-vision-rad/mistral-medium-3.5-pixtral-sidecar.rad
+    model: brl://hf/dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad/mistral-medium-3.5-128b-q4_k_m.rad
+    weight-sidecar: brl://hf/dad-vibes/Mistral-Medium-3.5-128B-vision-rad/mistral-medium-3.5-pixtral-sidecar.rad
     # brilliance-fetch-sidecar: dad-vibes/Mistral-Medium-3.5-128B-vision-rad 692a555451219c13cb4ea68a094ae16f798ad06e mistral-medium-3.5-pixtral-sidecar.rad
-    draft-model: D:/models/hf/dad-vibes/Mistral-Medium-3.5-128B-EAGLE-rad/medium-eagle-q8_0.rad
+    draft-model: brl://hf/dad-vibes/Mistral-Medium-3.5-128B-EAGLE-rad/medium-eagle-q8_0.rad
     # brilliance-fetch-draft: dad-vibes/Mistral-Medium-3.5-128B-EAGLE-rad af64657a630958e56277f1b0f311a3c9d484e714 medium-eagle-q8_0.rad
     num-speculative-tokens: 3
     tp: 4

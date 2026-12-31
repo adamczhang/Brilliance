@@ -83,7 +83,7 @@ class HostMemoryTests(unittest.TestCase):
     def test_pool_uses_post_staging_room_at_process_visibility(self):
         profile = self.profile(block())
         def fit(source):
-            return profile_fit(profile.info([], self.win, source), CARDS)
+            return profile_fit(profile.info([], self.win, source), CARDS, 128 * GIB)
         self.assertEqual(fit(SOURCE)["state"], "fits")
         self.assertEqual(fit(SOURCE.replace("4096", "4097"))["state"], "fits")  # whole MiB per rank
         self.assertIn("pin cap", fit(SOURCE.replace("4096", "4098"))["reason"])
@@ -94,13 +94,38 @@ class HostMemoryTests(unittest.TestCase):
         self.assertEqual(fit(ppc.replace("4096", "45056"))["state"], "fits")
         self.assertIn("per rank", fit(ppc.replace("4096", "45060"))["reason"])
 
+    def test_ppc_handoff_is_per_process_and_prefix_can_replicate(self):
+        profile = self.profile(block())
+        text = SOURCE.replace("false", "true") + "    prefix-cache-mib: 4096\n    handoff-pool-mib: 2048\n"
+        item = profile.info([], self.win, text)
+        # 2 GiB of expert pool and 2 GiB of handoff per process. The busiest
+        # rank uses another 2 to 4 GiB depending on sharding and replication.
+        self.assertEqual(item["host_bytes"], 37 * GIB + ROWS)
+        self.assertEqual(profile.switch_host_bytes(text), item["host_bytes"])
+        for room, state in ((6 * GIB - 1, "short"), (6 * GIB, "unknown"),
+                            (8 * GIB - 1, "unknown"), (8 * GIB, "fits")):
+            with self.subTest(room=room):
+                fit = profile_fit(dict(item, pin_room=room), CARDS, 64 * GIB)
+                self.assertEqual(fit["state"], state)
+                if state == "unknown":
+                    self.assertIn("prefix cache", fit["reason"])
+        self.assertEqual(profile_fit(item, CARDS, 37 * GIB)["state"], "short")
+        self.assertEqual(profile_fit(item, CARDS, 37 * GIB + ROWS)["state"], "unknown")
+        self.assertEqual(profile_fit(item, CARDS, 41 * GIB + ROWS)["state"], "fits")
+        one = profile.info([], self.win, text.replace("true", "false"))
+        self.assertEqual(one["host_bytes"], 27 * GIB)
+        self.assertEqual(profile_fit(dict(one, pin_room=10 * GIB), CARDS, 27 * GIB)["state"], "fits")
+        disabled = profile.info([], self.win, text + "    no-prefix-cache: true\n")
+        self.assertEqual(disabled["host_bytes"], 29 * GIB + ROWS)
+        self.assertEqual(disabled["handoff_pool_mib"], 0)
+
     def test_without_the_line_the_pools_decide_the_processes(self):
         profile = self.profile(block())
         auto = SOURCE.replace("  process-per-card: false\n", "  port: 8000\n")
         self.assertEqual(profile.info([], self.win, auto)["pin_ranks"], 1)          # 4 GiB, all the room there is
         self.assertEqual(profile.switch_host_bytes(auto), 21 * GIB)
         for more, extra in ((auto.replace("4096", "4098"), 2), (auto + "    prefix-cache-mib: 1\n", 1),
-                            (auto + "    handoff-pool-mib: 1\n", 1)):
+                            (auto + "    handoff-pool-mib: 1\n", 0)):
             item = profile.info([], self.win, more)
             self.assertEqual(item["pin_ranks"], 2)
             self.assertEqual(item["pin_room"], 11 * GIB)

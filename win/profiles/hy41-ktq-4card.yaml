@@ -11,7 +11,7 @@ scheduler:
   load-timeout: 1200s
 models:
   hy41-flash-ktq:
-    model: D:/models/hf/Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance/hy41-flash-ktq-m350.rad
+    model: brl://hf/Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance/hy41-flash-ktq-m350.rad
     tp: 4
     tp-wire: exact
     p2p: off

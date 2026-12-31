@@ -1,0 +1,13 @@
+# Build dependency of the rank launcher, never a release baseline.
+cmake_minimum_required(VERSION 3.24)
+file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/rank-modules.txt" names)
+set(content "")
+foreach(name IN ITEMS engine ${names})
+  set(image "${BIN}/brl_${name}.dll")
+  if(NOT EXISTS "${image}" OR IS_SYMLINK "${image}")
+    message(FATAL_ERROR "Missing or redirected rank output ${image}")
+  endif()
+  file(SHA256 "${image}" digest)
+  string(APPEND content "BRL_RANK_IMAGE(brl_${name}, \"${digest}\")\n")
+endforeach()
+file(CONFIGURE OUTPUT "${OUT}" CONTENT "${content}" @ONLY NEWLINE_STYLE UNIX)

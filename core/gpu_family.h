@@ -39,3 +39,25 @@ inline std::string gfx_family_key(const std::string& arch) {
     const std::string f = gfx_family(arch);
     return f.empty() ? arch : f;
 }
+
+/* HIP reports feature suffixes on devices. An unqualified target covers such a device.
+ * Keep explicit feature constraints exact. On Windows only the discrete RDNA3 chips
+ * have a generic route here. The broader gfx_family() also includes APUs. */
+inline bool brl_target_covers(const std::string& declared, const char* arch) {
+    if (!arch || !*arch) return false;
+    const std::string device(arch);
+    const std::string chip = device.substr(0, device.find(':'));
+    if (chip.empty()) return false;
+    for (size_t i = 0; i < declared.size(); ) {
+        size_t e = declared.find_first_of(" ,;", i);
+        if (e == std::string::npos) e = declared.size();
+        const std::string token = declared.substr(i, e - i);
+        if (token == device || token == chip) return true;
+#ifdef _WIN32
+        if (token == "gfx11-generic" &&
+            (chip == "gfx1100" || chip == "gfx1101" || chip == "gfx1102")) return true;
+#endif
+        i = e + 1;
+    }
+    return false;
+}

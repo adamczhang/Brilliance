@@ -8486,23 +8486,10 @@ bool settings(rank::Inputs& env, wire::Digest& digest, const rad::Config* cfg) {
     return h.finish(digest);
 }
 
-// Check the two already mapped images even before the loader has produced
-// its first stage. Later checkpoints also retain the full plugin census.
+// Check the launcher, engine, private modules and HIP runtime before the first loader stage.
+// Later checkpoints also retain the full plugin census.
 HMODULE runtime(ppc_images::Owner& files, const ppc_images::Observation& here) {
-    namespace id = ppc_identity::detail;
-    std::vector<ppc_images::detail::Module> modules;
-    if (!ppc_images::detail::local_modules(modules)) return nullptr;
-    HMODULE hip{};
-    for (const auto& m : modules) {
-        const auto leaf = id::leaf(m.path);
-        if (!id::equal(leaf.substr(0, 8), L"amdhip64")) continue;
-        if (hip || !id::equal(leaf, ppc_images::detail::adjacent[1])) return nullptr;
-        hip = m.base;
-    }
-    const auto exe = here.bytes.size() - 1;  // identities validated the shape
-    const auto dll = exe - std::size(ppc_images::detail::adjacent) + 1;
-    return hip && files.mapped(exe, GetModuleHandleW(nullptr), here.bytes[exe]) &&
-           files.mapped(dll, hip, here.bytes[dll]) ? hip : nullptr;
+    return files.runtime(here);
 }
 }  // namespace
 

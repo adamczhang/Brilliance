@@ -4,15 +4,17 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { dashboardSession } from "./dashboard_session.mjs";
 
 const [chrome, url, profile, workspace] = process.argv.slice(2);
+const session = await dashboardSession(url);
 const scenario = "composer";
 const browser = spawn(chrome, [
   "--headless", "--disable-gpu", "--disable-gpu-compositing", "--disable-software-rasterizer",
   "--disable-crash-reporter", "--disable-background-networking", "--disable-component-update",
   "--disable-sync", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0",
   "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--window-size=1500,1080",
-  "--user-data-dir=" + profile, url,
+  "--user-data-dir=" + profile, "about:blank",
 ], { windowsHide: true, stdio: "ignore" });
 const exited = once(browser, "exit");
 
@@ -64,7 +66,8 @@ try {
   const [port, browserPath] = active.trim().split(/\r?\n/);
   control = await connect("ws://127.0.0.1:" + port + browserPath);
   const endpoint = "http://127.0.0.1:" + port + "/json/list";
-  const target = await wait(async () => (await (await fetch(endpoint)).json()).find((item) => item.url === url), url);
+  const target = await wait(async () => (await (await fetch(endpoint)).json()).find((item) => item.url === "about:blank"),
+    "blank page");
   page = await connect(target.webSocketDebuggerUrl);
 
   async function evalPage(expression) {
@@ -78,6 +81,8 @@ try {
   const $ = (selector) => "document.querySelector(" + JSON.stringify(selector) + ")";
 
   await page.send("Page.enable");
+  await session.attach(page);
+  await page.send("Page.navigate", { url });
   await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
   // Pass values as JSON arguments. Only the page function runs in the renderer.
   const inPage = (fn, ...args) => evalPage("(" + fn.toString() + ")(..." + JSON.stringify(args) + ")");
@@ -247,6 +252,25 @@ try {
   await closed("#new-chat-dialog");
   assert.equal(await evalPage($("#prompt") + ".value"), "Summarize this folder");
   assert.deepEqual((await chat()).messages.map(m => m.role), ["user", "assistant"]);
+  // A rejected send must not save a folder for the next visit.
+  await inPage(() => {
+    const real = window.fetch;
+    window.workspaceWrites = 0;
+    window.fetch = async (path, options) => {
+      if (path === "/api/preferences/workspace") ++window.workspaceWrites;
+      if (path === "/api/chat/send") {
+        window.fetch = real;
+        return Response.json({ error: "Workspace rejected" }, { status: 400 });
+      }
+      return real(path, options);
+    };
+  });
+  await click("#send");
+  await opened("#new-chat-dialog");
+  await click('#new-chat-dialog button[value="start"]');
+  await contains("#chat-error", "Workspace rejected");
+  assert.equal(await evalPage("window.workspaceWrites"), 0);
+  assert.equal((await get("/api/preferences")).workspaces.selected, "");
   await click("#send");
   await opened("#new-chat-dialog");
   await click('#new-chat-dialog button[value="start"]');

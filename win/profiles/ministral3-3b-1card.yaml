@@ -21,7 +21,7 @@ server:
   port: 8000
 models:
   ministral3-3b:
-    model: C:/models/hf/mistralai/Ministral-3-3B-Instruct-2512-rad/ministral3-3b-vision-bf16.rad
+    model: brl://hf/mistralai/Ministral-3-3B-Instruct-2512-rad/ministral3-3b-vision-bf16.rad
     tp: 1
     max-num-seqs: 4
     max-model-len: 32768

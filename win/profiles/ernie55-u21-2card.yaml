@@ -60,8 +60,8 @@ scheduler:
   load-timeout: 1200s
 models:
   ernie-5.5-flash-u21:
-    model: D:/models/hf/Changlang1/ernie55-u21/ernie55-u21.rad
-    override-chat-template: D:/models/hf/eniga/ernie-5.5-flash-iqr-v4/ernie55-chat-template.jinja
+    model: brl://hf/Changlang1/ernie55-u21/ernie55-u21.rad
+    override-chat-template: brl://hf/eniga/ernie-5.5-flash-iqr-v4/ernie55-chat-template.jinja
     # brilliance-fetch-template: eniga/ernie-5.5-flash-iqr-v4 4bc4c697c62567188c59dd3d77f0566039d6f695 ernie55-chat-template.jinja
     tp: 2
     tp-wire: exact

@@ -56,8 +56,10 @@ class ProfileFitTests(unittest.TestCase):
         short = profile_fit(flash, [R9700], host_total=32 * GIB)
         self.assertEqual(short["state"], "short")
         self.assertEqual(short["reason"], "Needs about 60 GiB of system RAM (this PC has 32 GiB).")
-        # Unknown host RAM: the card count decides.
-        self.assertEqual(profile_fit(flash, [R9700])["state"], "fits")
+        for need, total in ((60 * GIB, None), (None, 128 * GIB), (None, None)):
+            fit = profile_fit(dict(flash, host_bytes=need), [R9700], total)
+            self.assertEqual(fit["state"], "unknown")
+            self.assertIn("RAM", fit["reason"])
 
     def test_integrated_graphics_and_no_cards_are_unknown(self):
         for adapters in ([], [IGPU], None):
@@ -192,8 +194,57 @@ class FailureCauseTests(unittest.TestCase):
                           "is not there, and no copy of 0xBakeer/x/a.safetensors is in the model folders (C:\\m); "
                           ".\\serve.ps1 p -Fetch fetches it\nAt C:\\b\\serve.ps1:1850 char:5\n")
         self.assertEqual(adapter["cause"], "plugin")
-        self.assertIn("adapter file isn't on this PC", adapter["summary"])
+        self.assertIn("couldn't find the Looper adapter", adapter["summary"])
+        self.assertIn("matching .json", adapter["next"])
         self.assertIn("looper-adapter", adapter["next"])
+
+    def test_resolved_paths_are_not_load_failures(self):
+        adapter = "serve: the Looper adapter of 'qwen4', D:/hf/x/a.safetensors, is not there; "
+        resolved = (
+            adapter + "using C:/models/x/a.safetensors (found by its repository, org/x, in the model folder)",
+            adapter + "\r\nusing C:/models/x/a.safetensors (its brilliance-fetch-adapter line)",
+            adapter + "us\r\ning C:/models/x/a.safetensors (its brilliance-fetch-adapter line)",
+            "serve: the chat template of 'q', D:/x/t.jinja, is not\nthere; using C:/t.jinja, beside the model",
+            "serve: the weight sidecar of 'q', D:/x/a, is not there; using C:/a, beside the model",
+            "serve: the drafter of 'q', D:/x/b, is not there; serving the copy a complete fetch left, C:/b",
+            "serve: the profile's model: D:/old/m.rad is not there; using C:/new/m.rad, the same file under org/new",
+        )
+        error = "E hip: out of memory allocating the KV cache on card 0"
+        for message in resolved:
+            with self.subTest(message=message):
+                self.assertIsNone(explain(message))
+                result = explain(message + "\n" + error)
+                self.assertEqual((result["cause"], result["line"]), ("vram", error))
+        self.assertEqual(explain(resolved[0], rank_errors=["E Windows error 1455"])["cause"], "commit")
+        missing = "E tokenizer: cannot open vocab.json"
+        self.assertEqual(explain(resolved[0] + "\n" + missing)["line"], missing)
+        clipped = "serve: the Looper adapter of 'q',\nD:/a.safetensors, is not there;\nusing C:/a.safetensors"
+        self.assertIsNone(explain(clipped, limit=2))
+
+    def test_launcher_advice_cannot_hide_a_load_refusal(self):
+        warning = "serve: WARNING: the drafter of 'q' is missing: D:/draft.rad is not there."
+        note = "serve: note: model q's model: D:/m.rad is not there; the same file is C:/m.rad, under org/new"
+        pair = ("serve: WARNING: the Looper adapter of 'q', C:/a.safetensors, "
+                "has no a.json beside it; the Looper reads both")
+        self.assertIn("turn off drafting", explain(warning)["next"])
+        self.assertEqual(explain(note)["cause"], "missing-file")
+        self.assertIn("matching .json", explain(pair)["next"])
+        for advisory in (warning, note, pair):
+            with self.subTest(advisory=advisory):
+                self.assertEqual(explain(advisory + "\nE hipMalloc: out of memory")["cause"], "vram")
+                self.assertEqual(explain(advisory, rank_errors=["E Windows error 1455"])["cause"], "commit")
+        stopped = "Brilliance: stopped: the weight sidecar of 'q' is missing (w.bin)"
+        self.assertIn("companion file", explain(pair + "\n" + stopped)["summary"])
+
+    def test_unresolved_paths_still_report_the_missing_file(self):
+        for line in ("Brilliance: stopped: the Looper adapter of 'q' is missing (D:/a.safetensors); set looper-adapter:",
+                     "serve: WARNING: the Looper adapter of 'q' is missing: D:/a.safetensors is not there."):
+            result = explain(line)
+            self.assertEqual(result["cause"], "plugin")
+            self.assertIn("looper-adapter", result["next"])
+        for line in ("the file x is not there; fetch it first",
+                     "Brilliance: the model: C:/m.rad is not there after the fetch"):
+            self.assertEqual(explain(line)["cause"], "missing-file")
 
     def test_a_wrapped_launcher_stop_is_read_whole(self):
         """plugload-2612 (b307): serve.ps1 started by the app (-Background) writes its thrown message wrapped
@@ -226,7 +277,7 @@ class FailureCauseTests(unittest.TestCase):
                           "not there; .\\serve.ps1 p -Fetch fetches it\nAt C:\\Program Files\\Brilliance \n"
                           "0.4\\serve.ps1:1850 char:5\n+     throw \"stopped\"\n")
         self.assertEqual(adapter["cause"], "plugin")
-        self.assertIn("adapter file isn't on this PC", adapter["summary"])
+        self.assertIn("couldn't find the Looper adapter", adapter["summary"])
 
     def test_information_lines_never_decide(self):
         self.assertIsNone(explain("I pinned host memory: 12 GiB\nI the model file is not open yet\n"))
@@ -283,12 +334,17 @@ class LoadStatusTests(unittest.TestCase):
     def test_failed_load_names_its_cause(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
+        launcher = Path(scratch.name) / "launcher.log"
+        fallback = ("serve: the Looper adapter of 'qwen4', D:/hf/x/a.safetensors, is not there; "
+                    "using C:/models/x/a.safetensors (found by its repository, org/x, in the model folder)")
+        launcher.write_text(fallback + "\n", encoding="utf-8")
         log = Path(scratch.name) / "server.log"
         log.write_text("I loading\nE hip: out of memory allocating the KV cache on card 0\n", encoding="utf-8")
         app = self.dashboard()
         app.process = None
-        app.stage, app.message, app.logs = "failed", "The server exited. See the server log.", (log,)
+        app.stage, app.message, app.logs = "failed", "The server exited. See the server log.", (launcher, log)
         status = app.status()
+        self.assertIn(fallback, status["log"])
         self.assertEqual(status["cause"]["cause"], "vram")
         self.assertEqual(status["message"], "The server exited. See the server log.")
 
@@ -415,6 +471,8 @@ class QolBrowserTests(unittest.TestCase):
             (saved / f"{filename}.json").write_text(json.dumps(dict(schema=1, **data)), encoding="utf-8")
         (state / "preferences.json").write_text(json.dumps(
             {"schema": 1, "view": "chat", "welcome_hidden": True, "theme": "dark", "model_scan": {}}), encoding="utf-8")
+        (package / "bin").mkdir(exist_ok=True)
+        (package / "bin/radiance.exe").touch()
         for patcher in (patch("dashboard.WIN", package),
                         patch("desktop_engine.resolve_engine", return_value={
                             "connected": True, "root": str(package), "exe": str(package / "bin/radiance.exe"),

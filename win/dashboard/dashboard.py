@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -753,9 +754,12 @@ def record_first_start(state, user):
     return True
 
 
-def client_api_key(user, source):
+def client_api_key(user, source, *, settings_base=None):
     """Resolve a user-managed reference without sending its value to the renderer."""
+    base = user
     if not source:
+        # The selected manager reads relative file references from its working directory.
+        base = settings_base or user
         try:
             source = read_settings(user / "settings.json").data.get("api_key")
         except (OSError, ValueError) as error:
@@ -765,7 +769,7 @@ def client_api_key(user, source):
         key = "" if name.upper().startswith("BRILLIANCE_DASHBOARD_") else os.environ.get(name, "")
     elif isinstance(source, str) and source.startswith("file:"):
         try:
-            path = local_path(source[5:], user)
+            path = local_path(source[5:], base)
             with path.open("rb") as stream:
                 raw = stream.read(4102)
             key = raw.decode("utf-8-sig").removesuffix("\n").removesuffix("\r")
@@ -863,6 +867,7 @@ class DownloadRun:
         self.progress = folder / "download.json"
         self.gate = folder / "download-ready"
         self.cancelled = False
+        self._cancel_lock = threading.Lock()
 
     def can_cancel(self):
         try:
@@ -873,14 +878,15 @@ class DownloadRun:
             return True
 
     def cancel(self):
-        if self.cancelled:
+        with self._cancel_lock:
+            if self.cancelled:
+                return True
+            try:
+                self.gate.touch(exist_ok=False)
+            except FileExistsError:
+                return False
+            self.cancelled = True
             return True
-        try:
-            self.gate.touch(exist_ok=False)
-        except FileExistsError:
-            return False
-        self.cancelled = True
-        return True
 
     def snapshot(self):
         state = {"phase": "preparing", "bytes": 0, "total": 0, "rate": 0, "eta": None}
@@ -896,6 +902,10 @@ class DownloadRun:
 
 
 class Dashboard:
+    def _client_api_key(self, source):
+        base = self.engine_root if self.engine_info["source"] == "selected" else None
+        return client_api_key(self.engine_user, source, settings_base=base)
+
     def __init__(self, options):
         self.user = getattr(options, "user_dir", None) or user_dir(WIN)
         self.desktop = getattr(options, "desktop", False)
@@ -903,10 +913,11 @@ class Dashboard:
         self.desktop_version = release_version(desktop_manifest.get("brilliance"))
         self.engine_info = desktop_engine.resolve_engine(options, WIN, self.user)
         self.engine_root = Path(self.engine_info["root"]) if self.engine_info["connected"] else None
+        self.engine_user = desktop_engine.engine_user_dir(self.engine_info, self.user)
         self.engine_installation = Path(self.engine_info["installation"]) if self.engine_info["installation"] else WIN
         engine = options.exe or (Path(self.engine_info["exe"]) if self.engine_info["exe"] else None)
-        self.catalog = Catalog(self.engine_root or WIN, self.user, options.model_dir, desktop=self.desktop,
-                               exe=engine, checkout=self.engine_info["source"] == "source")
+        self.catalog = Catalog(self.engine_root or WIN, self.engine_user, options.model_dir, desktop=self.desktop,
+                               exe=engine, checkout=self.engine_info["source"] == "source", desktop_user=self.user)
         repo_aliases.bind(self.engine_root)
         self.root = options.state_dir
         self.exe = options.exe
@@ -917,6 +928,10 @@ class Dashboard:
         self.review_key = secrets.token_bytes(32)
         self.lock = threading.Lock()
         self.lifecycle = threading.Lock()
+        # Serialize GPU admission across disk/scheduler checks without blocking status or Stop.
+        # Never wait for either operation lock while holding the dashboard state lock.
+        self._admission = threading.Lock()
+        self._chat_control = threading.Lock()
         self.tray_results = {}
         self.process = None
         self.estimating = False
@@ -939,6 +954,7 @@ class Dashboard:
         # (the default console handler), so none is ever sent to that engine.
         self.stop_started = None
         self.break_sent = None
+        self.stop_uncertain = False
         self.check_ranks = False
         self.stop_waiting = False
         # The first start of this unpacked copy, as the launcher decided it for the current load (Windows
@@ -985,6 +1001,26 @@ class Dashboard:
         if self.engine_root is None:
             raise ValueError(self.engine_info.get("detail") or "No local Brilliance engine is connected.")
         return self.engine_root
+
+    def engine_status(self):
+        # Keep the pinned installation even if a file disappears. A later refresh
+        # can reconnect it without redirecting stop or logs to a different root.
+        info = dict(self.engine_info)
+        if info["connected"] and info["source"] in ("selected", "packaged"):
+            try:
+                desktop_engine.engine_executable(self.engine_root)
+            except ValueError:
+                path = self.engine_root / "bin/radiance.exe"
+                info.update(connected=False, reason="engine-unavailable",
+                            detail=f"The installed engine is unavailable at {path}. "
+                                   "Check the installation in Settings. Desktop will recheck automatically.")
+        return info
+
+    def require_launcher(self, log=None):
+        self.require_engine()
+        info = self.engine_status()
+        if not info["connected"]:
+            raise ValueError(info["detail"] + (f" Launcher log: {log}" if log else ""))
 
     def advance_engine_generation(self):
         self.generation += 1
@@ -1159,7 +1195,7 @@ class Dashboard:
         return any(Path(item["path"]) == path for item in self.model_scan.catalog())
 
     def estimate(self, body):
-        self.require_engine()
+        self.require_launcher()
         if not self.desktop or self.observe:
             raise ValueError("GPU memory estimates are available in managed Brilliance Desktop.")
         if body.keys() - {"profile", "model_path", "buses", "context", "parallel", "drafting", "generation",
@@ -1183,17 +1219,21 @@ class Dashboard:
             raise ValueError("Select one discrete PCI bus explicitly before estimating GPU memory.")
         bus = int(buses)
         generation = body.get("generation")
-        with self.lock:
+        with self._admission:
             self.refresh()
-            if type(generation) is not int or generation != self.generation:
-                raise ValueError("The engine generation changed. Estimate again for the current selection.")
-            if self.process:
-                raise ValueError("Stop the running model to estimate GPU memory.")
-            if self.closing or self.stage not in ("idle", "failed") or self.estimate_running():
-                raise ValueError("Wait for the current Desktop operation to finish before estimating.")
+            with self.lock:
+                if type(generation) is not int or generation != self.generation:
+                    raise ValueError("The engine generation changed. Estimate again for the current selection.")
+                if self.process:
+                    raise ValueError("Stop the running model to estimate GPU memory.")
+                if self.closing or self.stage not in ("idle", "failed") or self.estimate_running():
+                    raise ValueError("Wait for the current Desktop operation to finish before estimating.")
             if self.benchmarks.active():
                 raise ValueError("Finish or cancel BetterBench before estimating GPU memory.")
-            self.estimating = True
+            with self.lock:
+                if self.closing:
+                    raise ValueError("Brilliance is closing.")
+                self.estimating = True
         try:
             return self.run_estimate(name, profile, source, path, bus, context, parallel, drafting, generation,
                                      scanned=scanned, plugin=plugin, defaults=entry["defaults"], swa_kv=swa_kv)
@@ -1218,7 +1258,7 @@ class Dashboard:
 
     def run_estimate(self, name, profile, source, path, bus, context, parallel, drafting, generation, *,
                      scanned=False, plugin="", defaults=None, swa_kv=False):
-        self.require_engine()
+        self.require_launcher()
         adapters = windows_adapters()
         with self.lock:
             self.adapters = adapters
@@ -1246,6 +1286,8 @@ class Dashboard:
                     self.lingering_estimate = launcher
                 raise ValueError("GPU memory estimation is still waiting for the driver to stop. "
                                  "Desktop will allow another GPU operation after it exits.") from None
+        if returncode:
+            self.require_launcher(run / "launcher.log")
         current_adapters = windows_adapters()
         with self.lock:
             self.adapters = current_adapters
@@ -1273,11 +1315,17 @@ class Dashboard:
             raise
 
     def reading_blocked(self):
-        """Whether a machine reading must not start now (the caller holds self.lock): a model is running or
-        loading, a stop or download is under way, an estimate (or its lingering launcher) runs, or BetterBench is
-        active. Only the start of a reading is refused; nothing here gates Load or an estimate."""
-        return (self.process is not None or self.stage not in ("idle", "failed") or self.estimate_running()
-                or self.benchmarks.active())
+        """Check admission only at the start. The reading itself holds no operation slot."""
+        if not self._admission.acquire(blocking=False):
+            return True
+        try:
+            with self.lock:
+                if (self.closing or self.process is not None or self.stage not in ("idle", "failed")
+                        or self.estimate_running()):
+                    return True
+            return self.benchmarks.active()
+        finally:
+            self._admission.release()
 
     def memory_snapshot(self, body):
         """A fresh host-only machine reading for the estimate panel: {generation, snapshot},
@@ -1296,13 +1344,12 @@ class Dashboard:
                 flight = self.reading
                 owner = flight is None
                 if owner:
-                    if self.reading_blocked():
-                        return {"generation": generation, "snapshot": None}
                     flight = self.reading = (generation, Future())
             if owner:
                 snapshot = None
                 try:
-                    snapshot = machine_snapshot(self.catalog.exe)
+                    if not self.reading_blocked():
+                        snapshot = machine_snapshot(self.catalog.exe)
                 finally:
                     with self.lock:
                         if self.reading is flight:
@@ -1423,9 +1470,9 @@ class Dashboard:
                 "unknown_sources": sum(item["bytes"] is None for item in files)}
 
     def check_switch(self, body):
-        self.require_engine()
+        self.require_launcher()
+        self.refresh()
         with self.lock:
-            self.refresh()
             if (self.closing or not self.process or self.stage == "stopping"
                     or body.get("expected_generation") != self.generation):
                 raise ValueError("The running server changed. Review it before switching.")
@@ -1438,7 +1485,7 @@ class Dashboard:
         check_local_preset(path, info["entries"][0]["detected"])
         plugin = plugin_choice(body, path, source, self.engine_root)
         if api:
-            client_api_key(self.user, reference)
+            self._client_api_key(reference)
         if port != current_port:
             check_engine_port(port)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -1453,6 +1500,7 @@ class Dashboard:
                                          env=self.serve_environment(name), creationflags=subprocess.CREATE_NO_WINDOW)
             except subprocess.TimeoutExpired as error:
                 raise ValueError("The replacement profile check timed out.") from error
+        self.require_launcher()
         validate_switch_result(checked.returncode, checked.stdout)
         memory = host_memory()
         if not memory:
@@ -1464,7 +1512,7 @@ class Dashboard:
                              "Free memory or stop the current model first.")
 
     def start(self, body, benchmark_options=None):
-        self.require_engine()
+        self.require_launcher()
         if self.observe:
             raise ValueError("This dashboard is connected to an independently managed server.")
         options = benchmark_options if benchmark_options is not None else self.launch_options(body)
@@ -1493,15 +1541,16 @@ class Dashboard:
         else:
             raise ValueError("Choose a local model file or download the profile’s model.")
         plugin = plugin_choice(body, path or None, source, self.engine_root)
-        engine_key = client_api_key(self.user, api_source) if api_enabled else secrets.token_urlsafe(32)
-        with self.lock:
+        engine_key = self._client_api_key(api_source) if api_enabled else secrets.token_urlsafe(32)
+        with self._admission:
             self.refresh()
-            if "expected_generation" in body and body["expected_generation"] != self.generation:
-                raise ValueError("The running server changed. Review your model selection and try again.")
-            if self.closing or self.process or self.stage in ("launching", "downloading", "stopping"):
-                raise ValueError("Stop the current model before loading another.")
-            if self.estimate_running():
-                raise ValueError("Wait for the GPU memory estimate to finish before loading a model.")
+            with self.lock:
+                if "expected_generation" in body and body["expected_generation"] != self.generation:
+                    raise ValueError("The running server changed. Review your model selection and try again.")
+                if self.closing or self.process or self.stage in ("launching", "downloading", "stopping"):
+                    raise ValueError("Stop the current model before loading another.")
+                if self.estimate_running():
+                    raise ValueError("Wait for the GPU memory estimate to finish before loading a model.")
             if benchmark_options is None and self.benchmarks.active():
                 raise ValueError("Finish or cancel the current BetterBench run before loading a model.")
             check_engine_port(requested_port)
@@ -1526,49 +1575,53 @@ class Dashboard:
                 if swa_kv:
                     settings["swa_kv"] = True
                 self.data.remember_load({"profile": name, "path": chosen}, settings)
-            self.profile_name = name
-            self.loaded_model_path = self.loaded_plugin = self.loaded_provider = ""
-            self.profile_model = entry["id"]
-            self.profile_title = info["title"]
-            if info.get("stream_base"):
-                self.profile_title += " · Expert streaming"
-            self.requested_buses = list(map(int, buses.split(","))) if buses else []
-            self.engine_port = requested_port
-            self.logs = (launcher_log, engine_log)
-            self.advance_engine_generation()
-            self.requested_limits = requested_limits(entry["defaults"], context, parallel)
-            # Keep the accepted inputs separate from live, possibly reduced capacity.
-            # Key references and credentials never travel in the status response.
-            self.launch_settings = {"buses": buses, "context": context, "parallel": parallel,
-                                    "drafting": drafting, "engine_port": requested_port,
-                                    "api": api_enabled, "custom_key": bool(api_enabled and api_source),
-                                    **({"swa_kv": True} if swa_kv else {})}
-            args += ["-DesktopGeneration", str(self.generation)]
-            self.key = engine_key
-            self.api_enabled = api_enabled
-            self.stage = "downloading" if fetch else "launching"
-            self.launch_started = None if fetch else time.monotonic()
-            self.first_start_file = run / FIRST_START_FILE
-            self.first_start = None
-            self.engine_log_size = None
-            self.engine_log_changed = self.launch_started
-            self.first_start_said = False
-            self.first_start_recorded = False
-            self.message = "Downloading the model files, then starting the model." if fetch else "Starting the model."
-            self.download = DownloadRun(run, review["plan"]) if fetch else None
-            self.worker = threading.Thread(target=self.launch,
-                                           args=(args, launcher_log, self.download, self.first_start_file, self.generation))
-            self.worker.start()
+            with self.lock:
+                if self.closing:
+                    raise ValueError("Brilliance is closing.")
+                self.profile_name = name
+                self.loaded_model_path = self.loaded_plugin = self.loaded_provider = ""
+                self.profile_model = entry["id"]
+                self.profile_title = info["title"]
+                if info.get("stream_base"):
+                    self.profile_title += " · Expert streaming"
+                self.requested_buses = list(map(int, buses.split(","))) if buses else []
+                self.engine_port = requested_port
+                self.logs = (launcher_log, engine_log)
+                self.advance_engine_generation()
+                self.requested_limits = requested_limits(entry["defaults"], context, parallel)
+                # Keep the accepted inputs separate from live, possibly reduced capacity.
+                # Key references and credentials never travel in the status response.
+                self.launch_settings = {"buses": buses, "context": context, "parallel": parallel,
+                                        "drafting": drafting, "engine_port": requested_port,
+                                        "api": api_enabled, "custom_key": bool(api_enabled and api_source),
+                                        **({"swa_kv": True} if swa_kv else {})}
+                args += ["-DesktopGeneration", str(self.generation)]
+                self.key = engine_key
+                self.api_enabled = api_enabled
+                self.stage = "downloading" if fetch else "launching"
+                self.launch_started = None if fetch else time.monotonic()
+                self.first_start_file = run / FIRST_START_FILE
+                self.first_start = None
+                self.engine_log_size = None
+                self.engine_log_changed = self.launch_started
+                self.first_start_said = False
+                self.first_start_recorded = False
+                self.message = "Downloading the model files, then starting the model." if fetch else "Starting the model."
+                self.download = DownloadRun(run, review["plan"]) if fetch else None
+                self.worker = threading.Thread(target=self.launch,
+                                               args=(args, launcher_log, self.download, self.first_start_file, self.generation))
+                self.worker.start()
 
     def queue_benchmark(self, body):
-        with self.lock:
+        with self._admission:
             self.refresh()
-            if self.observe:
-                raise ValueError("BetterBench runs only when Brilliance manages the model (not in observe mode).")
-            if self.closing or self.process or self.stage in ("launching", "downloading", "stopping"):
-                raise ValueError("Stop the running model before running BetterBench.")
-            if self.estimate_running():
-                raise ValueError("Wait for the GPU memory estimate to finish before running BetterBench.")
+            with self.lock:
+                if self.observe:
+                    raise ValueError("BetterBench runs only when Brilliance manages the model (not in observe mode).")
+                if self.closing or self.process or self.stage in ("launching", "downloading", "stopping"):
+                    raise ValueError("Stop the running model before running BetterBench.")
+                if self.estimate_running():
+                    raise ValueError("Wait for the GPU memory estimate to finish before running BetterBench.")
             return self.benchmarks.enqueue(body)
 
     def manage_command(self, command, args):
@@ -1576,6 +1629,7 @@ class Dashboard:
                                                  source=self.engine_info["source"] == "source")
 
     def serve_command(self, args):
+        self.require_launcher()
         return self.manage_command("serve", args)
 
     def child_environment(self):
@@ -1651,12 +1705,13 @@ class Dashboard:
                                           env=env,
                                           creationflags=subprocess.CREATE_NO_WINDOW)
             if download and launched.returncode == 130:
-                with self.lock:
+                with download._cancel_lock, self.lock:
                     if download.cancelled:
                         self.stage = "idle"
                         self.message = "Download cancelled. Start another download review to resume the partial files."
                         return
             if launched.returncode:
+                self.require_launcher(log)
                 raise OSError(f"The launcher exited with code {launched.returncode}. See the startup log.")
             pid = launched.stdout.strip()
             if not re.fullmatch(rb"[1-9][0-9]{0,9}", pid) or int(pid) > 0xffffffff:
@@ -1694,26 +1749,33 @@ class Dashboard:
 
     def download_pending(self):
         with self.lock:
-            return bool(self.download and self.download.can_cancel())
+            download = self.download
+        return bool(download and download.can_cancel())
 
     def cancel_download(self):
         with self.lock:
-            if not self.download or not self.download.cancel():
-                raise ValueError("There is no download to cancel. If a model is starting, use Stop once it starts.")
-            self.message = "Cancelling the download. Partial files will be kept."
+            download = self.download
+        if not download or not download.cancel():
+            raise ValueError("There is no download to cancel. If a model is starting, use Stop once it starts.")
+        with self.lock:
+            if self.download is download and self.stage == "downloading":
+                self.message = "Cancelling the download. Partial files will be kept."
 
     def retire_chat(self):
         # A stale client still holds this engine's key. Cleanup must never skip the server drain.
         try:
-            self.chat.shutdown()
+            with self._chat_control:
+                self.chat.shutdown()
         except OSError:
             print("Could not finish closing the local chat client.", file=sys.stderr)
 
-    def stop(self, expected_generation=None):
+    def stop(self, expected_generation=None, *, switching=False):
+        if switching:
+            self.require_launcher()
+        self.refresh()
         with self.lock:
             if self.closing:
                 raise ValueError("Brilliance is closing.")
-            self.refresh()
             if expected_generation is not None and expected_generation != self.generation:
                 raise ValueError("The running server changed. Review it before stopping.")
             if not self.process or self.stage == "stopping":
@@ -1722,7 +1784,6 @@ class Dashboard:
             self.stop_started = time.monotonic()
             self.stop_waiting = False
             self.advance_engine_generation()
-            self.retire_chat()
             self.message = "Stopping the model after active requests finish."
             self.worker = threading.Thread(target=self.drain, args=(self.process,))
             self.worker.start()
@@ -1731,8 +1792,8 @@ class Dashboard:
     def live_monitor(self, body):
         if body.get("action") not in ("open", "copy-key"):
             raise ValueError("Choose a live monitor action.")
+        self.refresh()
         with self.lock:
-            self.refresh()
             if (body.get("generation") != self.generation or self.closing or self.stage == "stopping"
                     or not (self.observe or self.process)):
                 raise ValueError("The server changed. Open the server dashboard from the current server.")
@@ -1755,6 +1816,10 @@ class Dashboard:
             return True
         if not self.check_ranks:
             return False
+        return self.ranks_running(process)
+
+    @staticmethod
+    def ranks_running(process):
         # The manager can time out on the supervisor OR report that it exited with
         # ranks still alive. Keep the supervisor handle and only observe its children.
         try:
@@ -1770,11 +1835,11 @@ class Dashboard:
         and the engine is still draining. The stage then stays "stopping" and this keeps waiting, with no
         second Ctrl-Break (the default handler would end the engine in the middle of its teardown) and no
         force option. Stop can be retried only when no Ctrl-Break reached the engine. On close
-        (`closing`), an engine that already had its Ctrl-Break gets another STOP_WAIT_S to exit, not a
-        second Ctrl-Break.
+        (`closing`), start_drain owns the wait and its deadline.
         """
+        self.retire_chat()
         error = ""
-        if self.break_sent is not process:
+        if self.break_sent is not process and process.running():
             try:
                 args = ["-ProcessId", str(process.pid)]
                 if self.exe:
@@ -1784,12 +1849,13 @@ class Dashboard:
                                         env=self.management_environment(),
                                         stdin=subprocess.DEVNULL, capture_output=True,
                                         creationflags=subprocess.CREATE_NO_WINDOW)
-                # The manager flushes this acknowledgement before polling. A later
-                # snapshot error can therefore exit 1 even though the signal was sent.
-                sent = f"stop: Ctrl-Break to {process.pid}'s console (".encode("ascii")
-                if result.returncode in (0, 3) or any(line.startswith(sent) for line in result.stdout.splitlines()):
+                # Older managers also guarantee exit on 0 and continued drain on 3.
+                # On any other failure only an explicit rejection permits another try.
+                delivery = processes.stop_delivery(result.stdout, process.pid)
+                if result.returncode in (0, 3) or delivery != "rejected":
                     with self.lock:
                         self.break_sent = process
+                        self.stop_uncertain = result.returncode not in (0, 3) and delivery == "unknown"
                         self.check_ranks = result.returncode != 0
                 if result.returncode:
                     if self.break_sent is not process:
@@ -1799,25 +1865,24 @@ class Dashboard:
                             log.write(b"\n" + result.stdout + result.stderr)
             except (OSError, ValueError) as exc:
                 error = f"Could not stop the server: {exc}"
-        elif closing:
-            deadline = time.monotonic() + STOP_WAIT_S
-            while self.still_draining(process) and time.monotonic() < deadline:
-                time.sleep(0.25)
+        waiting = ("Could not confirm stop delivery. Watching the server and its workers without sending another stop."
+                   if self.stop_uncertain else STILL_STOPPING)
         if self.break_sent is process and not closing and self.still_draining(process):
             with self.lock:
                 if self.process is process:
                     self.stop_waiting = True
-                    self.message = STILL_STOPPING
+                    self.message = waiting
             while not self.closing and self.still_draining(process):
                 time.sleep(STOP_POLL_S)
+        drained = not self.still_draining(process)
         with self.lock:
             if self.process is process:
-                if not self.still_draining(process):
+                if drained:
                     self.finish_stop(process)
                 elif self.break_sent is process:
                     self.stage = "stopping"
                     self.stop_waiting = True
-                    self.message = STILL_STOPPING
+                    self.message = waiting
                 else:
                     self.stage = "starting"
                     self.message = error or "The server is still stopping."
@@ -1826,6 +1891,7 @@ class Dashboard:
         process.close()
         self.process = None
         self.break_sent = None
+        self.stop_uncertain = False
         self.check_ranks = False
         self.stop_waiting = False
         self.stop_started = None
@@ -1833,18 +1899,33 @@ class Dashboard:
         self.message = "Model stopped."
 
     def refresh(self):
-        # A stop whose waiting thread has ended (a close that gave up and was then resumed) finishes here.
-        if (self.process and self.stage == "stopping" and self.break_sent is self.process
-                and not (self.worker and self.worker.is_alive()) and not self.still_draining(self.process)):
-            self.finish_stop(self.process)
-            return
-        if self.process and self.stage != "stopping" and not self.process.running():
-            self.process.close()
-            self.process = None
-            self.advance_engine_generation()
+        # The process handle must stay pinned through the zero-time poll. A rank snapshot
+        # only needs the PID and can run unlocked. Recheck ownership before retiring it.
+        with self.lock:
+            process = self.process
+            if not process or process.running():
+                return
+            stopping = self.stage == "stopping"
+            if stopping:
+                if self.break_sent is not process or (self.worker and self.worker.is_alive()):
+                    return
+                check_ranks = self.check_ranks
+            else:
+                process.close()
+                self.process = None
+                self.advance_engine_generation()
+                self.stage = "stopping"  # Keep a new launch out until the old chat retires.
+        if stopping:
+            if check_ranks and self.ranks_running(process):
+                return
+            with self.lock:
+                if self.process is process and not (self.worker and self.worker.is_alive()):
+                    self.finish_stop(process)
+        else:
             self.retire_chat()
-            self.stage = "failed"
-            self.message = "The server exited. See the server log."
+            with self.lock:
+                self.stage = "failed"
+                self.message = "The server exited. See the server log."
 
     @staticmethod
     def headers(key):
@@ -1962,13 +2043,10 @@ class Dashboard:
     def status(self, *, include_log=True):
         adapters = self.cached_adapters()
         # A failed machine reading is tried again once its wait has passed, never while Desktop is busy.
-        if self.catalog.budget_retry_due():
-            with self.lock:
-                blocked = self.closing or self.reading_blocked()
-            if not blocked:
-                self.catalog.read_budget(retry=True)
+        if self.catalog.budget_retry_due() and not self.reading_blocked():
+            self.catalog.read_budget(retry=True)
+        self.refresh()
         with self.lock:
-            self.refresh()
             running = self.process is not None
             stage = self.stage
             generation, key, port = self.generation, self.key, self.engine_port
@@ -2009,8 +2087,8 @@ class Dashboard:
                     except (PermissionError, ValueError):
                         pass
         engine_version = release_version(engine_version) or release_version(self.engine_info.get("version"))
+        self.refresh()
         with self.lock:
-            self.refresh()
             running = self.process is not None
             stage, message, profile, logs = self.stage, self.message, self.profile_name, self.logs
             api_enabled = self.api_enabled
@@ -2021,8 +2099,6 @@ class Dashboard:
             ids = self.available_ids(model_cards)
             chat_ids = self.chat_ids(model_cards)
             download = self.download
-            if download and not download.cancelled and not download.can_cancel():
-                self.begin_engine_load()
             completed_download = self.completed_download
             estimating = self.estimate_running()
             generation, port = self.generation, self.engine_port
@@ -2032,11 +2108,16 @@ class Dashboard:
             loaded_model_path = self.loaded_model_path
             loaded_plugin = self.loaded_plugin
             loaded_provider = self.loaded_provider
+        if download and not download.can_cancel():
+            with self.lock:
+                if self.download is download and not download.cancelled:
+                    self.begin_engine_load()
         ready = bool(ids)
-        profile_ready = ready and (not profile_model or profile_model in ids)
+        profile_ready = ready and (self.observe or not profile_model or profile_model in ids)
+        selected = (model_cards or {}).get(profile_model, {})
         first_start, first_start_said = self.first_start_progress(logs, profile_ready, generation)
         with self.lock:
-            if ready and generation == self.generation:
+            if profile_ready and generation == self.generation:
                 self.ready_generation = generation
             ever_ready = self.ready_generation == generation
             started = self.launch_started
@@ -2053,7 +2134,7 @@ class Dashboard:
                 except OSError:
                     continue
         if stage in ("starting", "observing"):
-            if ready:
+            if profile_ready:
                 stage = "ready"
                 if message == "Waiting for the model to finish loading.":
                     message = ""
@@ -2062,6 +2143,16 @@ class Dashboard:
                 stage, message = "loading", "Starting the model. Chat opens when it is ready."
             elif failure:
                 stage, message = failed_stage, failure
+            elif model_cards and profile_model and not self.observe:
+                state = selected.get("state")
+                if state == "loading":
+                    stage, message = "loading", "Loading the selected model. Chat opens when it is ready."
+                elif state == "failed":
+                    stage, message = "failed", "The selected model failed to load. See the server log."
+                else:
+                    stage, message = "not_ready", f"The selected model is {state or 'unavailable'}."
+                if ready:
+                    message = "Server available. " + message
             elif model_cards and any(card.get("state") == "loading" for card in model_cards.values()):
                 stage, message = "loading", "Loading the model. Chat opens when it is ready."
             elif model_cards and all(card.get("state") == "failed" for card in model_cards.values()):
@@ -2119,7 +2210,9 @@ class Dashboard:
                       "chat_model": active_id if active_id in chat_ids else "",
                       "monitor": f"http://{LOOPBACK}:{port}/dashboard" if ready else "",
                       "monitor_key": ("configured" if self.observe or api_enabled else "temporary") if key else ""}
+        engine = self.engine_status()
         return {"stage": stage, "message": message, "profile": profile, "client_api": client_api,
+                "selected_ready": profile_ready,
                 "observe": self.observe,
                 "active": active, "generation": generation,
                 "estimating": estimating, "desktop": self.desktop,
@@ -2134,9 +2227,9 @@ class Dashboard:
                 "stop_waiting": stop_waiting and stage == "stopping",
                 "cause": cause,
                 "adapters": adapters,
-                "can_start": (not self.closing and not self.observe and self.engine_root is not None
+                "can_start": (not self.closing and not self.observe and engine["connected"]
                               and not running and not estimating and stage in ("idle", "failed")),
-                "engine": dict(self.engine_info),
+                "engine": engine,
                 "can_stop": running and stage != "stopping", "ready": ready, "engine_port": port,
                 "models": ids, "chat_models": chat_ids,
                 "attachment_models": {name: self.media_inputs(model_cards[name]) for name in ids},
@@ -2199,8 +2292,8 @@ class Dashboard:
         workspace = body.get("workspace", "")
         if not isinstance(workspace, str) or len(workspace) > 1024:
             raise ValueError("Choose a local workspace folder.")
+        self.refresh()
         with self.lock:
-            self.refresh()
             if self.closing or self.stage == "stopping" or not (self.process or self.observe):
                 raise ValueError("Start a local chat model first.")
             generation, key, port = self.generation, self.key, self.engine_port
@@ -2216,21 +2309,23 @@ class Dashboard:
             raise ValueError("Wait for a local chat model to be ready.")
         if images and "image" not in self.media_inputs(cards[model]):
             raise ValueError("The loaded model does not accept images.")
-        with self.lock:
-            self.refresh()
-            if self.closing or generation != self.generation or revision != self.chat_revision:
-                raise ValueError("The server or chat changed. Review the conversation before sending.")
+        self.refresh()
+        with self._chat_control:
+            with self.lock:
+                if self.closing or generation != self.generation or revision != self.chat_revision:
+                    raise ValueError("The server or chat changed. Review the conversation before sending.")
+                self.chat_revision += 1
             self.chat.start(message=message, base_url=f"http://{LOOPBACK}:{port}/v1", api_key=key,
                             model=model, images=images, mode=mode, workspace=workspace,
                             max_model_len=cards[model].get("max_model_len"),
                             accepts_images="image" in self.media_inputs(cards[model]))
-            self.chat_revision += 1
 
     def stop_chat(self, *, reset=False):
-        with self.lock:
-            if self.closing:
-                raise ValueError("Brilliance is closing.")
-            self.chat_revision += 1
+        with self._chat_control:
+            with self.lock:
+                if self.closing:
+                    raise ValueError("Brilliance is closing.")
+                self.chat_revision += 1
             if reset:
                 self.chat.reset()
             else:
@@ -2238,28 +2333,34 @@ class Dashboard:
 
     def start_drain(self):
         with self.lock:
-            if self.benchmarks.local_running():
-                print("BetterBench is still running. Close again after it finishes.", file=sys.stderr)
-                return False
-            if self.estimate_running():
-                print("GPU memory estimation is still stopping. Close again after it finishes.", file=sys.stderr)
-                return False
-            try:
-                cancelling = self.download and self.download.cancel()
-            except OSError as error:
-                print(f"Could not cancel the download. Close again to retry. {error}", file=sys.stderr)
-                return False
-            self.closing = True
-            self.advance_engine_generation()
-            worker = self.worker
-        self.retire_chat()
+            # Admission checks closing under this same lock, before publishing any worker.
+            if self._admission.locked() and not self.process and self.stage in ("idle", "failed"):
+                refusal = "A Desktop operation is starting."
+            elif self.benchmarks.local_running():
+                refusal = "BetterBench is still running."
+            elif self.estimate_running():
+                refusal = "GPU memory estimation is still stopping."
+            else:
+                refusal = ""
+                self.closing = True
+                self.chat_revision += 1
+                worker, download = self.worker, self.download
+        if refusal:
+            print(f"{refusal} Close again after it finishes.", file=sys.stderr)
+            return False
+        try:
+            cancelling = download and download.cancel()
+        except OSError as error:
+            print(f"Could not cancel the download. Close again to retry. {error}", file=sys.stderr)
+            return False
+        # A timeout only ends this close attempt. Never interrupt the launcher or stop manager.
+        deadline = time.monotonic() + STOP_WAIT_S
         if worker:
-            worker.join(timeout=10 if cancelling else None)
+            worker.join(timeout=min(10, STOP_WAIT_S) if cancelling else STOP_WAIT_S)
             if worker.is_alive():
-                print("The download is still stopping. Close again after it finishes.", file=sys.stderr)
+                print("A Desktop worker is still busy. Close again after it finishes.", file=sys.stderr)
                 return False
         with self.lock:
-            self.refresh()
             process = self.process
             if process:
                 if self.stage != "stopping" or self.stop_started is None:
@@ -2267,18 +2368,40 @@ class Dashboard:
                 self.stage = "stopping"
                 if self.break_sent is not process:
                     self.message = "Stopping the model after active requests finish."
-        if process:
-            self.drain(process, closing=True)
-        with self.lock:
-            if self.process:
-                print(f"The model server is still running (PID {self.process.pid}). {self.message}", file=sys.stderr)
+            waiting = process is not None and self.break_sent is process
+            if not waiting:
+                worker = self.worker = threading.Thread(
+                    target=self.drain if process else self.retire_chat,
+                    args=(process, True) if process else (), daemon=True)
+        if waiting:
+            # A previously delivered break is never repeated, even after an uncertain result.
+            while self.process is process and time.monotonic() < deadline:
+                time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+                self.refresh()
+        else:
+            worker.start()
+            worker.join(timeout=max(0, deadline - time.monotonic()))
+            if worker.is_alive():
+                print("Desktop is still stopping. Close again after it finishes.", file=sys.stderr)
                 return False
-        return True
+        with self.lock:
+            if not self.process:
+                self.advance_engine_generation()
+                return True
+            detail = f"The model server is still running (PID {self.process.pid}). {self.message}"
+        print(detail, file=sys.stderr)
+        return False
 
     def resume_after_failed_close(self):
         """Allow interaction again when shutdown did not finish."""
         with self.lock:
             self.closing = False
+
+    def disconnect(self):
+        # Admission can still be preparing a launch when the host pipe disappears.
+        # No request may publish a new engine while the listener winds down.
+        with self.lock:
+            self.closing = True
 
     def shutdown(self):
         with self.lifecycle:
@@ -2310,7 +2433,16 @@ class Server(ThreadingHTTPServer):
     # Keep read-only network handlers out of the managed shutdown barrier.
     daemon_threads = True
 
+    allow_reuse_address = False
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
     def __init__(self, port, dashboard=None):
+        self.api_token = secrets.token_hex(32)
+        self.drain_failed = False
         super().__init__((LOOPBACK, port), Handler)
         self.dashboard = dashboard
 
@@ -2322,22 +2454,39 @@ def desktop_report(line):
 
 
 def desktop_control(server, commands, report):
+    try:
+        try:
+            if desktop_commands(server.dashboard, commands, report):
+                return
+        except OSError:
+            # A disconnected host can break either pipe before stdin returns EOF.
+            pass
+        # No host remains to retry. Always release the listener and companion.log,
+        # even when the cooperative drain fails or the event pipe is already gone.
+        server.dashboard.disconnect()
+        if not server.dashboard.shutdown():
+            server.drain_failed = True
+            try:
+                report("DRAIN_FAILED")
+            except OSError:
+                pass
+    finally:
+        server.shutdown()
+
+
+def desktop_commands(dashboard, commands, report):
     for line in commands:
         command = line.strip()
         if match := re.fullmatch(r"TRAY_RESULT ([0-9a-f]{16}) ([01])", command):
-            server.dashboard.report_tray(match[1], match[2] == "1")
-        elif command == "QUIT" and server.dashboard.download_pending():
+            dashboard.report_tray(match[1], match[2] == "1")
+        elif command == "QUIT" and dashboard.download_pending():
             report("CONFIRM_DOWNLOAD_CANCEL")
         elif command in ("QUIT", "QUIT_CANCEL_DOWNLOAD"):
-            if server.dashboard.shutdown():
-                server.shutdown()
-                return
-            server.dashboard.resume_after_failed_close()
-            report("BENCHMARK_RUNNING" if server.dashboard.benchmarks.local_running() else "DRAIN_FAILED")
-    if server.dashboard.shutdown():
-        server.shutdown()
-    else:
-        report("DRAIN_FAILED")
+            if dashboard.shutdown():
+                return True
+            dashboard.resume_after_failed_close()
+            report("BENCHMARK_RUNNING" if dashboard.benchmarks.local_running() else "DRAIN_FAILED")
+    return False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2351,6 +2500,8 @@ class Handler(BaseHTTPRequestHandler):
     def respond(self, status, payload, content_type="application/json", attachment=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
+        if status == 403 and getattr(self, "_session_denied", False):
+            self.send_header("X-Brilliance-Session", "required")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
@@ -2374,7 +2525,14 @@ class Handler(BaseHTTPRequestHandler):
     def allowed(self, api):
         host = f"{LOOPBACK}:{self.server.server_port}"
         origin = self.headers.get("Origin")
-        return (self.headers.get("Host") == host and
+        if api:
+            fields = self.headers.get_all("Authorization", [])
+            if (len(fields) != 1 or not fields[0].isascii() or
+                    not hmac.compare_digest(fields[0], "Bearer " + self.server.api_token)):
+                return False
+        return (self.headers.get_all("Host") == [host] and
+                all(len(self.headers.get_all(name, [])) <= 1 for name in
+                    ("Origin", "Sec-Fetch-Site", "X-Brilliance-Dashboard")) and
                 (origin is None or origin == f"http://{host}") and
                 self.headers.get("Sec-Fetch-Site") in (None, "same-origin", "none") and
                 (not api or self.headers.get("X-Brilliance-Dashboard") == "1"))
@@ -2387,7 +2545,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self):
         try:
-            if not self.allowed(self.path not in ASSETS):
+            self._session_denied = not self.allowed(self.path not in ASSETS)
+            if self._session_denied:
                 self.json(403, {"error": "Open the dashboard on its local address."})
                 return
             self.route()
@@ -2395,8 +2554,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json(400, {"error": str(error)})
         except (BrokenPipeError, ConnectionError, TimeoutError):
             pass
-        except OSError as error:
-            self.json(500, {"error": str(error)})
+        except OSError:
+            self.json(500, {"error": "Local operation failed."})
 
     def route(self):
         path = urlsplit(self.path)
@@ -2446,7 +2605,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(200, {"path": str(folder) if folder else ""})
                 return
             if path.path == "/api/engine/selection":
-                self.json(200, {"engine": app.engine_info, "restart_required": True})
+                self.json(200, {"engine": app.engine_status(), "restart_required": True})
                 return
             if path.path == "/api/status":
                 self.json(200, app.status(include_log=self.headers.get("X-Brilliance-Log") != "omit"))
@@ -2528,7 +2687,7 @@ class Handler(BaseHTTPRequestHandler):
             if "root" not in body or set(body) - {"root"}:
                 raise ValueError("Provide the engine installation folder, or an empty string to clear it.")
             saved = desktop_engine.write_selection(app.user, body.get("root"))
-            self.json(200, {"selection": saved, "engine": app.engine_info, "restart_required": True})
+            self.json(200, {"selection": saved, "engine": app.engine_status(), "restart_required": True})
             return
         elif path.path == "/api/preferences/tray":
             enabled = self.read_body().get("enabled")
@@ -2553,8 +2712,7 @@ class Handler(BaseHTTPRequestHandler):
                 if app.desktop:
                     desktop_report("THEME " + body["theme"])
             else:
-                folder = working_folder(body.get("path"))
-                app.data.remember("workspaces", str(folder) if folder else "")
+                app.data.remember("workspaces", upi_chat.workspace_preference(body.get("path")))
             self.json(200, app.data.read())
             return
         elif path.path in ("/api/launch", "/api/switch-check", "/api/stop", "/api/live-monitor",
@@ -2575,7 +2733,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path.path == "/api/switch-check":
                 app.check_switch(body)
             elif path.path == "/api/stop":
-                self.json(202, {"ok": True, "generation": app.stop(body.get("expected_generation"))})
+                generation = app.stop(body.get("expected_generation"), switching=body.get("switching") is True)
+                self.json(202, {"ok": True, "generation": generation})
                 return
             elif path.path == "/api/download-cancel":
                 app.cancel_download()
@@ -2596,6 +2755,54 @@ class Handler(BaseHTTPRequestHandler):
 
 def port(value):
     return integer(int(value), "Port", 65535)
+
+
+def browser_pairing(show, read_key):
+    """Only the launching Windows console can redisplay the private dialog."""
+    show()
+    while True:
+        try:
+            key = read_key()
+        except (OSError, EOFError):
+            return
+        if not key:
+            return
+        if key == "\r":
+            show()
+
+
+def read_session_pipe(stream, timeout=10):
+    """Consume exactly one bounded frame. Leave later desktop commands untouched."""
+    fd = stream.fileno()
+    if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+        raise ValueError("Expected startup pipe")
+    end = time.monotonic() + timeout
+    data = bytearray()
+    if os.name == "nt":
+        import msvcrt
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(fd))
+        available = ctypes.c_ulong()
+    else:
+        import select
+    while len(data) < 71 and time.monotonic() < end:
+        if os.name == "nt":
+            if not ctypes.windll.kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None):
+                break
+            if not available.value:
+                time.sleep(0.02)
+                continue
+        elif not select.select([fd], [], [], max(0, end - time.monotonic()))[0]:
+            break
+        byte = os.read(fd, 1)
+        if not byte:
+            break
+        data.extend(byte)
+        if byte == b"\n":
+            break
+    match = re.fullmatch(rb"AUTH ([0-9a-f]{64})\r?\n", data)
+    if not match:
+        raise ValueError("Invalid startup frame")
+    return match[1].decode("ascii")
 
 
 def main():
@@ -2629,6 +2836,24 @@ def main():
         parser.error("Managed model launch requires Windows. Use --observe for an existing server.")
     with Server(options.port) as server:
         options.port = server.server_port
+        if options.desktop or not sys.stdin.isatty():
+            # Inherited anonymous pipe only. No command-line, URL or file credential.
+            try:
+                server.api_token = read_session_pipe(sys.stdin)
+            except (OSError, ValueError, AttributeError):
+                parser.error("Missing private dashboard startup handshake.")
+        else:
+            # Standalone interactive Windows launch. Never send this through stdout/stderr.
+            if os.name != "nt":
+                parser.error("Use the private dashboard startup pipe.")
+            def show_session():
+                ctypes.windll.user32.MessageBoxW(
+                    None, "Enter this session key only at http://127.0.0.1:"
+                    + str(options.port) + "/\n\n" + server.api_token,
+                    "Brilliance Dashboard session", 0x00040000)
+            import msvcrt
+            print("Press Enter here to show the Dashboard session dialog again.", flush=True)
+            threading.Thread(target=browser_pairing, args=(show_session, msvcrt.getwch), daemon=True).start()
         server.dashboard = dashboard = Dashboard(options)
         dashboard.catalog.read_budget()   # the machine reading starts now, outside any request
         try:
@@ -2648,7 +2873,7 @@ def main():
             server.serve_forever()
         except KeyboardInterrupt:
             return 0 if dashboard.shutdown() else 1
-    return 0
+    return int(server.drain_failed)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
   "format": "radiance-expert-stats/1",
   "model": "ernie55",
   "arch": "ernie55",
-  "container": "D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-iq8r-dspark.rad",
+  "container": "brl://hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-iq8r-dspark.rad",
   "tp": 4,
   "final": true,
   "written_unix": 1796069720,

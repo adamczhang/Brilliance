@@ -1,0 +1,5 @@
+EXPORTS
+  brl_diagnostics_abi_v1
+  brl_diagnostics_collect_v1
+  brl_diagnostics_pci_id_v1
+  brl_diagnostics_link_speed_v1

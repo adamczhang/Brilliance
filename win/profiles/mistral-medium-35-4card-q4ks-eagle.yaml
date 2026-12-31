@@ -7,9 +7,7 @@
 # The container: rad-convert of mistralai_Mistral-Medium-3.5-128B-Q4_K_S-00001-of-00002.gguf (both shards),
 # host only, with Mistral's tokenizer.json and the GGUF's chat template (Q4_K / Q5_K / Q6_K per tensor as
 # the GGUF holds them; [q | v] fused in the 44 layers whose q and v share a block type, q, k and v apart in
-# the 44 where q is q6_K over a q5_K v), then the EAGLE head appended in place:
-#
-#   rad-drafter mistral-medium-3.5-q4ks-eagle.rad Mistral-Medium-3.5-128B-EAGLE --into
+# the 44 where q is q6_K over a q5_K v). The download already includes the EAGLE head.
 #
 # One file serves the model and its drafter, so there is no draft-model. Each step drafts 3 tokens (the
 # best of 3 and 4 measured on the Q4_K_M container) and the trunk verifies them in one pass; greedy
@@ -36,7 +34,7 @@ scheduler:
   load-timeout: 900s
 models:
   mistral-medium-3.5:
-    model: D:/models/hf/dad-vibes/Mistral-Medium-3.5-128B-Q4_K_S-EAGLE-rad/mistral-medium-3.5-128b-q4_k_s-eagle.rad
+    model: brl://hf/dad-vibes/Mistral-Medium-3.5-128B-Q4_K_S-EAGLE-rad/mistral-medium-3.5-128b-q4_k_s-eagle.rad
     num-speculative-tokens: 3
     tp: 4
     placement: all_vram

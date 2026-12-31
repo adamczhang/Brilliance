@@ -6,6 +6,7 @@ from pathlib import Path
 import queue
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -224,6 +225,95 @@ class LocalChat(unittest.TestCase):
         self.assertEqual(self.result()["messages"][-1]["content"], "Done")
         self.assertEqual(len(self.procs), 1)
 
+    def test_stop_during_verification_serializes_write_and_flush(self):
+        entered, release = threading.Event(), threading.Event()
+        trace = []
+        write = Rpc.write
+
+        def gated_write(proc, line):
+            kind = json.loads(line)["type"]
+            trace.append(kind)
+            if kind == "get_state":
+                entered.set()
+                release.wait(5)
+            write(proc, line)
+
+        with patch.object(Rpc, "write", gated_write), patch.object(Rpc, "flush", lambda _: trace.append("flush")):
+            self.start()
+            self.assertTrue(entered.wait(2))
+            client = self.chat._active
+            stopper = threading.Thread(target=self.chat.stop, daemon=True)
+            stopper.start()
+            try:
+                self.assertTrue(client.cancel.wait(2))
+                self.assertTrue(client.writing.locked())
+                self.assertEqual(trace, ["get_state"])
+            finally:
+                release.set()
+                stopper.join(3)
+            self.assertFalse(stopper.is_alive())
+            self.assertFalse(self.result()["error"])
+            self.assertEqual(trace, ["get_state", "flush", "abort", "flush"])
+
+    def test_reset_during_slow_launch_is_bounded_and_late_client_is_isolated(self):
+        entered, release = threading.Event(), threading.Event()
+        launch = upi_chat._launch
+
+        def slow_launch(*args):
+            entered.set()
+            release.wait(8)
+            return launch(*args)
+
+        with patch.object(upi_chat, "_launch", slow_launch):
+            self.start(message="discard")
+            worker = self.chat._thread
+            self.assertTrue(entered.wait(2))
+        reset = threading.Thread(target=self.chat.reset, daemon=True)
+        reset.start()
+        try:
+            reset.join(3)
+            self.assertFalse(reset.is_alive(), "reset waited for a launch with no process to abort")
+            self.assertEqual(self.chat.snapshot(), dict(messages=[], error="", running=False))
+            self.start(message="new")
+            current = self.result()
+            self.assertEqual(current["messages"][-1]["content"], "Done")
+        finally:
+            release.set()
+            worker.join(3)
+            reset.join(3)
+        self.assertFalse(worker.is_alive())
+        fresh, late = self.procs
+        self.assertEqual(late.commands, [])
+        self.assertTrue(late.closed)
+        self.assertFalse(late.cwd.exists())
+        self.assertFalse(fresh.closed)
+        self.assertEqual(self.chat.snapshot(), current)
+
+    def test_error_keeps_completed_steps_without_activity_or_diagnostics(self):
+        self.replies.extend(['{"tool":"read","path":"fixture-value.txt"}',
+                             dict(type="error", error="fixture-value")])
+        self.start(mode="agent", workspace=str(self.root))
+        state = self.result()
+        self.assertTrue(state["error"])
+        self.assertNotIn("fixture-value", str(state))
+        self.assertEqual(state["messages"][-1], dict(role="assistant", content="", steps=[
+            dict(tool="read", path="[redacted].txt", ok=False)]))
+
+    def test_stop_after_inspection_keeps_only_completed_steps(self):
+        self.start(mode="agent", workspace=str(self.root))
+        self.result()
+        proc, = self.procs
+        proc.prompts.get_nowait()
+        self.replies.extend(['{"tool":"list","path":"."}', None])
+        self.start(mode="agent", workspace=str(self.root))
+        proc.prompts.get(timeout=2)
+        proc.prompts.get(timeout=2)
+        self.chat.stop()
+        state = self.result()
+        self.assertFalse(state["error"])
+        self.assertEqual(state["messages"][-1], dict(role="assistant", content="", steps=[
+            dict(tool="list", path=".", ok=True)]))
+
     def test_incomplete_reply_cannot_invoke_workspace_operations(self):
         operation = '{"tool":"read","path":"note.txt"}'
         delta = dict(type="message_update", assistantMessageEvent=dict(type="text_delta", delta=operation))
@@ -290,7 +380,10 @@ class LocalChat(unittest.TestCase):
         self.assertIn("hello workspace", proc.commands[3]["message"])
         self.replies.extend(['{"tool":"list","path":"."}'] * 7)
         self.start(mode="agent", workspace=str(folder))
-        self.assertIn("six", self.result()["error"])
+        state = self.result()
+        self.assertIn("six", state["error"])
+        self.assertEqual(state["messages"][-1], dict(role="assistant", content="", steps=[
+            dict(tool="list", path=".", ok=True)] * 6))
 
 
 if __name__ == "__main__":

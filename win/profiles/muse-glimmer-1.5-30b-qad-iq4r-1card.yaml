@@ -11,7 +11,7 @@ server:
   port: 8000
 models:
   muse-glimmer-1.5:
-    model: D:/models/hf/magiccodingman/Muse-Glimmer-1.5-30B-INT4-QAD-IQR-V4/Muse-Glimmer-1.5-30B-INT4-QAD-IQ4R-V4-DFlash2-Vision.rad
+    model: brl://hf/magiccodingman/Muse-Glimmer-1.5-30B-INT4-QAD-IQR-V4/Muse-Glimmer-1.5-30B-INT4-QAD-IQ4R-V4-DFlash2-Vision.rad
     tp: 1
     max-num-seqs: 1
     max-model-len: 32768

@@ -389,8 +389,31 @@ TEST(ppc_identity_activation_inventory) {
     d::Inventory files, more;
     CHECK(!d::inventory(root.native(), bin.native(), files));  // missing libgeneric
     REQUIRE(write_bytes(kernel / "libgeneric.dll"));
+    CHECK(!d::inventory(root.native(), bin.native(), files));  // missing rank engine
+    REQUIRE(d::inventory(root.native(), bin.native(), more, false, d::Program::Threaded));
+    // A private DLL on its own is also foreign to the threaded observer.
+    REQUIRE(write_bytes(bin / "brl_service.dll"));
+    CHECK(!d::inventory(root.native(), bin.native(), more, false, d::Program::Threaded));
+    for (auto name : d::kRankDlls)
+        if (!d::equal(name, d::kEngine) && !d::equal(name, L"brl_service.dll")) REQUIRE(write_bytes(bin / name));
+    REQUIRE(write_bytes(kernel / "brl_engine.dll"));
+    CHECK(!d::inventory(root.native(), bin.native(), files));  // wrong directory
+    REQUIRE(write_bytes(bin / "brl_engine.dll"));
+    CHECK(!d::inventory(root.native(), bin.native(), files));  // ambiguous basename
+    REQUIRE(fs::remove(kernel / "brl_engine.dll"));
+    CHECK(!d::inventory(root.native(), bin.native(), more, false, d::Program::Threaded));
     REQUIRE(d::inventory(root.native(), bin.native(), files));
-    REQUIRE(files.size() == 6);
+    REQUIRE(files.size() == 6 + std::size(d::kRankDlls));
+    for (size_t i = 0; i < std::size(d::kRankDlls); ++i) {
+        const auto& dll = files[6+i];
+        CHECK(d::leaf(dll.name) == d::kRankDlls[i]);
+        CHECK(dll.role == (d::equal(d::kRankDlls[i], d::kEngine) ? Role::Engine : Role::Private));
+        CHECK(!d::plugin(dll.role));
+        const auto wrong = kernel / d::kRankDlls[i];
+        fs::rename(dll.name, wrong);
+        CHECK(!d::inventory(root.native(), bin.native(), more));
+        fs::rename(wrong, dll.name);
+    }
     CHECK(!d::inventory(root.native(), bin.native(), more, true));
     REQUIRE(write_bytes(kernel / "spechub.dll"));
     REQUIRE(d::inventory(root.native(), bin.native(), more, true));
@@ -404,7 +427,7 @@ TEST(ppc_identity_activation_inventory) {
     REQUIRE(fs::create_directory(root / "quantizers"));
     REQUIRE(write_bytes(root / "quantizers" / "extra.DLL"));
     REQUIRE(d::inventory(root.native(), bin.native(), more));
-    REQUIRE(more.size() == 7);
+    REQUIRE(more.size() == files.size() + 1);
     CHECK(files != more);
     uint64_t left = d::kTotal;
     std::vector<d::File> locked;
@@ -449,6 +472,16 @@ TEST(ppc_identity_activation_inventory) {
     rows.pop_back();
     CHECK(!d::registration(locked, rows, selected, mapped));
     REQUIRE(d::manifest(locked, root.native(), a));
+    for (auto& dll : locked) {
+        if (!d::rank_dll(dll.role)) continue;
+        auto alias = dll.stamp;
+        ++alias.links;
+        CHECK(!d::acceptable(dll.role, alias));
+        dll.sha[0] ^= 1;
+        REQUIRE(d::manifest(locked, root.native(), b));
+        CHECK(a != b);
+        dll.sha[0] ^= 1;
+    }
     std::swap(locked[0], locked[1]);
     REQUIRE(d::manifest(locked, root.native(), b));
     CHECK(a != b);

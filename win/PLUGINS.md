@@ -104,7 +104,8 @@ upstream fixes) is part of the base engine and tracks upstream Radiance (section
   libraries load in file-name order, and the first one with a row for an op serves it.
 - **Architecture choice.** An architecture plugin is chosen by its claim, `(arch_id, quant)`. A claim with
   `RAD_ARCH_CLAIM_NO_IMPORTS` serves only containers already written for it.
-- **ABI.** Radiance ABI 54 is the source baseline. Windows requires Brilliance SDK ABI 2 as well:
+- **ABI.** Radiance ABI 54 is the source baseline (`RAD_ABI_VERSION` in `abi/rad_abi.h`). Windows
+  requires Brilliance SDK ABI 2 as well (`BRL_PLUGIN_ABI_VERSION` in `abi/brl_plugin_sdk.h`):
   `brl_plugin_sdk_v1` identifies the SDK and checks three extended record sizes before the full
   layout fingerprint and metadata. Even a change in padding can change the fingerprint without
   changing a record's size. `RAD_PLUGIN_ABI_LAYOUT_EXPORT` supplies both exports in C and C++.
@@ -425,8 +426,10 @@ plugin/
    proves the stock build unchanged.
 5. **Collectives stay in libr4d** (section 1). Peer-to-peer-only and AQL-chained paths are noted as inert
    on Windows.
-6. **ABI.** Build against this tree's `abi/` (Radiance 50, Brilliance SDK 1). A fork on another ABI is adapted
-   with additive host functions (`abi/rad_reasoning_rows.h` is the pattern), never by changing the layout
+6. **ABI.** Build against this tree's `abi/`: `RAD_ABI_VERSION` in `abi/rad_abi.h` and
+   `BRL_PLUGIN_ABI_VERSION` in `abi/brl_plugin_sdk.h` (the current numbers in this guide are checked
+   against those headers by `docs_check_known_issues_test`). A fork on another ABI is adapted with
+   additive host functions (`abi/rad_reasoning_rows.h` is the pattern), never by changing the layout
    table. `abi_layout_test`, the loader's version check and the plugin's own claim tests must pass.
 7. **Both RDNA4 chips.** Build device code for gfx1201 and gfx1200 (`rad_plugin_gpu_targets(<VAR>
    "^gfx12")` and `rad_add_plugin(... GPU_TARGETS ...)`, as `plugin/glm` and `plugin/looper/loopk` do).

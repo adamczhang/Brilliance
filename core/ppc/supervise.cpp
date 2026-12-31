@@ -1389,12 +1389,29 @@ static int supervise_impl(int argc, char** argv, const std::vector<Config>& mode
         }
         const std::string dir = parent.substr(0, parent.size() - suffix.size()) + "\\bin";
         sibling = dir + "\\radiance.exe";
-        const DWORD d = GetFileAttributesW(os::widen(dir).c_str());
-        const DWORD f = GetFileAttributesW(os::widen(sibling).c_str());
-        if (d == INVALID_FILE_ATTRIBUTES || !(d & FILE_ATTRIBUTE_DIRECTORY) || (d & FILE_ATTRIBUTE_REPARSE_POINT) ||
-            f == INVALID_FILE_ATTRIBUTES || (f & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        namespace id = brl::brt::ppc_identity::detail;
+        const auto direct_image = [](const std::wstring& path) {
+            id::Stamp stamp{};
+            return id::direct(path) && id::Native{}.read(id::open(path).get(), stamp) &&
+                   stamp.valid() && stamp.links == 1;
+        };
+        if (!direct_image(os::widen(sibling))) {
             RAD_ERR("process-per-card: required sibling bin/radiance.exe is unavailable or redirected");
             return 2;
+        }
+        const auto bin = os::widen(dir) + L"\\";
+        const auto host_dir = os::widen(parent) + L"\\";
+        for (const auto* name : id::kRankDlls) {
+            if (GetFileAttributesW((host_dir + name).c_str()) != INVALID_FILE_ATTRIBUTES ||
+                GetLastError() != ERROR_FILE_NOT_FOUND) {
+                RAD_ERR("process-per-card: rank DLL %s must be absent from runtime/brt", os::narrow(name).c_str());
+                return 2;
+            }
+            if (!direct_image(bin + name)) {
+                RAD_ERR("process-per-card: required sibling bin/%s is unavailable or redirected",
+                        os::narrow(name).c_str());
+                return 2;
+            }
         }
     }
 

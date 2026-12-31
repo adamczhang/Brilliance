@@ -18,7 +18,7 @@ foreach(d ${RAD_CORE_DIRS})
        ${CMAKE_CURRENT_SOURCE_DIR}/${d}/*.c)
   list(APPEND RAD_CORE_SRC ${_s})
 endforeach()
-# The top level minus main.cpp, which belongs to the `radiance` executable. Every architecture plugin
+# The top level minus main.cpp, which belongs to the engine entry. Every architecture plugin
 # host links the archive whole (tools/CMakeLists.txt), so a main() inside it would collide with each
 # tool's own.
 file(GLOB _top CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
@@ -165,12 +165,24 @@ if(RAD_HIP_FOUND)
   endforeach()
 endif()
 
-# The engine binary. core/main.cpp is owned by the engine component.
+# Only Windows splits the engine from its launcher. A build dependency keeps the
+# pair together without an import that could load the DLL before main().
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp)
-  add_executable(radiance main.cpp)
-  target_link_libraries(radiance PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>")
-  # ENABLE_EXPORTS: the architecture plugin binds the declare-phase C ABI back to this binary at
-  # dlopen (tools/CMakeLists.txt).
+  include("${CMAKE_SOURCE_DIR}/core/entry/sources.cmake")
+  if(WIN32)
+    add_library(brl_engine SHARED ${RAD_ENTRY_SOURCES})
+    target_link_libraries(brl_engine PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>")
+    set_target_properties(brl_engine PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    install(TARGETS brl_engine RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    add_executable(radiance entry/launcher.cpp)
+    add_dependencies(radiance brl_engine)
+    include("${CMAKE_SOURCE_DIR}/win/cmake/RankModules.cmake")
+  else()
+    add_executable(radiance ${RAD_ENTRY_SOURCES})
+    target_link_libraries(radiance PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>")
+  endif()
+  # Plugins still bind the host ABI to the executable. On Windows its exports
+  # forward to the already loaded engine (RadWindows.cmake).
   set_target_properties(radiance PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
     ENABLE_EXPORTS ON)

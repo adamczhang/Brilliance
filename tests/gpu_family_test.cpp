@@ -52,4 +52,60 @@ TEST(a_name_with_no_family_is_matched_exactly) {
     CHECK(gfx_family_key("znver4") != gfx_family_key("znver5"));
 }
 
+/* The loader's warning gate (core/plugin/loader.cpp) and the test helpers share brl_target_covers. */
+TEST(target_covers_matches_exact_targets_and_honors_declared_features) {
+    CHECK(brl_target_covers("gfx1100", "gfx1100"));
+    CHECK(brl_target_covers("gfx1101", "gfx1101"));
+    CHECK(brl_target_covers("gfx1102", "gfx1102"));
+    CHECK(!brl_target_covers("gfx1101", "gfx1100"));
+    CHECK(!brl_target_covers("gfx1102", "gfx1101"));
+    CHECK(!brl_target_covers("gfx11010", "gfx1101"));
+    /* HIP may append feature flags to gcnArchName; d_props strips them, but callers may not. */
+    CHECK(brl_target_covers("gfx1101", "gfx1101:xnack-"));
+    CHECK(brl_target_covers("gfx1102", "gfx1102:sramecc+:xnack-"));
+    CHECK(!brl_target_covers("gfx1101:sramecc+:xnack-", "gfx1101"));
+    CHECK(brl_target_covers("gfx1101:xnack-", "gfx1101:xnack-"));
+    CHECK(!brl_target_covers("gfx1101:xnack-", "gfx1101:xnack+"));
+    CHECK(!brl_target_covers("gfx1100", "gfx1101:xnack-"));
+    /* Feature constraints declared on non-gfx11 tokens stay exact. */
+    CHECK(brl_target_covers("gfx1201", "gfx1201"));
+    CHECK(!brl_target_covers("gfx1201:sramecc+", "gfx1201"));
+
+    /* Mixed target lists, separated by spaces, commas or semicolons. */
+    CHECK(brl_target_covers("gfx1100 gfx1102", "gfx1102"));
+    CHECK(brl_target_covers("gfx1101, gfx1102", "gfx1102"));
+    CHECK(brl_target_covers("gfx1100;gfx1101;gfx1102", "gfx1101"));
+    CHECK(!brl_target_covers("gfx1100,gfx1102", "gfx1103"));
+    CHECK(!brl_target_covers("gfx1200,gfx1201", "gfx1100"));
+}
+
+TEST(target_covers_gfx11_generic_is_windows_rdna3_discrete_only) {
+#if defined(_WIN32)
+    CHECK(brl_target_covers("gfx11-generic", "gfx1100"));
+    CHECK(brl_target_covers("gfx11-generic", "gfx1101"));
+    CHECK(brl_target_covers("gfx11-generic", "gfx1102"));
+    CHECK(brl_target_covers("gfx11-generic", "gfx1102:xnack-"));
+    CHECK(!brl_target_covers("gfx11-generic:xnack-", "gfx1102"));
+    CHECK(brl_target_covers("gfx1100 gfx11-generic", "gfx1102"));
+    CHECK(brl_target_covers("gfx1101,gfx11-generic", "gfx1100"));
+    CHECK(brl_target_covers("gfx1100;gfx11-generic;gfx1201", "gfx1101"));
+
+    /* No APUs, no RDNA4, no unrelated targets. */
+    CHECK(!brl_target_covers("gfx11-generic", "gfx1103"));
+    CHECK(!brl_target_covers("gfx11-generic", "gfx1150"));
+    CHECK(!brl_target_covers("gfx11-generic", "gfx1151"));
+    CHECK(!brl_target_covers("gfx11-generic", "gfx1152"));
+    CHECK(!brl_target_covers("gfx11-generic", "gfx1200"));
+    CHECK(!brl_target_covers("gfx11-generic", "gfx1201"));
+    CHECK(!brl_target_covers("gfx11-generic", "gfx11010"));
+    CHECK(!brl_target_covers("gfx11-generic", "gfx942"));
+    CHECK(brl_target_covers("gfx11-generic", "gfx11-generic"));
+    CHECK(!brl_target_covers("gfx1100", "gfx11-generic"));
+#else
+    CHECK(!brl_target_covers("gfx11-generic", "gfx1100"));
+    CHECK(!brl_target_covers("gfx11-generic", "gfx1102"));
+    CHECK(brl_target_covers("gfx11-generic", "gfx11-generic"));
+#endif
+}
+
 RAD_TEST_MAIN()

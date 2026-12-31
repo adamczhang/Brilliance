@@ -2,7 +2,7 @@
   "format": "radiance-expert-stats/1",
   "model": "glm5next",
   "arch": "glm5next",
-  "container": "D:/models/hf/animusnull/glm-5.3-flash-iqr-v4/glm53-flash-iqr-v4.rad",
+  "container": "brl://hf/animusnull/glm-5.3-flash-iqr-v4/glm53-flash-iqr-v4.rad",
   "tp": 4,
   "final": true,
   "written_unix": 1796112686,

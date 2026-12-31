@@ -13,7 +13,7 @@ server:
   port: 8000
 models:
   nemotron-cascade-3-30b-a3b:
-    model: D:/models/hf/kr4ckhe4d/Nemotron-Labs-Cascade-3-30B-A3B-Radiance-IQ6R/cascade3-iq6r.rad
+    model: brl://hf/kr4ckhe4d/Nemotron-Labs-Cascade-3-30B-A3B-Radiance-IQ6R/cascade3-iq6r.rad
     tp: 4
     max-model-len: 262144
     max-num-seqs: 4

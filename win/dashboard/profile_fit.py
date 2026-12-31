@@ -114,8 +114,8 @@ def profile_fit(item, adapters, host_total=None):
     same estimate as a model switch. Any other profile is checked against VRAM: its download (or the
     detected file on this PC), split over its cards, should be at most 1.5 times the smallest of those
     cards (KV cache and runtime need the rest of the room only when the weights are that small). Unknown
-    when this PC reports no usable card, when the model's size isn't known, or when an explicit
-    host pool cannot be checked against the process's post-staging pin room."""
+    when this PC reports no usable card, when the relevant size or RAM is unknown, or when
+    the engine's KV layout is needed to settle the memory check."""
     entry = (item.get("entries") or [{}])[0]
     tp = item_gpus(item)
     cards = model_cards(adapters)
@@ -138,28 +138,40 @@ def profile_fit(item, adapters, host_total=None):
                if cap is not None and smallest >= 1.5 * cap else "")
     size = item.get("download_gib")
     pool = item.get("host_pool_mib") or 0
-    if type(pool) is int:
-        pool += item.get("prefix_cache_mib", 0) + item.get("handoff_pool_mib", 0)
+    ranks = item.get("pin_ranks", 1)
+    prefix = item.get("prefix_cache_mib", 0) << 20
+    handoff = item.get("handoff_pool_mib", 0)
     room = item.get("pin_room")
     note = "Host memory estimated: machine report unavailable." if item.get("host_estimated") else ""
-    if type(pool) is int and pool > 0:
-        ranks = item.get("pin_ranks", 1)
-        per_process = (pool // ranks) << 20
-        if type(room) is int and per_process > room:
+    # PpcTier::own_bytes includes every replicated group plus the rank's own
+    # shard. An even split is the best case for the largest rank, not a promise.
+    if type(pool) is int and (pool or prefix or handoff):
+        fixed = (pool // ranks + handoff) << 20
+        minimum = fixed + (prefix + ranks - 1) // ranks
+        if type(room) is int and minimum > room:
             unit = " per rank" if ranks > 1 else ""
+            mib = (minimum + (1 << 20) - 1) >> 20
             return {**result, "state": "short",
-                    "reason": f"Needs {per_process >> 20} MiB of pinned memory{unit}; "
+                    "reason": f"Needs {mib} MiB of pinned memory{unit}; "
                               f"the pin cap leaves {room >> 20} MiB after staging."}
         if type(room) is not int:
             result.update(reason=(note + " Pin cap unknown.").strip(), pin_unknown=True)
+        elif fixed + prefix > room:
+            result.update(reason="Pinned memory depends on how the engine splits the prefix cache.", pin_unknown=True)
     if entry.get("placement") == "expert_tiered":
         need = item.get("host_bytes")
         result["host_need_bytes"] = need
         if type(need) is int and type(host_total) is int and host_total < need:
             return {**result, "state": "short",
                     "reason": f"Needs about {round(need / GIB)} GiB of system RAM (this PC has {round(host_total / GIB)} GiB). {note}".strip()}
+        if type(need) is not int or type(host_total) is not int:
+            missing = ("The profile's system RAM requirement is unknown." if type(need) is not int
+                       else "Could not read this PC's total system RAM.")
+            return {**result, "reason": (missing + " " + (result["reason"] or note)).strip()}
         if result.get("pin_unknown"):
             return result
+        if need + (ranks - 1) * prefix > host_total:
+            return {**result, "reason": "System RAM use depends on how the engine splits the prefix cache."}
         return {**result, "state": "fits",
                 "reason": " ".join(filter(None, ["Keeps part of the model in system RAM.", smaller, note]))}
     if not isinstance(size, (int, float)) or isinstance(size, bool) or size <= 0:

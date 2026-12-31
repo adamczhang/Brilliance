@@ -40,7 +40,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Compiling the desktop icon failed (exit $LASTEXITCODE)" }
   } finally { Pop-Location }
   Invoke-LauncherBuild (Join-Path $out 'Brilliance Desktop.exe') @('bootstrap.cpp', 'common.cpp') @($desktopIcon) $base 'WINDOWS' 'desktop.manifest'
-  Invoke-LauncherBuild (Join-Path $bin 'BrillianceDashboard.exe') @('host.cpp', 'common.cpp', 'companion.cpp', 'webview.cpp') ($hostFlags + $desktopIcon) ($base + @('ole32.lib', 'gdi32.lib', 'advapi32.lib')) 'WINDOWS' 'desktop.manifest'
+  Invoke-LauncherBuild (Join-Path $bin 'BrillianceDashboard.exe') @('host.cpp', 'common.cpp', 'companion.cpp', 'webview.cpp') ($hostFlags + $desktopIcon) ($base + @('ole32.lib', 'gdi32.lib', 'advapi32.lib', 'bcrypt.lib')) 'WINDOWS' 'desktop.manifest'
   if (-not $WithoutWebView2) { Copy-Item -LiteralPath $loader -Destination $bin -Force }
   if ($TestHooks) {
     Invoke-LauncherBuild (Join-Path $scratch 'paths.exe') @('tests/paths.cpp', 'common.cpp') @() $base 'CONSOLE'

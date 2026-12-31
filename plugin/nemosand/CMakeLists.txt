@@ -32,7 +32,10 @@ if(RAD_HIP_FOUND)
     target_compile_definitions(sand_mem PRIVATE SAND_TARGETS="${sand_build}")
     set_target_properties(sand_mem PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
     if(BRL_IN_TREE)   # the engine's own part; an installed radiance already holds it
-      target_sources(radiance PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/sand.cpp")
+      target_sources(brl_engine PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/sand.cpp")
+      # shim.cpp resolves these on the process executable, like the host ABI.
+      set_property(TARGET brl_engine APPEND PROPERTY BRL_FORWARD_EXPORTS
+                   brl_sand_open brl_sand_close brl_sand_launch)
     endif()
   endif()
 endif()

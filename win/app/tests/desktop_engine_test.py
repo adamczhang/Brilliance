@@ -186,6 +186,11 @@ statusEvent(cfg.startup);
 assert.equal($("engine-root-input").value, invalidTyped, "failed save leaves user's edit intact");
 assert.equal($("engine-feedback").textContent, "invalid", "error survives status refresh");
 assert.equal($("engine-clear").disabled, false, "pending saved choice intact");
+$("settings").emit("close");
+$("open-settings").emit("click");
+assert.equal($("engine-root-input").value, cfg.chosenRoot);
+assert.equal($("engine-feedback").textContent, savedFeedback, "pending restart replaces abandoned error");
+assert.equal($("engine-feedback").classList.contains("error"), false);
 
 // Browsing only edits the field. Saving a trusted installation requires Select.
 const postsBeforeBrowse = posts.length;
@@ -211,17 +216,28 @@ assert.equal($("engine-root-input").value, "");
 assert.equal($("engine-clear").disabled, true, "clear disabled without saved selection");
 assert.equal($("engine-feedback").textContent.includes("Selection cleared"), true);
 
-// Reopening Settings drops stale feedback and stale input edits.
+// Reopening Settings drops stale input edits but preserves a pending clear.
+const clearedFeedback = $("engine-feedback").textContent;
 $("settings-status").textContent = "stale error";
 $("settings-status").classList.add("error");
 $("engine-root-input").value = "abandoned";
+$("engine-root-input").emit("input");
+$("settings").emit("close");
 $("open-settings").emit("click");
-assert.equal($("engine-feedback").textContent, "");
+assert.equal($("engine-feedback").textContent, clearedFeedback);
 assert.equal($("settings-status").textContent, "");
 assert.equal($("settings-status").classList.contains("error"), false);
 assert.equal($("engine-root-input").value, "");
 
-// Once Desktop reopens with the saved selection active, Clear is enabled again.
+// Restoring the running selection cancels the pending change.
+$("engine-root-input").value = cfg.savedRoot;
+responses.push({ selection: cfg.savedRoot, engine: cfg.startup });
+$("engine-select").emit("click");
+await flush();
+$("open-settings").emit("click");
+assert.equal($("engine-feedback").textContent, "");
+
+// Once Desktop reopens with a different selection active, Clear is enabled again.
 statusEvent({ ...cfg.startup, selection: cfg.browseRoot });
 assert.equal($("engine-root-input").value, cfg.browseRoot);
 assert.equal($("engine-clear").disabled, false);
@@ -315,6 +331,53 @@ class DesktopEngineTest(unittest.TestCase):
         (engine / "runtime/python/python.exe").unlink()
         with self.assertRaises(ValueError):
             app.serve_command(args)
+
+    def test_selected_server_owns_engine_settings_but_not_desktop_state(self):
+        stable, engine = make_engine(self.tmp / "server", flat=False)
+        link(engine, stable / "current")
+        desktop, server = self.tmp / "user", stable / "user"
+        for user, label in ((desktop, "desktop"), (server, "server")):
+            (user / "profiles").mkdir(parents=True)
+            (user / "profiles" / f"{label}.yaml").write_text(
+                "models:\n  test:\n    model: test.rad\n", encoding="utf-8")
+            (user / "settings.json").write_text(json.dumps({
+                "profile_default": label, "model_dir": str(user / "store"),
+                "api_key": f"env:{label.upper()}_TEST_KEY",
+            }), encoding="utf-8")
+        app = self.selected_dashboard(stable)
+        self.assertEqual(app.engine_user, server)
+        self.assertEqual(app.catalog.default_profile, "server")
+        self.assertEqual(app.catalog.download_root, str(server / "store"))
+        profiles = app.catalog.profiles({}, budget=None)
+        self.assertEqual(profiles["custom/server"].path, server / "profiles/server.yaml")
+        self.assertNotIn("custom/desktop", profiles)
+        view = app.catalog.list(budget=None, reading="unavailable")
+        self.assertEqual(view["default_profile"], "custom/server")
+        self.assertNotIn("SERVER_TEST_KEY", json.dumps(view))
+        self.assertEqual(app.user, desktop)
+        self.assertEqual(app.data.folder, desktop / "dashboard")
+        self.assertEqual(app.stores_file.parent, desktop / "dashboard")
+        self.assertEqual(desktop_engine.read_selection(desktop), str(stable))
+        self.assertFalse((server / "dashboard").exists())
+        with mock.patch.dict(os.environ, {"SERVER_TEST_KEY": "synthetic-server", "DESKTOP_TEST_KEY": "synthetic-app"}):
+            self.assertEqual(app._client_api_key(""), "synthetic-server")
+            self.assertEqual(app._client_api_key("env:DESKTOP_TEST_KEY"), "synthetic-app")
+            (server / "settings.json").write_text('{"api_key":"file:sample.txt"}', encoding="utf-8")
+            (engine / "sample.txt").write_text("synthetic-file", encoding="utf-8")
+            self.assertEqual(app._client_api_key(""), "synthetic-file")
+            (server / "settings.json").write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "user-managed key"):
+                app._client_api_key("")
+
+    def test_selected_flat_server_keeps_desktop_portable_download_default(self):
+        _, engine = make_engine(self.tmp / "selected")
+        desktop = self.tmp / "user"
+        desktop.mkdir()
+        (desktop / "settings.json").write_text('{"profile_default":"private","model_dir":"unused"}', encoding="utf-8")
+        app = self.selected_dashboard(engine)
+        self.assertEqual(app.engine_user, engine / "user")
+        self.assertIsNone(app.catalog.default_profile)
+        self.assertEqual(app.catalog.download_root, str(desktop / "models"))
 
     def test_selected_installation_supplies_data_only_to_desktop(self):
         _, engine = make_engine(self.tmp / "selected")

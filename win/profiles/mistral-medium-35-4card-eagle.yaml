@@ -25,10 +25,7 @@
 # answers.
 #
 # The drafter (on by default since 0.4.1): dad-vibes/Mistral-Medium-3.5-128B-EAGLE-rad, a file of its
-# own (3.04 GiB), written by rad-drafter from the EAGLE release (FP8 with one scale a tensor, as q8_0
-# llama.cpp blocks; every entry under draft.):
-#
-#   rad-drafter mistral-medium-3.5-q4km.rad Mistral-Medium-3.5-128B-EAGLE -o medium-eagle-q8_0.rad
+# own (3.04 GiB), preconverted from the EAGLE release to q8_0 blocks.
 #
 # When it is not there, the launcher warns with the brilliance-draft-note lines below and asks whether to
 # download it (with no console to ask, it serves without it); -Fetch fetches it with the model; -Draft
@@ -61,11 +58,11 @@ scheduler:
   load-timeout: 900s
 models:
   mistral-medium-3.5:
-    model: D:/models/hf/dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad/mistral-medium-3.5-128b-q4_k_m.rad
-    draft-model: D:/models/hf/dad-vibes/Mistral-Medium-3.5-128B-EAGLE-rad/medium-eagle-q8_0.rad
+    model: brl://hf/dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad/mistral-medium-3.5-128b-q4_k_m.rad
+    draft-model: brl://hf/dad-vibes/Mistral-Medium-3.5-128B-EAGLE-rad/medium-eagle-q8_0.rad
     # brilliance-fetch-draft: dad-vibes/Mistral-Medium-3.5-128B-EAGLE-rad af64657a630958e56277f1b0f311a3c9d484e714 medium-eagle-q8_0.rad
     # brilliance-draft-note: With the EAGLE drafter about 30 tok/s of single-stream decode on four cards, about 22 without it (measured 2026-12-06).
-    # brilliance-draft-note: Or make it yourself from mistralai/Mistral-Medium-3.5-128B-EAGLE (2.9 GiB): bin\rad-drafter.exe <the model's .rad> <that folder> -o medium-eagle-q8_0.rad
+    # brilliance-draft-note: Use -Fetch to download the ready-made EAGLE companion, or -Draft off to serve without it.
     # brilliance-draft-note: Or serve mistral-medium-35-4card-q4ks-eagle, whose one file carries the drafter.
     num-speculative-tokens: 3
     tp: 4

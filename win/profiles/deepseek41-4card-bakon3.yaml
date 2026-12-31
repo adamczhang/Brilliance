@@ -12,7 +12,7 @@ scheduler:
   load-timeout: 1200s
 models:
   deepseek-v4.1-flash:
-    model: D:/models/hf/bakon3/DeepSeek-V4.1-Flash-1214-Uncensored-Radiance/deepseek-v4.1-flash-1214-uncensored.rad
+    model: brl://hf/bakon3/DeepSeek-V4.1-Flash-1214-Uncensored-Radiance/deepseek-v4.1-flash-1214-uncensored.rad
     tp: 4
     tp-wire: exact
     p2p: off

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <sstream>
 #include <utility>
 
 namespace app {
@@ -35,7 +36,7 @@ const std::wstring& WebView::runtime() const {
     static const std::wstring missing;
     return missing;
 }
-void WebView::open(HWND, const std::wstring&, const fs::path&, std::function<void(std::wstring)>) {}
+void WebView::open(HWND, const std::wstring&, const std::wstring&, const fs::path&, std::function<void(std::wstring)>) {}
 void WebView::on_failure(std::function<void(Failure)>) {}
 void WebView::reload() {}
 void WebView::resize() {}
@@ -46,6 +47,35 @@ using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
 
 namespace {
+// WebView2 reads these independently of its DevTools UI setting. Rebuild the
+// argument list from known switches before loading the SDK or starting Python.
+// Private UAT uses the hooks-only file bridge and needs no debugger listener.
+void restrict_browser_environment() {
+    constexpr auto arguments = L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+    std::wstring buffer(32768, L'\0');
+    const auto length = GetEnvironmentVariableW(arguments, buffer.data(), static_cast<DWORD>(buffer.size()));
+    std::wstring allowed;
+    if (length && length < buffer.size()) {
+        buffer.resize(length);
+        std::wistringstream input(std::move(buffer));
+        for (std::wstring flag; input >> flag;) {
+            if (flag == L"--disable-gpu" || flag == L"--disable-gpu-compositing" ||
+                flag == L"--force-renderer-accessibility") {
+                if (!allowed.empty()) allowed += L' ';
+                allowed += flag;
+            }
+        }
+    }
+    for (const auto name : {arguments, L"WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER", L"WEBVIEW2_WAIT_FOR_SCRIPT_DEBUGGER"}) {
+        if (!SetEnvironmentVariableW(name, nullptr) && GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
+            win_error(L"Could not clear WebView2 debugging options");
+        }
+    }
+    if (!allowed.empty() && !SetEnvironmentVariableW(arguments, allowed.c_str())) {
+        win_error(L"Could not set WebView2 rendering options");
+    }
+}
+
 std::wstring error_code(HRESULT code) {
     wchar_t text[16]{};
     swprintf_s(text, L"0x%08lX", static_cast<unsigned long>(code));
@@ -128,7 +158,7 @@ struct WebView::Impl : std::enable_shared_from_this<WebView::Impl> {
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> page;
     HWND window = nullptr;
-    std::wstring origin;
+    std::wstring origin, session;
     std::function<void(std::wstring)> completed;
     std::function<void(Failure)> failed;
 
@@ -156,8 +186,17 @@ struct WebView::Impl : std::enable_shared_from_this<WebView::Impl> {
         ComPtr<ICoreWebView2Settings> settings;
         code = page->get_Settings(&settings);
         if (FAILED(code)) return code;
-        settings->put_AreHostObjectsAllowed(FALSE);
-        settings->put_IsWebMessageEnabled(FALSE);
+        code = settings->put_AreDevToolsEnabled(FALSE);
+        if (FAILED(code)) return code;
+        ComPtr<ICoreWebView2Settings3> settings3;
+        code = settings.As(&settings3);
+        if (FAILED(code)) return code;
+        code = settings3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
+        if (FAILED(code)) return code;
+        code = settings->put_AreHostObjectsAllowed(FALSE);
+        if (FAILED(code)) return code;
+        code = settings->put_IsWebMessageEnabled(FALSE);
+        if (FAILED(code)) return code;
         settings->put_IsStatusBarEnabled(FALSE);
 
         const auto prefix = origin + L"/";
@@ -170,6 +209,28 @@ struct WebView::Impl : std::enable_shared_from_this<WebView::Impl> {
                 return allowed ? S_OK : event->put_Cancel(TRUE);
             });
         EventRegistrationToken token{};
+        // Inject only for the exact companion origin and fetches with our existing marker.
+        // Keep both the filter and the independent, slash-delimited URI check.
+        const auto api = prefix + L"api/";
+        code = page->AddWebResourceRequestedFilter((api + L"*").c_str(), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+        if (FAILED(code)) return code;
+        const auto authorize = Callback<ICoreWebView2WebResourceRequestedEventHandler>(
+            [api, credential = L"Bearer " + session](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* e) -> HRESULT {
+                ComPtr<ICoreWebView2WebResourceRequest> req;
+                ComPtr<ICoreWebView2HttpRequestHeaders> headers;
+                LPWSTR uri = nullptr;
+                if (FAILED(e->get_Request(&req)) || FAILED(req->get_Uri(&uri))) return E_FAIL;
+                const bool local = uri && std::wstring_view(uri).starts_with(api);
+                CoTaskMemFree(uri);
+                if (!local || FAILED(req->get_Headers(&headers))) return S_OK;
+                LPWSTR marker = nullptr;
+                const auto hr = headers->GetHeader(L"X-Brilliance-Dashboard", &marker);
+                const bool ok = SUCCEEDED(hr) && marker && std::wstring_view(marker) == L"1";
+                CoTaskMemFree(marker);
+                return ok ? headers->SetHeader(L"Authorization", credential.c_str()) : S_OK;
+            });
+        code = page->add_WebResourceRequested(authorize.Get(), &token);
+        if (FAILED(code)) return code;
         code = page->add_NavigationStarting(restrict_navigation.Get(), &token);
         if (FAILED(code)) return code;
         code = page->add_FrameNavigationStarting(restrict_navigation.Get(), &token);
@@ -262,6 +323,7 @@ struct WebView::Impl : std::enable_shared_from_this<WebView::Impl> {
 };
 
 WebView::WebView(const Package& package, bool simulate_missing) : impl_(std::make_shared<Impl>()) {
+    restrict_browser_environment();
     const auto loader = package.active / L"bin" / L"WebView2Loader.dll";
     // Keep the loader mapped through asynchronous WebView2 teardown.
     const HMODULE library = LoadLibraryExW(loader.c_str(), nullptr,
@@ -293,10 +355,11 @@ const std::wstring& WebView::runtime() const {
     return impl_->detected;
 }
 
-void WebView::open(HWND window, const std::wstring& origin, const fs::path& profile,
+void WebView::open(HWND window, const std::wstring& origin, const std::wstring& session, const fs::path& profile,
                    std::function<void(std::wstring)> completed) {
     impl_->window = window;
     impl_->origin = origin;
+    impl_->session = session;
     impl_->completed = std::move(completed);
     const auto environment = Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
         [weak = std::weak_ptr(impl_)](HRESULT code, ICoreWebView2Environment* env) -> HRESULT {

@@ -53,6 +53,13 @@ GOOSE_PATH = r"^(?:tools/goose/|dashboard/goose|docs/DEEPSEEK-COMPUTER-USE\.md$)
 VERIFIED_MODELS = "libexec/brilliance/verified-models.json"
 FIXED_VERSIONS = {"upi": UPI_VERSION, "goose": "1.62.0", "catalog": "1.0.0"}
 GPU_TARGETS = ("gfx1201", "gfx1200")
+# Installed helpers have no source tree. Keep the order in sync with cmake/rank-modules.txt.
+RANK_STEMS = ("service", "diagnostics")
+RANK_MODULES = tuple(f"bin/brl_{name}.dll" for name in RANK_STEMS)
+RANK_ENGINE = "bin/brl_engine.dll"
+RANK_DLLS = (RANK_ENGINE, *RANK_MODULES)
+RANK_MAPS = ("bin/radiance.map", *(path[:-4] + ".map" for path in RANK_DLLS))
+RANK_FILE = re.compile(r"(?:^|[\\/])(?:brl_[^\\/]*\.(?:dll|map)|radiance\.map)\Z", re.I)
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
 COMMON_IDS = ("engine", "desktop", "updater", "catalog", "python", "ktq", "betterbench", "ffmpeg")
@@ -83,7 +90,7 @@ PRODUCT_DESKTOP = (
 # The engine invokes brl-stacks.exe during rank recovery. Only symbol resolution is optional.
 PRODUCT_DIAGNOSTICS = (
     r"^(?:tools/(?:validate|STACKS\.md$)"
-    r"|bin/(?:radiance\.map|tekken-to-hf\.cmd|device_test\.exe|r4d_selftest\.exe"
+    rf"|bin/(?:(?:radiance|brl_(?:engine|{'|'.join(RANK_STEMS)}))\.map|tekken-to-hf\.cmd|device_test\.exe|r4d_selftest\.exe"
     r"|rad-(?:info|convert|export|sidecar|drafter|kbench|schemas|tokcheck|yaml)(?:\.[^/]*)?)$"
     r"|libexec/brilliance/(?:resolve-stacks|tekken_to_hf)\.py$|share/radiance/(?:quantizers|recipes|fixtures)/"
     r"|runtime/python/Lib/site-packages/(?:betterbench|numpy)(?:[./-]|$)"
@@ -338,6 +345,9 @@ def _check_pins(root):
     if root is None:
         return
     root = Path(root)
+    modules = root / "win/cmake/rank-modules.txt"
+    if modules.is_file() and tuple(modules.read_text(encoding="utf-8").splitlines()) != RANK_STEMS:
+        raise ValueError("CMake rank module order disagrees with components.py")
     upstream = root / "plugin/ktq/UPSTREAM.md"
     if upstream.is_file():
         match = re.search(r"(?m)^##\s+ktq-([0-9][^\s,]*),", upstream.read_text(encoding="utf-8"))
@@ -428,6 +438,48 @@ def _requires(manifest, cid, *, providers=PROVIDER_VERSIONS, legacy_items=None):
         for dep in SHARED_DEPENDENCIES.get(cid, ()):
             deps[dep] = "==" + _version(manifest, dep, providers)
     return {key: deps[key] for key in sorted(deps)}
+
+
+def rank_images(manifest, *, current=False, gpu=False):
+    """Validate the private rank inventory and return the images a selector must find on disk."""
+    files = manifest["files"]
+    runtime = manifest.get("brilliance_runtime")
+    cpu = str(manifest.get("package", "")).endswith("-cpu")
+    private = {p for p in files if RANK_FILE.search(p)}
+    schema = runtime.get("schema") if isinstance(runtime, dict) else None
+    legacy = {RANK_ENGINE, "bin/radiance.map", "bin/brl_engine.map"}
+    split = current or schema == 4 or bool(private - legacy) or (cpu and RANK_ENGINE in private)
+    dlls = (RANK_ENGINE,) if RANK_ENGINE in private or schema == 3 else ()
+    if split:
+        dlls = RANK_DLLS
+    allowed = set(dlls)
+    if manifest.get("edition", "full") == "full":
+        allowed.update(RANK_MAPS[:1 + len(dlls)])
+    # A rollback can predate the map requirement.
+    if private - allowed or (split and private != allowed):
+        raise ValueError("missing or unexpected rank files: " + ", ".join(sorted(private ^ allowed)))
+    images = ["bin/radiance.exe", *dlls]
+    if cpu:
+        if "brilliance_runtime" in manifest or any(p.lower().startswith("runtime/brt/") for p in files):
+            raise ValueError("CPU package includes a supervisor runtime")
+    elif gpu or "brilliance_runtime" in manifest or dlls:
+        expected = dict(schema=2, mode="integrated", device="brt-hip", supervisor="runtime/brt/radiance.exe",
+                        rank=images[0], source_commit=manifest.get("source_commit"))
+        if dlls:
+            expected.update(schema=3, engine=RANK_ENGINE)
+        if split:
+            expected.update(schema=4, modules=list(RANK_MODULES))
+        if (type(schema) is not int or runtime != expected
+                or not isinstance(expected["source_commit"], str) or not expected["source_commit"]):
+            raise ValueError("invalid runtime schema, module order or identity")
+        images.append(expected["supervisor"])
+    hashes = set()
+    for path in images:
+        digest = files.get(path)
+        if not isinstance(digest, str) or not SHA256.fullmatch(digest) or digest in hashes:
+            raise ValueError(f"missing, invalid or duplicate image hash for {path}")
+        hashes.add(digest)
+    return images
 
 
 def product_for(path):
@@ -525,6 +577,8 @@ def build_components(manifest, root=None):
         if not isinstance(digest, str) or not SHA256.fullmatch(digest):
             raise ValueError(f"invalid SHA256 for {path}")
     _check_pins(root)
+    if "verified_inputs" in manifest or "developer_inputs" in manifest:
+        rank_images(manifest, current=True)
     if manifest.get("upstream") != UPSTREAM_PIN:
         raise ValueError("unsupported Radiance upstream pin")
     core = _core_ids(manifest, building=True)

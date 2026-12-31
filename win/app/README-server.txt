@@ -5,6 +5,13 @@ web dashboard. Standalone Desktop can use this installation as its engine.
 Full includes its own Desktop with BetterBench and adds model inspection,
 conversion and stack symbol resolution.
 
+Radeon RX 7000 (RDNA 3)
+
+GPU acceleration in this ZIP requires RDNA 4. For experimental single-card
+RDNA 3 support, download the source and build it in a separate folder.
+https://github.com/adamczhang/Brilliance/blob/v2026.12.31/README.md#rdna-3-on-windows
+For automation, read docs\AGENT-INSTRUCTIONS.md before downloading a model.
+
 Get started
 
 Use Windows 11 x64 and an AMD Radeon driver for GPU serving. Check your card

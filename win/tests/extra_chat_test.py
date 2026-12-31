@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -54,7 +55,8 @@ class ChatApiTests(unittest.TestCase):
         try:
             conn.request("POST" if body is not None else "GET", path,
                          None if body is None else json.dumps(body),
-                         {"Content-Type": "application/json", "X-Brilliance-Dashboard": "1", **headers})
+                         {"Content-Type": "application/json", "X-Brilliance-Dashboard": "1",
+                          "Authorization": "Bearer " + self.server.api_token, **headers})
             reply = conn.getresponse()
             payload = reply.read()
             self.assertNotIn(self.app.key.encode(), payload)
@@ -134,6 +136,27 @@ class ChatApiTests(unittest.TestCase):
         self.assertIn("µPi", self.request("/api/chat/send", {"message": "hello"}, 400)["error"])
         self.assertEqual(self.request(), EMPTY)
 
+    def test_workspace_preferences_refuse_links_before_resolution(self):
+        path = "/api/preferences/workspace"
+        original = self.request(path, {"path": str(self.workspace)})["workspaces"]
+        self.assertEqual(original["selected"], str(self.workspace))
+        link = self.root / "junction"
+        child = link / "child"
+        child.mkdir(parents=True)
+        lstat = Path.lstat
+
+        def reparse_info(folder):
+            if folder == link:
+                return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return lstat(folder)
+
+        # Simulate a junction without creating one or following any real link.
+        with patch.object(Path, "lstat", reparse_info):
+            for folder in (link, child):
+                self.assertIn("Links", self.request(path, {"path": str(folder)}, 400)["error"])
+        self.assertEqual(self.app.data.read()["workspaces"], original)
+        self.assertEqual(self.request(path, {"path": ""})["workspaces"]["selected"], "")
+
     def test_verified_models_are_bound_to_the_selected_installation(self):
         path = "/api/verified-models"
         empty = {"schema": 1, "models": []}
@@ -184,7 +207,8 @@ class ChatApiTests(unittest.TestCase):
         result = subprocess.run(
             ["node", str(HERE / "extra_chat_browser_test.mjs"), CHROME,
              f"http://127.0.0.1:{self.server.server_port}/", str(self.root / "profile"), str(self.workspace)],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", timeout=90,
+            input=self.server.api_token, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", timeout=90,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("COMPLETE composer", result.stdout)

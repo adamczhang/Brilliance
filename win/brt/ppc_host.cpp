@@ -29,7 +29,9 @@
 
 namespace {
 
-// Inspect this process only. Include unversioned and future amdhip64 DLL names.
+namespace id = brl::brt::ppc_identity::detail;
+
+// The staged supervisor must never map a rank DLL or any amdhip64 version.
 // No LoadLibrary or device call. A partial snapshot cannot establish absence.
 bool hip_absent(const char* phase) {
     const DWORD pid = GetCurrentProcessId();
@@ -40,6 +42,10 @@ bool hip_absent(const char* phase) {
         mod.dwSize = sizeof mod;
         if (Module32FirstW(snapshot, &mod)) {
             for (;;) {
+                if (id::rank_dll(mod.szModule)) {
+                    std::fprintf(stderr, "brt-ppc-host pid=%lu phase=%s unexpected rank DLL\n", pid, phase);
+                    break;
+                }
                 if (_wcsnicmp(mod.szModule, L"amdhip64", 8) == 0) {
                     result = "loaded";
                     break;
@@ -57,7 +63,6 @@ bool hip_absent(const char* phase) {
     return std::strcmp(result, "absent") == 0;
 }
 
-namespace id = brl::brt::ppc_identity::detail;
 namespace launch = brl::brt::ppc_launch;
 
 // Frozen::supervisor binds module_path(nullptr), which is the wrong executable

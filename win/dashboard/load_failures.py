@@ -2,12 +2,15 @@
 
 Only error-looking lines are matched (an engine "E " line, a launcher "stopped:" line, or a line that
 says error, failed, cannot or could not), so informational lines that mention memory or files don't
-decide the cause. The first cause in CAUSES that matches wins. Nothing here is a promise: when no
+decide the cause. Try CAUSES against errors first, then launcher advisories. When no
 pattern matches, the Dashboard keeps "See the server log".
 """
 import re
 
 ENGINE_ERROR = re.compile(r"^\s*E(?:\[[^\]]*\])?\s+")
+# model_files reports successful substitutions as "serve: the ... is not there; ...".
+# The replacement verb can wrap mid-word. Keep genuine stops and fetch failures.
+RESOLVED_PATH = re.compile(r"^serve: the .* is not there;|\bis not there;\s*(?:using\b|serving\b|$)", re.I)
 ERROR_LINE = re.compile(r"^\s*(?:\[?error\]?|fatal)|\b(?:error|errors|failed|fails|failure|cannot|can't|could not|"
                         r"refus\w*|stopped:|throw|exception|out of memory|no such|not there|is missing|not enough|"
                         r"does not fit|already in use|invalid|no kernel library|plugin home)\b", re.I)
@@ -56,7 +59,7 @@ CAUSES = (
     ("plugin", re.compile(r"needs the kernel plugin (?P<plugin>[\w.-]+)|"
                           r"names '(?P<plugin2>[\w.-]+)', which is no kernel library|"
                           r"has no (?P<plugin3>ERNIE-5\.5|Looper) plugin home|"
-                          r"(?P<adapter>Looper adapter) .* is not there|"
+                          r"(?P<adapter>Looper adapter) .* (?:is (?:not there|missing)\b|has no .*\.json beside it)|"
                           r"plugin '(?P<plugin4>[^']+)' was built against ABI version", re.I),
      "This model needs the {plugin}, which this Brilliance is missing.",
      "Extract the full Brilliance Server ZIP into a new folder. Check the startup log for the missing file "
@@ -95,6 +98,9 @@ CAUSES = (
     ("allocation", re.compile(r"though the card had room for it|the card is not what refused it", re.I),
      "Windows refused an allocation even though the card reported enough free memory.",
      "Check Windows commit and any memory limit set by the program that started Brilliance."),
+    ("missing-file", re.compile(r"the (?:drafter|weight sidecar|chat template) of .* is missing\b", re.I),
+     "Brilliance couldn't find a companion file for this profile.",
+     "Restore the file named in the startup log. For a missing drafter, you can also turn off drafting."),
     ("missing-file", re.compile(r"-Model .*: no such|directio: cannot open|tokenizer: cannot open|"
                                 r"\bis not there\b|stopped: .* is missing|cannot open as safetensors|"
                                 r"no such file", re.I),
@@ -132,9 +138,17 @@ def explain(log_text, limit=400, *, rank_errors=()):
         return None
     lines = [line.strip() for line in log_text.splitlines()[-limit:] if line.strip()]
     # The manager prefixes errors with "Brilliance:". Older logs can contain wrapped script exceptions.
-    errors = [line for n, line in enumerate(lines)
-              if line.startswith("Brilliance: ") or ENGINE_ERROR.match(line) or ERROR_LINE.search(line) or PS_SCRIPT.match(line)
-              or (n + 1 < len(lines) and PS_AT.match(lines[n + 1]))]
+    errors, advisories = [], []
+    for n, line in enumerate(lines):
+        if line.startswith(("serve: WARNING: the ", "serve: note: model ")):
+            # A missing drafter can be optional. A renamed multi-model file is
+            # suggested but not selected. Neither should hide a later refusal.
+            advisories.append(line)
+        elif RESOLVED_PATH.search(line) and "stopped:" not in line.lower():
+            continue
+        elif (line.startswith("Brilliance: ") or ENGINE_ERROR.match(line) or ERROR_LINE.search(line)
+              or PS_SCRIPT.match(line) or (n + 1 < len(lines) and PS_AT.match(lines[n + 1]))):
+            errors.append(line)
     # serve.ps1 started by the app (-Background) writes a thrown message wrapped at the console's width,
     # one phrase split over several lines ("... needs" / "the kernel plugin ktqi ..."). Each such message
     # is also read whole: the lines before its "At <script>:..." line back to the launcher's previous line
@@ -156,6 +170,10 @@ def explain(log_text, limit=400, *, rank_errors=()):
     if pool:
         errors.append(pool)
     errors.extend(rank_errors)
+    return _match_cause(errors) or _match_cause(advisories)
+
+
+def _match_cause(errors):
     for key, pattern, summary, step in CAUSES:
         for line in reversed(errors):
             match = pattern.search(line)
@@ -186,9 +204,9 @@ def plugin_summary(match, summary, step):
     project, or the Looper's adapter (a model file the user downloads, not part of Brilliance)."""
     found = match.groupdict()
     if found.get("adapter"):
-        return ("This Looper profile's adapter file isn't on this PC.",
-                "Download the adapter the profile names and set looper-adapter: to its path (docs\\LOOP.md). "
-                "The startup log below names the file.")
+        return ("Brilliance couldn't find the Looper adapter or its configuration.",
+                "Check the startup log for the file name. Keep the .safetensors file and matching .json together. "
+                "Download missing files or set looper-adapter: to the local .safetensors path (docs\\LOOP.md).")
     if found.get("plugin3"):
         return summary.format(plugin=f"{found['plugin3']} plugin home"), step
     name = found.get("plugin") or found.get("plugin2") or found.get("plugin4") or ""

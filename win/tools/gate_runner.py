@@ -161,7 +161,8 @@ class Candidate:
     def tokens(self):
         """Placeholders a plan's argv, paths and patterns may use."""
         c = self.commit
-        return {"zip": self.zip, "zip_name": self.zip_name, "zip_sha256": self.zip_sha256,
+        return {"plan_dir": getattr(self, "plan_dir", ""),
+                "zip": self.zip, "zip_name": self.zip_name, "zip_sha256": self.zip_sha256,
                 "pkg": self.pkg, "source": self.source, "out": self.out, "commit": c,
                 "commit7": c[:7], "commit12": c[:12],
                 "version": (self.manifest or {}).get("brilliance", ""),
@@ -437,6 +438,7 @@ class Runner:
         self.plan_path = plan_path
         self.inputs_path = inputs_path
         self.cand = Candidate(args.zip, args.pkg or inputs.get("pkg"), args.source or inputs.get("source"), args.out)
+        self.cand.plan_dir = os.path.dirname(plan_path)
         self.cand.vars = {k: str(v) for k, v in (inputs.get("vars") or {}).items()}
         self.allow_cards = parse_cards(args.allow_cards if args.allow_cards is not None else inputs.get("allow_cards", ""))
         self.solo = args.solo_window or inputs.get("solo_window") or ""
@@ -626,6 +628,9 @@ class Runner:
         gid = gate["id"]
         skip = next((s for s in self.inputs.get("skips", []) if s.get("gate") == gid), None)
         carry = next((c for c in self.inputs.get("carryovers", []) if c.get("gate") == gid), None)
+        security_gate = gid in ("S5.defender_final", "S5.review")
+        if security_gate and (skip or carry or self.gate_waivers(gate)):
+            return self.result(gate, "error", "Final security check requires a fresh run")
         if skip and carry:
             return self.result(gate, "error", "the inputs both skip and carry over this gate")
         if skip:
@@ -645,7 +650,7 @@ class Runner:
                 return self.result(gate, "error", "waiver #%d is for candidate %s, not this one (commit %s, ZIP %s...)"
                                    % (w["n"], want.get("commit") or want.get("zip_sha256"), (self.cand.commit or "?")[:12],
                                       (self.cand.zip_sha256 or "?")[:16]))
-        reused = None if ws else self.reuse(gate)
+        reused = None if ws or security_gate else self.reuse(gate)
         if reused:
             return reused
         t0 = now()
@@ -721,6 +726,10 @@ class Runner:
             name, raw, m = manifest_from_zip(zf)
         if m is None:
             return self.result(gate, "fail", "the ZIP has no MANIFEST.json", details=details)
+        if (m.get("source_commit") == "af900bb5aca02841588f3b46b7332a75d732b60d" or
+                str(m.get("files", {}).get("bin/radiance.exe", "")).lower() ==
+                "eae8a85c7b633bd3721e866b5a61c5b151debfa9d154252937cfca0170d719b9"):
+            return self.result(gate, "fail", "Held security incident. Do not scan or open payloads.")
         c.manifest, c.manifest_name = m, name
         c.facts["manifest_sha256"] = sha256_bytes(raw)
         if raw[:3] == b"\xef\xbb\xbf":

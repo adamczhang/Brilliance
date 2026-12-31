@@ -209,14 +209,45 @@ def _existing(raw, base, *, pair=False, local=True):
     return None
 
 
+PORTABLE = "brl://hf/"
+
+
+def _relative(target):
+    """Return the local-only part of a brl://hf/ reference, or None for other targets.
+
+    The component rules match core/fleet/config.cpp's valid_portable_relative (and
+    safe_remote_file); see "Portable model references" in win/SERVER.md.
+    """
+    if not target.startswith(PORTABLE):
+        return None
+    relative = target[len(PORTABLE):]
+    if not safe_remote_file(relative) or "/" not in relative:
+        raise ValueError(f"Invalid local model reference: {target}")
+    return relative
+
+
 def select_local_model(target, roots, win, primary=None, metadata=None):
-    """Resolve a local container without inventing a release from a loose basename."""
+    """Resolve a local container without inventing a release from a loose basename.
+
+    Portable references search roots in order (managed store, user models, installation
+    models); direct native configuration expands them against one cache root instead.
+    """
+    portable = _relative(target)
+    if portable and not target.lower().endswith(".rad"):
+        for root in roots:
+            try:
+                folder = local_path(portable, Path(root))
+                if folder.is_dir():
+                    return folder
+            except (ValueError, OSError):
+                continue
+        return None
     if not target.lower().endswith(".rad"):
         return None
     configured = target.replace("\\", "/")
     leaf = configured.rsplit("/", 1)[-1]
     sub = versioned_local_dir(primary, win, metadata)
-    if not sub or sub.casefold() in configured.casefold().split("/")[:-1]:
+    if not portable and (not sub or sub.casefold() in configured.casefold().split("/")[:-1]):
         direct = _existing(target, win)
         if direct:
             return direct
@@ -228,6 +259,14 @@ def select_local_model(target, roots, win, primary=None, metadata=None):
             pass
     relative = re.split("/hf/", configured, maxsplit=1, flags=re.I)
     for root in roots:
+        if portable and (not sub or sub.casefold() in portable.casefold().split("/")[:-1]):
+            candidate = Path(root) / portable
+            found = _existing(candidate, win)
+            if found:
+                return found
+            alternate = copy_under_other_name(win, candidate)
+            if alternate:
+                return local_path(alternate)
         if primary:
             remote = primary.get("file") or leaf
             if not safe_remote_file(remote):
@@ -239,11 +278,17 @@ def select_local_model(target, roots, win, primary=None, metadata=None):
                 found = _existing(folder / remote, win)
                 if found:
                     return found
-        if not sub:
+        if not sub and not (portable and portable.count("/") > 2):
             if len(relative) == 2 and safe_remote_file(relative[1]):
                 found = _existing(Path(root) / relative[1], win)
                 if found:
                     return found
+            if portable and primary:
+                catalog = metadata or load_model_catalog(win)
+                names = {n.casefold() for n in repo_names(win, primary["repo"])}
+                if any(repo.casefold() in names and file.casefold() == leaf.casefold()
+                       for repo, _, file in catalog.versioned):
+                    continue
             found = _existing(Path(root) / leaf, win)
             if found:
                 return found
@@ -347,7 +392,7 @@ def _adapter_roots(root, folder, store, configured):
     yield root / "user/models"
     yield root / "models"
     hf = re.split("/hf/", configured.replace("\\", "/"), maxsplit=1, flags=re.I)
-    if len(hf) == 2:
+    if len(hf) == 2 and not configured.startswith(PORTABLE):
         yield Path(hf[0] + "/hf")
     if folder and len(folder.parents) >= 2:
         yield folder.parents[1]
@@ -361,9 +406,18 @@ def _lookup(c, folder, store, root, *, local=True, refresh=False):
     spec = c.downloads[0] if c.downloads else None
     if spec and refresh and kind in ("draft", "sidecar"):
         return None, ""
-    direct = _existing(c.file, base, pair=kind == "adapter", local=local)
-    if direct:
-        return direct, "profile"
+    relative = _relative(c.file)
+    if relative:
+        sub = versioned_local_dir(spec, root)
+        if not sub or sub.casefold() in relative.casefold().split("/")[:-1]:
+            for parent in _adapter_roots(root, folder, store, c.file):
+                found = _existing(parent / relative, base, pair=kind == "adapter", local=local)
+                if found:
+                    return found, "local"
+    else:
+        direct = _existing(c.file, base, pair=kind == "adapter", local=local)
+        if direct:
+            return direct, "profile"
     if kind == "adapter" and spec:
         sub = versioned_local_dir(spec, root) or ""
         for parent in _adapter_roots(root, folder, store, c.file):
@@ -712,7 +766,7 @@ def _resolve_companion(c, folder, transfers, ask):
     who = f"the {_LABELS[c.kind]} of '{c.name}'"
     refresh = args.fetch and not (args.model or review.active)
     desktop = review.active or review.offline
-    if c.kind == "adapter" and not ((args.fetch or desktop) and c.downloads):
+    if c.kind == "adapter" and not c.file.startswith(PORTABLE) and not ((args.fetch or desktop) and c.downloads):
         # A plain launch leaves validation of a configured, incomplete adapter to Looper.
         want = Path(c.file).absolute()
         if want.is_file() and not want.with_suffix(".json").is_file():
@@ -726,6 +780,9 @@ def _resolve_companion(c, folder, transfers, ask):
             raise ValueError(CHANGED)
         if reason == "profile":
             return None
+        if reason == "local":
+            print(f"serve: using {who} from the model folder: {found}")
+            return found
         if reason == "repository":
             message = f"using {found} (found by its repository, {c.downloads[0]['repo']}, in the model folder)"
         elif reason == "beside":
@@ -739,7 +796,7 @@ def _resolve_companion(c, folder, transfers, ask):
         raise ValueError(CHANGED)
     if args.fetch and c.downloads:
         path = transfers.fetch(c.downloads, who)
-        if path == Path(c.file).absolute():
+        if not c.file.startswith(PORTABLE) and path == Path(c.file).absolute():
             return None
         print(f"serve: {who}, {c.file}, is not there; using {path} (its brilliance-fetch-{c.kind} line)")
         return path
@@ -781,6 +838,39 @@ def resolve_model_files(root, user_dir, args, lines, *, settings_hf_cache="", ch
         source = "-Fetch"
     elif model and args.fetch:
         print(f"serve: -Fetch with -Model: the model is {model}; only the files the profile declares beside it are fetched")
+    # Translate local references even for a plain launch. The cache also
+    # resolves uninstalled Sandbox entries on a later switch or service start.
+    # Provenance: Resolution.sources names the source of each override, and the
+    # served entries carry the source of the chosen model for preview and launch.
+    roots = [p for p in (store, user_dir / "models", root / "models") if p]
+    paths = []
+    for entry in models:
+        relative = _relative(entry.model)
+        if not relative or (model and entry.name == target):
+            continue
+        if store:
+            result.env["BRILLIANCE_HF_CACHE"] = str(store)
+            result.sources["BRILLIANCE_HF_CACHE"] = "model folder"
+        spec = None
+        if len(models) == 1:
+            spec = next((d for d in profile_downloads("\n".join(lines), "Built-in") if d["kind"] == "model"), None)
+        found = select_local_model(entry.model, roots, root, spec)
+        sub = versioned_local_dir(spec, root)
+        if sub and sub.casefold() not in relative.casefold().split("/")[:-1]:
+            relative = str(Path(spec["repo"]) / sub / (spec["file"] or Path(relative).name))
+        expected = roots[0] / relative
+        resolved = found or expected
+        if len(models) == 1:
+            model, source = resolved, "model folder"
+        else:
+            if resolved != expected or not store:
+                if "|" in str(resolved) or any(s in entry.name for s in "|="):
+                    raise ValueError("invalid model name or path in the override")
+                paths.append(f"{entry.name}={resolved}")
+            entry.model = str(resolved)
+            entry.source = "model folder"
+    if paths:
+        result.set("PATHS", "|".join(paths), "model folders")
     if not model:
         for entry in models:
             if REPO_NAME.fullmatch(entry.model) or Path(entry.model).exists():
