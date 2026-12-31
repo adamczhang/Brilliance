@@ -23,8 +23,20 @@
 #include "rad_loop_hook.h"   /* LOOP: RAD_LOOP(...), empty outside the looper build (docs/LOOP.md) */
 #include <cstring>
 
+/* SoloKV (DELOS) cross-layer shared KV: only the SoloKV build of qwen4exp_fp8 defines this
+ * (plugin/solokv). Stock builds and the Looper build compile the text below unchanged. */
+#ifndef RAD_QWEN4EXP_SOLOKV
+#define RAD_QWEN4EXP_SOLOKV 0
+#endif
+
+#include <cstdio>
+#include <cstdlib>
+
 namespace rad {
 namespace arch {
+
+/* Widest rows per sequence the SoloKV multi-row op serves (the kernel's shared weight plane). */
+constexpr int64_t kSoloKvMultiQMax = 2048;
 
 struct AttnGatedQ {
     struct Wire {
@@ -53,6 +65,34 @@ struct AttnGatedQ {
         const char* k_norm = nullptr;
         const char* o      = nullptr;
     };
+
+#if RAD_QWEN4EXP_SOLOKV
+    /* SoloKV (DELOS): the ten full-attention layers of Qwen4-35B-A3B encode their K and V into one
+     * BF16 shared cache of this layer's dimensions (192 rope + 1856 non-rotated per token), and
+     * decode attention reads that cache with the tier's D projections. Filled by qwen4exp_fp8's
+     * declare; off leaves every other build untouched (the arch only sets `on` when the model
+     * options name a solokv-adapter). */
+    struct Solokv {
+        bool       on = false, first = false, last = false;
+        rad_kvgroup kv_solo = 0;    /* the shared group (solo-kv), bound once on `solo_layer` */
+        int64_t    solo_layer = 0;  /* that bound layer, for kv_cache() */
+        int64_t    r_dim = 192, d_abs = 1856;   /* tier geometry: C_rope / C_abs lengths */
+        int        q_rope = 0, q_abs = 0;       /* tier slice quantisation (0 bf16, 1 fp8, 2 int4) */
+        rad_buf    stage_r = 0, stage_a = 0;   /* [max_tok, 192] / [max_tok, 1856] */
+        const uint16_t* ek_rope = nullptr, *ek_nope = nullptr, *ev = nullptr;
+        const uint16_t* dk_rope = nullptr, *dk_nope = nullptr, *dv = nullptr;
+        const float*    far = nullptr;
+    rad_op     op_enc = 0, op_attn = 0, op_write = 0, op_multi = 0, op_prefill = 0;
+        rad_buf    sel_map = 0;     /* QSA selection as logical pages (solo-qsa-sel) */
+        rad_op     op_map = 0;      /* solokv_sel_map: attention group pages -> logical pages */
+        rad_buf    dbg = 0;         /* debug readback of the first 256 shared slot rows */
+        rad_op     op_dbg = 0;
+        rad_buf    sel_ident = 0;   /* identity block table for QSA (selection = logical ids) */
+        rad_op     op_iota = 0;     /* fills sel_ident once per step */
+        bool       skip_store = false;  /* kv_full is zero: no native store or stock attention */
+        int64_t    max_rows = 0;    /* verify/MTP row bound (max_seqs * (1 + max_spec)) */
+    } sk;
+#endif
 
     Geom        g{};
     Wire        w{};
@@ -897,6 +937,28 @@ inline void AttnGatedQ::store_kv(RadCtx* c, const RadBatch* batch) const {
     if (op_k_norm)
         RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv, brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
     RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
+#if RAD_QWEN4EXP_SOLOKV
+    /* The last-layer-only prefill fast path (kv_only_last_chunk) stores KV and returns without
+     * running the attention. The shared SoloKV slot must still be sealed here: the prologue
+     * above has just computed this last layer's K/V (post-RoPE) and the earlier full layers
+     * already ran their steps and reset the stage, so accumulate this layer and write it.
+     * Without this an intermediate prefill chunk left its rows out of the shared slot entirely. */
+    if (sk.on) {
+        constexpr int64_t SK_INR = 128, SK_INN = 384, SK_INV = 512;
+        RAD_ISSUE_N(c, sk.op_enc, T,
+                    brows(w.k, T), brows(w.v, T),
+                    praw2(sk.ek_rope, RAD_BF16, sk.r_dim, SK_INR),
+                    praw2(sk.ek_nope, RAD_BF16, sk.d_abs, SK_INN),
+                    praw2(sk.ev, RAD_BF16, sk.d_abs, SK_INV),
+                    brows(sk.stage_r, T), brows(sk.stage_a, T));
+        const RadKVGroupBatch* skwb = kv_batch(batch, sk.kv_solo);
+        if (sk.last && skwb && skwb->slot_mapping)
+            RAD_ISSUE_N(c, sk.op_write, T, brows(sk.stage_r, T), brows(sk.stage_a, T),
+                        kv_cache(sk.kv_solo, sk.solo_layer),
+                        praw(skwb->slot_mapping, RAD_I32, T));
+        if (sk.skip_store) return;   /* no native per-layer cache is kept */
+    }
+#endif
     /* store_kv() runs no attention, so on a staged pass (depth == 1) it must NOT copy the
      * layer's full prior history from host RAM into the stage buffer or touch VRAM at all: write
      * the new chunk directly into the host mirror only. In-ring covered passes (depth == 0) still
@@ -1080,11 +1142,195 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         }
         RAD_ISSUE(c, op_rope_q, brows(w.q, T), rope_posmc(g, batch, T));
         RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
+#if RAD_QWEN4EXP_SOLOKV
+        /* SoloKV encodes the layer's K **after** RoPE and its V. The shared slot's C_rope thus
+         * holds the position-rotated key's latent; the decode and prefill kernels use the
+         * rotated query with the absorbed D_k_rope (q_rot . (D_k C_rope) ~ q_rot . k_rot), the
+         * same score the official engine gets by storing pre-rope K and rotating it back with
+         * per-token cos/sin. The first of the ten full layers resets the stage, the rest
+         * accumulate into it. */
+        if (sk.on) {
+            constexpr int64_t SK_INR = 128, SK_INN = 384, SK_INV = 512;
+            RAD_ISSUE_N(c, sk.op_enc, T,
+                        brows(w.k, T), brows(w.v, T),
+                        praw2(sk.ek_rope, RAD_BF16, sk.r_dim, SK_INR),
+                        praw2(sk.ek_nope, RAD_BF16, sk.d_abs, SK_INN),
+                        praw2(sk.ev, RAD_BF16, sk.d_abs, SK_INV),
+                        brows(sk.stage_r, T), brows(sk.stage_a, T));
+        }
+#endif
     }
 
-    if (!fused_kv && !folded_stream) store_cache(c, kvb, slot, T);
+#if RAD_QWEN4EXP_SOLOKV
+    if (!fused_kv && !folded_stream && !(sk.on && sk.skip_store))
+#else
+    if (!fused_kv && !folded_stream)
+#endif
+        store_cache(c, kvb, slot, T);
     if (side) side->at(0);
 
+    bool gated = false, dense_gated = false;
+#if RAD_QWEN4EXP_SOLOKV
+    /* SoloKV decode: one query row per sequence reads the shared cache instead of this layer's
+     * native one. The shared rows exist only for past tokens (they are written by the last full
+     * layer after its attention), so the op's `past` parameter subtracts the current token from
+     * the group's seqused and the exact self term comes from this layer's own k and v. Other steps
+     * (prefill, verify rows) keep the stock attention, which the encode continues to feed. */
+    bool solo_decode = false, solo_multi = false;
+    if (sk.on) {
+        const RadKVGroupBatch* skb = kv_batch(batch, sk.kv_solo);
+        if (!skb) {
+            rad_step_fail(c, "SoloKV: the shared KV group solo-kv is not in this step's KV "
+                             "batch (the group was not bound, or the batch omits it)");
+            return;
+        }
+        if (skb->stream) {
+            rad_step_fail(c, "SoloKV v1 does not support KV streaming on the shared group "
+                             "solo-kv; set kv-streaming to 0 for a SoloKV profile");
+            return;
+        }
+        /* QSA sparse selection for the shared slot: the selection names the attention group's
+         * physical pages (kv_attn). Above the exactness bound the indexer has just written it;
+         * translate it to logical pages with the attention group's block table and let the solo
+         * kernels read only those pages through the shared slot's own block table. Below the
+         * bound the dense table path is exact and cheaper (the stock rule, qsa_use). */
+        const bool sk_sel_direct = sk.skip_store && sk.sel_ident && qsa_sel && qsa_nsel &&
+                                   qsa_sequ && qsa_topk > 0 &&
+                                   qsa_use(batch) != kQsaUnread;
+        const bool sk_sel_ok = sk_sel_direct ||
+                               (sk.sel_map && sk.op_map && qsa_sel && qsa_nsel && qsa_sequ &&
+                                qsa_topk > 0 && kvb && kvb->block_table && kvb->seqused &&
+                                qsa_use(batch) != kQsaUnread);
+        const rad_buf sk_selbuf = sk_sel_direct ? qsa_sel : sk.sel_map;
+        /* The selection's page ids come from the group the QSA indexer selected against:
+         * solo-kv when the native group is zero, kv_attn otherwise. */
+        const RadKVGroupBatch* skmaptb = (sk.skip_store && skb) ? skb : kvb;
+        solo_decode = skb && skb->block_table && skb->seqused && batch->n_seq > 0 &&
+                      batch->phase == RAD_PHASE_DECODE && batch->draft_pass == 0 &&
+                      T == batch->n_seq && op_attn_bidir == 0;
+        if (solo_decode) {
+            static const bool sk_trace = [] {
+                const char* e = std::getenv("RADIANCE_SOLOKV_TRACE");
+                return e && e[0] == '1';
+            }();
+            static int sk_shown = 0;
+            static int sk_selshown = 0;
+            if (sk_trace && sk_shown < 6) {
+                ++sk_shown;
+                std::fprintf(stderr, "SoloKV: decode attention at layer %d, T=%lld (shared cache)\n",
+                             layer, (long long)T);
+            }
+            if (sk_trace && sk_sel_ok && sk_selshown < 4) {
+                ++sk_selshown;
+                std::fprintf(stderr, "SoloKV: sparse QSA selection at layer %d, T=%lld, topk=%d\n",
+                             layer, (long long)T, (int)qsa_topk);
+            }
+            constexpr int64_t SK_INR = 128, SK_INN = 384, SK_INV = 512;
+            if (sk_sel_ok && !sk_sel_direct) {
+                RAD_ISSUE_N(c, sk.op_map, T, brow_slice(qsa_sel, 0, T, qsa_topk + 1),
+                            brow_slice(qsa_nsel, 0, T, 1),
+                            praw2(skmaptb->block_table, RAD_I32, batch->n_seq,
+                                  skmaptb->block_table_pitch),
+                            praw(skb->seqused, RAD_I32, batch->n_seq),
+                            batch->cu_seqlens
+                                ? praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1)
+                                : RAD_NONE,
+                            brow_slice(sk.sel_map, 0, T, qsa_topk + 1));
+            }
+            RAD_ISSUE_N(c, sk.op_attn, T,
+                        brows(w.q, T), brows(w.k, T), brows(w.v, T),
+                        kv_cache(sk.kv_solo, sk.solo_layer),
+                        praw2(skb->block_table, RAD_I32, T, skb->block_table_pitch),
+                        praw(skb->seqused, RAD_I32, T),
+                        praw2(sk.dk_rope, RAD_BF16, SK_INR, sk.r_dim),
+                        praw2(sk.dk_nope, RAD_BF16, SK_INN, sk.d_abs),
+                        praw2(sk.dv, RAD_BF16, SK_INV, sk.d_abs),
+                        praw(sk.far, RAD_F32, 2),
+                        brows(w.attn.x, T),
+                        sk_sel_ok ? brow_slice(sk_selbuf, 0, T, qsa_topk + 1) : RAD_NONE,
+                        sk_sel_ok ? brow_slice(qsa_nsel, 0, T, 1) : RAD_NONE);
+        } else if (sk.op_multi && skb->block_table && skb->seqused && batch->n_seq > 0 &&
+                   batch->draft_pass == 0 && op_attn_bidir == 0 &&
+                   sk.max_rows > 0 && T <= sk.max_rows && batch->max_q_len > 0 &&
+                   batch->max_q_len <= kSoloKvMultiQMax &&
+                   (batch->phase == RAD_PHASE_DECODE || batch->phase == RAD_PHASE_MIXED ||
+                    batch->phase == RAD_PHASE_PREFILL) &&
+                   (batch->cu_seqlens || T % batch->n_seq == 0) &&
+                   !(batch->phase == RAD_PHASE_PREFILL &&
+                     std::getenv("RADIANCE_SOLOKV_NO_PREFILL"))) {
+            /* verify / MTP and small mixed steps: the shared solo-kv holds the past tokens
+             * (seqused - q_len a sequence), this step's own layer K/V rows hold the query block
+             * (causal, or the tree's spec_parent ancestry), as the official dual-path decode. */
+            solo_multi = true;
+            /* Official dual-path prefill: prefill or mixed steps whose widest query has >= 32
+             * rows reconstruct native K/V from the shared latent and run HD=256 flash attention.
+             * The launcher walks each sequence separately, so multi-sequence batches and a mixed
+             * batch's short rows are served by the same native kernel; decode/MTP-only steps
+             * keep the matrix-absorbed op. */
+            const bool sk_native_prefill =
+                sk.op_prefill &&
+                (batch->phase == RAD_PHASE_PREFILL || batch->phase == RAD_PHASE_MIXED) &&
+                batch->max_q_len >= 32 &&
+                !([] {
+                    const char* e = std::getenv("RADIANCE_SOLOKV_NATIVE_PREFILL");
+                    return !(e && e[0] == '1');
+                }());
+            static const bool sk_mtrace = [] {
+                const char* e = std::getenv("RADIANCE_SOLOKV_TRACE");
+                return e && e[0] == '1';
+            }();
+            static int sk_mshown = 0;
+            static int sk_mselshown = 0;
+            if (sk_mtrace && sk_mshown < 128) {
+                ++sk_mshown;
+                std::fprintf(stderr, "SoloKV: %s attention at layer %d, T=%lld, n_seq=%lld, "
+                             "q_len<=%d%s, ctx_max=%d, solo_used_max=%d, solo_qsa_used=%d\n",
+                             sk_native_prefill ? "native-prefill" : "multi-row",
+                             layer, (long long)T, (long long)batch->n_seq,
+                             (int)batch->max_q_len, batch->spec_parent ? " (tree)" : "",
+                             (int)batch->max_ctx_len,
+                             (batch->kv_used_max_h && skb && batch->kv)
+                                 ? (int)batch->kv_used_max_h[skb - batch->kv] : -1,
+                             (batch->kv_used_max_h && kvb && batch->kv)
+                                 ? (int)batch->kv_used_max_h[kvb - batch->kv] : -1);
+            }
+            if (sk_mtrace && sk_sel_ok && sk_mselshown < 4) {
+                ++sk_mselshown;
+                std::fprintf(stderr, "SoloKV: multi-row sparse QSA selection at layer %d, T=%lld, "
+                             "topk=%d\n", layer, (long long)T, (int)qsa_topk);
+            }
+            constexpr int64_t SK_INR = 128, SK_INN = 384, SK_INV = 512;
+            if (sk_sel_ok && !sk_sel_direct) {
+                RAD_ISSUE_N(c, sk.op_map, T, brow_slice(qsa_sel, 0, T, qsa_topk + 1),
+                            brow_slice(qsa_nsel, 0, T, 1),
+                            praw2(skmaptb->block_table, RAD_I32, batch->n_seq,
+                                  skmaptb->block_table_pitch),
+                            praw(skb->seqused, RAD_I32, batch->n_seq),
+                            batch->cu_seqlens
+                                ? praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1)
+                                : RAD_NONE,
+                            brow_slice(sk.sel_map, 0, T, qsa_topk + 1));
+            }
+            RAD_ISSUE_N(c, sk_native_prefill ? sk.op_prefill : sk.op_multi, batch->max_q_len,
+                        brows(w.q, T), brows(w.k, T), brows(w.v, T),
+                        kv_cache(sk.kv_solo, sk.solo_layer),
+                        praw2(skb->block_table, RAD_I32, batch->n_seq, skb->block_table_pitch),
+                        praw(skb->seqused, RAD_I32, batch->n_seq),
+                        batch->cu_seqlens ? praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1)
+                                          : RAD_NONE,
+                        batch->spec_parent ? praw(batch->spec_parent, RAD_I32, T) : RAD_NONE,
+                        praw2(sk.dk_rope, RAD_BF16, SK_INR, sk.r_dim),
+                        praw2(sk.dk_nope, RAD_BF16, SK_INN, sk.d_abs),
+                        praw2(sk.dv, RAD_BF16, SK_INV, sk.d_abs),
+                        praw(sk.far, RAD_F32, 2),
+                        brows(w.attn.x, T),
+                        sk_sel_ok ? brow_slice(sk_selbuf, 0, T, qsa_topk + 1) : RAD_NONE,
+                        sk_sel_ok ? brow_slice(qsa_nsel, 0, T, 1) : RAD_NONE);
+        }
+    }
+    if (!solo_decode && !solo_multi)
+#endif
+    {
     /* Sparse attention issues one row per query. `attn_paged` indexes its block table and length
      * by row, and a row need not be a sequence, so T queries issued as T rows of q_len 1, each with
      * its own selection and `seqused`, is per-query sparse attention; at decode T is the sequence
@@ -1127,8 +1373,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     auto sequ_rows = [&](int64_t off, int64_t rows) {
         return by_table ? praw(used + off, RAD_I32, rows) : brow_slice(qsa_sequ, off, rows, 1);
     };
-    const bool gated = sparse && op_attn_gq;
-    bool dense_gated = false;
+    gated = sparse && op_attn_gq;
     /* A streamed group's selection, per launch: make the rows' blocks resident and rewrite `sel`
      * as ring slots, after this layer's store (a block copied in from the mirror must carry this
      * step's tokens) and before the attention. A pass on the stage view leaves `sel` as block ids
@@ -1315,11 +1560,33 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             if (tree_step) tree_rows();
         }
     }
+    }
 
     /* Every attention launch of this layer is issued: start the next layer's stage copy, which
      * crosses the link under the out projection and the next layer's projections. */
     if (kvb && kvb->stream) kv_stage_next(c, kv, layer);
     if (side) side->at(1);
+#if RAD_QWEN4EXP_SOLOKV
+    /* The tenth full layer sealed the stage; write the step's rows into the shared cache now that
+     * this step's attention has read the cache (a write before it would make every layer attend
+     * to the current token twice: once from the cache and once through the exact self term). */
+    if (sk.on && sk.last) {
+        const RadKVGroupBatch* wb = kv_batch(batch, sk.kv_solo);
+        if (!wb || !wb->slot_mapping) {
+            rad_step_fail(c, "SoloKV: the shared KV group solo-kv has no slot mapping in this "
+                             "step, so the sealed stage cannot be written");
+            return;
+        }
+            RAD_ISSUE_N(c, sk.op_write, T, brows(sk.stage_r, T), brows(sk.stage_a, T),
+                    kv_cache(sk.kv_solo, sk.solo_layer),
+                    praw(wb->slot_mapping, RAD_I32, T));
+        if (sk.op_dbg)
+            RAD_ISSUE_N(c, sk.op_dbg, 256, kv_cache(sk.kv_solo, sk.solo_layer),
+                        T >= 256 ? praw(wb->slot_mapping, RAD_I32, 256)
+                                 : praw2(wb->block_table, RAD_I32, 1, wb->block_table_pitch),
+                        brows(sk.dbg, 256));
+    }
+#endif
     if (gated || dense_gated) {
         /* the attention gated and quantised in its epilogue/merge */
     } else if (op_sig) {

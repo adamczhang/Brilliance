@@ -82,6 +82,13 @@
  * The vision tower is declared through arch/common/rad_block_vit.h, only when the container
  * carries one and the deployment asked for media; rad-convert writes only declared weights.
  */
+/* SoloKV (DELOS): only the SoloKV build of this plugin (plugin/solokv) defines this. The stock
+ * build and the Looper build compile the file as before; the shared attention block sees the same
+ * macro, so its SoloKV members and branches are compiled out there too. */
+#ifndef RAD_QWEN4EXP_SOLOKV
+#define RAD_QWEN4EXP_SOLOKV 0
+#endif
+
 #include <chrono>
 #include <cstdarg>
 #include <atomic>
@@ -127,6 +134,9 @@ static inline int pp_issue(const char* file, int line, RadCtx* c, rad_op op, con
 #include <arch/rad_calib_full.h>
 #include "rad_qsa.h"
 #include <arch/rad_block_vit.h>
+#if RAD_QWEN4EXP_SOLOKV
+#include "solokv_sidecar.h"
+#endif
 
 namespace qwen4exp_fp8 {
 
@@ -163,6 +173,8 @@ constexpr int64_t kPrefetchBlocksVerify = 32;
  * indexer's projection moved nothing, and of the mixer's first projection cost 1.0 %: a read there
  * takes the memory from the connection's own. */
 constexpr int64_t kRouterPrefetchBytes = (int64_t)4 << 20;
+/* QSA's compressed page and the SoloKV tier row page: 4 tokens. */
+constexpr int64_t kKvPage = 4;
 
 struct Layer {
     int          full = 0;
@@ -226,6 +238,23 @@ struct Model {
     int64_t n_rot = 0;
 
     rad_kvgroup kv_full = 0, kv_state = 0, kv_conv = 0;
+#if RAD_QWEN4EXP_SOLOKV
+    /* SoloKV (DELOS): the shared BF16 cross-layer cache and its sidecar tier. Filled in declare
+     * from the solokv-adapter / solokv-tier model options; off for every stock model. */
+    struct SolokvState {
+        bool    on = false;
+        char    path[512] = {};
+        int64_t first = -1, last = -1, count = 0;   /* full-attention layers in the schedule */
+        solokv::DeviceTier dev{};                   /* uploaded sidecar (BF16 + far) */
+        solokv::TierShape  sh{};                    /* the uploaded tier's geometry/row layout */
+        rad_kvgroup kv = 0;                         /* the shared group, solo-kv */
+        rad_buf     stage_r = 0, stage_a = 0;       /* [max_tok, 192] / [max_tok, 1856] */
+        rad_buf     sel_map = 0;                    /* QSA selection as logical pages */
+        rad_buf     dbg = 0;                        /* debug readback of the first 256 slot rows */
+        rad_buf     sel_ident = 0;                  /* identity block table for QSA (logical sel ids) */
+        bool        zero_attn = false;              /* kv_full carves no bytes: every trunk step is SoloKV */
+    } sk;
+#endif
     /* PLE lives on exactly one layer; -1 when the checkpoint has none or this build does not
      * declare that layer. */
     PleLayer    ple;
@@ -563,6 +592,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * same rank (every rebuild, every test case) otherwise overwrites the pointer and leaks the
      * pin. The copy is read only by a step's memcpys, and no step runs across a declare. */
     if (m.pipe_cu_h) rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);   RAD_LOOP(looper_release(m);)
+#if RAD_QWEN4EXP_SOLOKV
+    solokv::release_tier(m.sk.dev);
+#endif
     m = Model{};
     m.nm = Names(ctx->scope ? ctx->scope : "");
     Names& nm = m.nm;
@@ -1090,6 +1122,99 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+#if RAD_QWEN4EXP_SOLOKV
+    /* ---- SoloKV (DELOS): one shared cross-layer KV cache for the ten full-attention layers.
+     * The model options `solokv-adapter` (one of the official solokv_<tier>.safetensors) and
+     * `solokv-tier` (bf16 | fp8 | int4 | extreme) turn it on. One rank, no pipeline stage, no
+     * attention-zero rank, 16 query / 2 KV heads at head_dim 256 with 64 rotary dims, exactly ten
+     * full-attention layers, max_tok <= 65535. Prefill and verify steps keep the stock attention
+     * over the native KV group (and keep feeding it), while every full layer encodes its K/V into
+     * the shared stage; decode steps read the shared slot. */
+    {
+        const char* sk_path = rad_param_gets(meta->options, meta->n_options, "solokv-adapter", "");
+        if (sk_path && *sk_path) {
+            const char* sk_tier =
+                rad_param_gets(meta->options, meta->n_options, "solokv-tier", "bf16");
+            const int sk_tier_id = solokv::tier_from_name(sk_tier);
+            if (sk_tier_id < 0) {
+                fprintf(stderr, "radiance: qwen4exp: solokv-tier '%s' is not one of bf16, fp8, "
+                                "int4, extreme\n", sk_tier);
+                return RAD_E_UNSUPPORTED;
+            }
+            if (g.world != 1 || g.attn_zero || std::getenv("RADIANCE_PIPE_STAGE")) {
+                fprintf(stderr, "radiance: qwen4exp: SoloKV v1 runs at one rank with no pipeline "
+                                "stage and no attention-zero rank (world %lld, attn world %lld)\n",
+                        (long long)g.world, (long long)g.attn_world);
+                return RAD_E_UNSUPPORTED;
+            }
+            if (g.n_head != 16 || g.n_head_kv != 2 || g.head_dim != 256 || m.n_rot != 64 ||
+                g.max_tok > 65535) {
+                fprintf(stderr, "radiance: qwen4exp: SoloKV is built for Qwen4-35B-A3B's 16 query "
+                                "/ 2 KV heads at head_dim 256 with 64 rotary dims; this model has "
+                                "%lld / %lld at %lld (%lld rotary dims), max_tok %lld\n",
+                        (long long)g.n_head, (long long)g.n_head_kv, (long long)g.head_dim,
+                        (long long)m.n_rot, (long long)g.max_tok);
+                return RAD_E_UNSUPPORTED;
+            }
+            int64_t nfull = 0;
+            for (int64_t l = 0; l < g.n_layer; ++l)
+                if (is_full_attention(l, interval)) {
+                    if (m.sk.first < 0) m.sk.first = l;
+                    m.sk.last = l;
+                    ++nfull;
+                }
+            if (nfull != solokv::L) {
+                fprintf(stderr, "radiance: qwen4exp: SoloKV's sidecar carries %d full-attention "
+                                "layers; this model has %lld\n", solokv::L, (long long)nfull);
+                return RAD_E_UNSUPPORTED;
+            }
+            m.sk.count = nfull;
+            std::string sk_err;
+            const int sk_rc = solokv::upload_tier(sk_path, sk_tier_id, m.sk.dev, sk_err);
+            if (sk_rc != RAD_OK) {
+                fprintf(stderr, "radiance: qwen4exp: SoloKV sidecar '%s': %s\n", sk_path,
+                        sk_err.c_str());
+                return sk_rc;
+            }
+            m.sk.sh = m.sk.dev.sh;
+            const solokv::TierShape& sh = m.sk.sh;
+            snprintf(m.sk.path, sizeof m.sk.path, "%s", sk_path);
+            RadKVGroupDecl sg{};
+            sg.kind      = RAD_KV_FULL;
+            /* The slot row is a uint8 tier row (official SoloKVPagedLayout): the BF16 tier's
+             * 4096-byte [C_rope | C_abs] row, fp8's 2256-byte row, int4's 1200-byte row (both with
+             * their f16 scales after the data, 16-byte aligned) or extreme's 592-byte row. */
+            sg.dtype     = RAD_U8;
+            sg.n_head_kv = 1;
+            sg.head_dim  = sh.row_bytes;
+            sg.state_dim[0] = sh.row_bytes;
+            m.sk.kv = rad_decl_kv_group(b, nm.f("solo-kv"), &sg);
+            if (!m.sk.kv) return RAD_E_INVAL;
+            m.sk.stage_r = decl_b(b, nm.f("solo-stage-r"), RAD_BF16,
+                                  {g.max_tok, (int64_t)sh.r_dim});
+            m.sk.stage_a = decl_b(b, nm.f("solo-stage-a"), RAD_BF16,
+                                  {g.max_tok, (int64_t)sh.d_abs});
+            if (!m.sk.stage_r || !m.sk.stage_a) return RAD_E_INVAL;
+            m.sk.on = true;
+            /* The native per-layer full-attention KV group is not read by any SoloKV step when the
+             * widest step fits the multi-row band (max_tok <= kSoloKvMultiQMax): prefill chunks,
+             * mixed steps, verify and decode all read the shared slot and the step's own K/V. The
+             * group is then declared zero: its plan position and block table stay (QSA's
+             * selection and qsa_use read them) but no bytes are carved. */
+            if (g.max_tok <= kSoloKvMultiQMax &&
+                (dflash2_named(meta) || g.max_spec == 0) &&
+                !std::getenv("RADIANCE_SOLOKV_KEEP_NATIVE")) {
+                m.sk.zero_attn = true;
+                RAD_ARCH_TRY(rad_kv_group_zero(b, m.kv_full));
+            }
+            rad_note(b, "SoloKV %s: shared cross-layer KV from '%s' (%d full layers %lld..%lld, "
+                        "group solo-kv, slot row %d B/token; r_dim %d, d_abs %d, q_rope %d, q_abs %d)",
+                     sk_tier, m.sk.path, solokv::L, (long long)m.sk.first, (long long)m.sk.last,
+                     sh.row_bytes, sh.r_dim, sh.d_abs, sh.q_rope, sh.q_abs);
+        }
+    }
+#endif
+
     /* ---- the pipeline prototype (Model::pipe_stages; arch/common/rad_pipe_relay.h): which layers
      * are this stage's. RADIANCE_PIPE_STAGE=s/2 (Brilliance: two stages; a middle stage has no
      * relay on either side), RADIANCE_PIPE_CUT the first layer of the last stage (half the layers
@@ -1358,6 +1483,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               { g.max_tok, m.qsacfg.topk + 1 });
         m.qsaw.nsel  = decl_b(b, nm.f("qsa_nsel"),  RAD_I32, { g.max_tok });
         m.qsaw.sequ  = decl_b(b, nm.f("qsa_sequ"),  RAD_I32, { g.max_tok });
+#if RAD_QWEN4EXP_SOLOKV
+        /* QSA sparse selection for SoloKV: the selection names the attention group's physical
+         * pages; the translate op turns them into logical pages, which the solo kernels read
+         * through the shared slot's own block table. */
+        if (m.sk.on && m.qsaw.sel && m.qsacfg.topk > 0)
+            m.sk.sel_map = decl_b(b, nm.f("solo-qsa-sel"), RAD_I32,
+                                  { g.max_tok, m.qsacfg.topk + 1 });
+        if (m.sk.on && m.sk.zero_attn && m.qsaw.sel)
+            m.sk.sel_ident = decl_b(b, nm.f("solo-sel-id"), RAD_I32,
+                                    { g.max_seqs, m.qsacfg.max_blocks });
+        if (m.sk.on && std::getenv("RADIANCE_SOLOKV_DBG"))
+            m.sk.dbg = decl_b(b, nm.f("solo-dbg"), RAD_U8,
+                              {256, (int64_t)m.sk.sh.row_bytes});
+#endif
         if (m.qsaw.qk && m.qsaw.stage && m.qsaw.page && m.qsaw.bpos && m.qsaw.nc) {
             /* What store_keys reads and writes is in use behind the attention's launches when a
              * layer's keys are deferred behind them (QsaSide), past the last use the linear order
@@ -1743,6 +1882,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 lay.attn.qsa_exact_host = true;
             }
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
+#if RAD_QWEN4EXP_SOLOKV
+            /* The shared group is bound once: one bound layer is one cache in its pool. */
+            if (m.sk.on && l == m.sk.first)
+                RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.sk.kv));
+#endif
             /* An attention-zero rank keeps no attention cache: its block is a fill of zeros
              * (rad_block_attn_gated_q.h), and the indexer reads only the shared block table. The
              * call is idempotent. */
@@ -1750,6 +1894,124 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.attn.ar_out_take = lay.hc_mix.ar_take();
             RAD_ARCH_TRY(lay.attn.declare(b, nm, trunk, (int)l, m.kv_full, m.n_rot, aw, as,
                                           false, false, kArNone, lay.hc_mix.op_ar_write != 0));
+#if RAD_QWEN4EXP_SOLOKV
+            if (m.sk.on) {
+                AttnGatedQ& A = lay.attn;
+                AttnGatedQ::Solokv& S = A.sk;
+                int64_t sindex = 0;
+                for (int64_t q = 0; q < l; ++q)
+                    if (is_full_attention(q, interval)) ++sindex;
+                const int si = (int)sindex;
+                S.on = true;
+                S.first = (l == m.sk.first);
+                S.last = (l == m.sk.last);
+                S.kv_solo = m.sk.kv;
+                S.solo_layer = m.sk.first;
+                S.max_rows = kSoloKvMultiQMax;
+
+                S.r_dim = m.sk.sh.r_dim;
+                S.d_abs = m.sk.sh.d_abs;
+                S.q_rope = m.sk.sh.q_rope;
+                S.q_abs = m.sk.sh.q_abs;
+                S.stage_r = m.sk.stage_r;
+                S.stage_a = m.sk.stage_a;
+                S.sel_map = m.sk.sel_map;
+                S.dbg = m.sk.dbg;
+                S.sel_ident = m.sk.sel_ident;
+                S.skip_store = m.sk.zero_attn;
+                S.ek_rope = solokv::tier_e_k_rope(m.sk.dev, si);
+                S.ek_nope = solokv::tier_e_k_nope(m.sk.dev, si);
+                S.ev = solokv::tier_e_v(m.sk.dev, si);
+                S.dk_rope = solokv::tier_d_k_rope(m.sk.dev, si);
+                S.dk_nope = solokv::tier_d_k_nope(m.sk.dev, si);
+                S.dv = solokv::tier_d_v(m.sk.dev, si);
+                S.far = solokv::tier_far(m.sk.dev, si);
+                S.op_enc = rw(b, RAD_OP(b, "solokv_encode",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                   RAD_INT("reset", S.first ? 1 : 0)),
+                                        RAD_NOWEIGHTS),
+                              {A.w.k, A.w.v, S.stage_r, S.stage_a}, {S.stage_r, S.stage_a});
+                S.op_attn = rw(b, RAD_OP(b, "solokv_attn_paged",
+                                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                    RAD_INT("block_size", kKvPage),
+                                                    RAD_INT("max_seqs", g.max_seqs),
+                                                    RAD_INT("max_ctx", g.max_ctx),
+                                                    RAD_INT("r_dim", S.r_dim),
+                                                    RAD_INT("d_abs", S.d_abs),
+                                                    RAD_INT("q_rope", S.q_rope),
+                                                    RAD_INT("q_abs", S.q_abs),
+                                                    RAD_INT("past", 1),
+                                                    RAD_F64("scale", 1.0 / std::sqrt((double)g.head_dim))),
+                                         RAD_NOWEIGHTS),
+                               {A.w.q, A.w.k, A.w.v, S.sel_map, A.qsa_nsel}, {A.w.attn.x});
+                S.op_multi = rw(b, RAD_OP(b, "solokv_attn_multi",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, S.max_rows),
+                                                     RAD_INT("max_rows", S.max_rows),
+                                                     RAD_INT("max_ctx", g.max_ctx),
+                                                     RAD_INT("r_dim", S.r_dim),
+                                                     RAD_INT("d_abs", S.d_abs),
+                                                     RAD_INT("q_rope", S.q_rope),
+                                                     RAD_INT("q_abs", S.q_abs),
+                                                     RAD_INT("qfull_rows", 32),
+                                                     RAD_INT("split_cap", S.r_dim <= 64 ? 16 : 32),
+                                                     RAD_F64("scale", 1.0 / std::sqrt((double)g.head_dim))),
+                                          RAD_NOWEIGHTS),
+                                {A.w.q, A.w.k, A.w.v, S.sel_map, A.qsa_nsel}, {A.w.attn.x});
+                S.op_prefill = rw(b, RAD_OP(b, "solokv_attn_prefill",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, S.max_rows),
+                                                     RAD_INT("max_rows", S.max_rows),
+                                                     RAD_INT("max_ctx", g.max_ctx),
+                                                     RAD_INT("r_dim", S.r_dim),
+                                                     RAD_INT("d_abs", S.d_abs),
+                                                     RAD_INT("q_rope", S.q_rope),
+                                                     RAD_INT("q_abs", S.q_abs),
+                                                     RAD_INT("qfull_rows", 32),
+                                                     RAD_INT("split_cap", S.r_dim <= 64 ? 16 : 32),
+                                                     RAD_F64("scale", 1.0 / std::sqrt((double)g.head_dim))),
+                                          RAD_NOWEIGHTS),
+                                {A.w.q, A.w.k, A.w.v, S.sel_map, A.qsa_nsel}, {A.w.attn.x});
+                if (S.sel_map)
+                    S.op_map = rw(b, RAD_OP(b, "solokv_sel_map",
+                                            RAD_PARAMS(RAD_RANGE("M", 1,
+                                                        g.max_tok > S.max_rows
+                                                            ? g.max_tok : S.max_rows),
+                                                       RAD_INT("block_size", kKvPage)),
+                                            RAD_NOWEIGHTS),
+                                  {A.qsa_sel, A.qsa_nsel}, {S.sel_map});
+                if (S.dbg)
+                    S.op_dbg = rw(b, RAD_OP(b, "solokv_dbg_rows",
+                                            RAD_PARAMS(RAD_INT("M", 256)), RAD_NOWEIGHTS),
+                                  {}, {S.dbg});
+                if (S.sel_ident)
+                    S.op_iota = rw(b, RAD_OP(b, "solokv_iota",
+                                             RAD_PARAMS(RAD_INT("M", g.max_seqs)), RAD_NOWEIGHTS),
+                                   {}, {S.sel_ident});
+                if (S.last)
+                    S.op_write = rw(b, RAD_OP(b, "solokv_write_paged",
+                                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                         RAD_INT("q_rope", S.q_rope),
+                                                         RAD_INT("q_abs", S.q_abs)),
+                                              RAD_NOWEIGHTS),
+                                    {S.stage_r, S.stage_a}, {});
+                if (!S.op_enc || !S.op_attn || !S.op_multi || (S.last && !S.op_write) ||
+                    (S.sel_map && !S.op_map)) {
+                    fprintf(stderr, "radiance: qwen4exp: SoloKV is on but the solokvk kernel "
+                                    "plugin does not serve %s (load the plugin home that carries "
+                                    "solokvk.dll)\n",
+                            !S.op_enc ? "solokv_encode"
+                                      : (!S.op_attn ? "solokv_attn_paged"
+                                                    : (!S.op_multi ? "solokv_attn_multi"
+                                                                   : (S.sel_map && !S.op_map
+                                                                          ? "solokv_sel_map"
+                                                                          : "solokv_write_paged"))));
+                    return RAD_E_UNSUPPORTED;
+                }
+                /* The encode reads the unrotated K and V: use the unfused prologue. */
+                A.op_fused = 0;
+                A.op_fused_kv = 0;
+                A.op_fused_stream = 0;
+            }
+#endif
             /* The indexer, after the attention block so its ops sit where the sparse attention
              * reads them. It reads the same normed fp8 input as the projections
              * (arch/common/rad_qsa.h, docs/QSA.md). */
@@ -1771,7 +2033,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     qc.k_norm  = nm.ckpt("%s.%lld.self_attn.indexer.k_layernorm.weight",
                                          pre, (long long)l);
                 }
-                qc.kv_attn  = m.kv_full;
+#if RAD_QWEN4EXP_SOLOKV
+                /* With kv_full declared zero, its block table carries no page ids; QSA selects
+                 * against the shared group's table (same block geometry) instead. */
+                qc.kv_attn  = (m.sk.on && m.sk.zero_attn) ? m.sk.kv : m.kv_full;
+                qc.bt_ident = (m.sk.on && m.sk.zero_attn) ? m.sk.sel_ident : 0;
+#endif
                 qc.emit_sel = lay.attn.qsa_sel != 0;
                 RAD_ARCH_TRY(lay.qsa.declare(b, nm, g, (int)l, qc, m.qsaw, aw.h,
                                              &m.kv_qsa_bkey));
@@ -2466,6 +2733,14 @@ static bool step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         pc.rows = R; pc.done = mix_ar_piece; pc.u = &ms; pc.cu = gcu;
         ArPieces* handoff = wide ? nullptr : &pc;
         if (l.full) {
+#if RAD_QWEN4EXP_SOLOKV
+            /* The identity block table must be in place before this layer's qsa_select: with
+             * kv_full zero, QSA selects through it and the selection names logical blocks the
+             * SoloKV attention kernels index through solo-kv's own table. */
+            if (l.attn.sk.on && l.attn.sk.op_iota && l.attn.sk.first)
+                RAD_ISSUE_N(c, l.attn.sk.op_iota, (int64_t)m.g.max_seqs,
+                            RAD_B(l.attn.sk.sel_ident));
+#endif
             l.qsa.step(c, l.attn.w.h, batch, pcu, l.attn.qsa_use(batch), qsa_first);
             if (l.qsa.on()) qsa_first = false;
             l.attn.step(c, batch, false, handoff);
@@ -2844,6 +3119,11 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
              * front, beside the attention's own, and the three launches behind it ride behind the
              * attention's (QsaSide) instead of holding its projections back in turn: -0.3% to
              * -0.8% a step on chain 3 with coupling at tp 2. */
+#if RAD_QWEN4EXP_SOLOKV
+            if (l.attn.sk.on && l.attn.sk.op_iota && l.attn.sk.first)
+                RAD_ISSUE_N(c, l.attn.sk.op_iota, (int64_t)m.g.max_seqs,
+                            RAD_B(l.attn.sk.sel_ident));
+#endif
             if (m.qsa_defer && T <= kPrefetchRows && batch->phase == RAD_PHASE_DECODE &&
                 l.qsa.deferrable(batch, use, qsa_first)) {
                 QsaSide sd{c, &l.qsa, batch};
@@ -3123,16 +3403,40 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PROBE(qwen4exp_fp8)
 static const char* const kMtpDraftHeadQ2[] = { "auto", "on", "off" };
+static const char* const kDrafter[] = { "auto", "dflash2", "mtp" };
 static const RadOptionSpec kOptions[] = {
     { "mtp-draft-head-q2", RAD_OPT_ENUM, "on", kMtpDraftHeadQ2, 3,
       "2-bit MTP draft head: on uses it when present, auto skips it when unreranked "
       "(world > 1 without vocab sharding), off always uses lm_head" },
+    { "drafter", RAD_OPT_ENUM, "auto", kDrafter, 3,
+      "which drafter a container holding both runs: auto and dflash2 take DFlash2, mtp runs "
+      "the checkpoint's native MTP head" },
 };
 #ifndef RAD_QWEN4EXP_LOOP   /* Brilliance: the looper build exports these with its own, below */
-extern "C" int rad_plugin_option_count(void) { return 1; }
+#if RAD_QWEN4EXP_SOLOKV
+/* SoloKV (DELOS): the adapter path and tier. Only the SoloKV build of this plugin declares them,
+ * so a stock profile with plugin-options is refused by the engine as before. */
+static const RadOptionSpec kSoloKvOptions[] = {
+    { "solokv-adapter", RAD_OPT_STRING, "", nullptr, 0,
+      "Path to the SoloKV BF16 sidecar (the official solokv_bf16.safetensors)" },
+    { "solokv-tier", RAD_OPT_STRING, "bf16", nullptr, 0,
+      "SoloKV tier; this build serves bf16 only" },
+};
+extern "C" int rad_plugin_option_count(void) { return 4; }
 extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
-    return i == 0 ? &kOptions[0] : nullptr;
+    if (i == 0) return &kOptions[0];
+    if (i == 1) return &kOptions[1];
+    if (i == 2) return &kSoloKvOptions[0];
+    if (i == 3) return &kSoloKvOptions[1];
+    return nullptr;
 }
+#else
+extern "C" int rad_plugin_option_count(void) { return 2; }
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    if (i == 0) return &kOptions[0];
+    return i == 1 ? &kOptions[1] : nullptr;
+}
+#endif
 #endif
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()

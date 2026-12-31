@@ -53,6 +53,11 @@ struct QsaIndexer {
         /* The attention group, whose page ids the selection outputs. The block-key group is
          * declared on first use (see declare()). */
         rad_kvgroup kv_attn    = 0;
+        /* Identity table [max_seqs, max_blocks] used as qsa_select's page source when the attention
+         * group's real table is not available (SoloKV zeroes kv_full): the selection then names
+         * logical block ids directly, which the SoloKV attention kernels index through their own
+         * block table. Zero = use kv_attn's table. */
+        rad_buf     bt_ident   = 0;
         /* The tail's group: one RAD_KV_LINEAR state per sequence per layer, `ring` rows of
          * `head_dim` (a KV group because it is per-sequence state; see Wire). */
         rad_kvgroup kv_tail    = 0;
@@ -326,6 +331,9 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                  RAD_INT("ratio", c.ratio), RAD_INT("seqs", g.max_seqs)),
                       RAD_NOWEIGHTS),
                   {w.score, w.nc}, {w.sel, w.nsel, w.sequ});
+    /* The identity block table is read by qsa_select when SoloKV supplies it (kv_full zeroed):
+     * declare the read so its liveness spans this op (and the arena does not reuse it). */
+    if (c.bt_ident) rad_op_reads(b, op_select, &c.bt_ident, 1);
 
     /* When the attention group streams, the attention block resolves `sel` to ring slots after its
      * layer's store (AttnGatedQ::step); prefill runs on the stage and never resolves. */
@@ -538,9 +546,12 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
                         praw(wcu, RAD_I32, 2), brows(w.nc, S),
                         bcol_at(w.score, 0, c.max_blocks, 0, live_w, wn),
                         praw(batch->positions + w0, RAD_I32, wn));
-            RAD_ISSUE_N(c_, op_select, wn,
-                        bcol_at(w.score, 0, c.max_blocks, 0, live_w, wn),
-                        praw2(atb->block_table, RAD_I32, S, atb->block_table_pitch),
+        const RadOperand bt_op = c.bt_ident
+                                     ? RAD_B(c.bt_ident)
+                                     : praw2(atb->block_table, RAD_I32, S, atb->block_table_pitch);
+        RAD_ISSUE_N(c_, op_select, wn,
+                    bcol_at(w.score, 0, c.max_blocks, 0, live_w, wn),
+                    bt_op,
                         brows(w.nc, S), praw(batch->positions + w0, RAD_I32, wn),
                         praw(wcu, RAD_I32, 2),
                         brow_slice(w.sel, w0, wn, c.topk + 1), brow_slice(w.nsel, w0, wn, 1),
@@ -554,9 +565,12 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
                 praw(batch->cu_seqlens, RAD_I32, S + 1), brows(w.nc, S),
                 bcol_at(w.score, 0, c.max_blocks, 0, live, T),
                 praw(batch->positions, RAD_I32, T));
+    const RadOperand bt_op = c.bt_ident
+                                 ? RAD_B(c.bt_ident)
+                                 : praw2(atb->block_table, RAD_I32, S, atb->block_table_pitch);
     RAD_ISSUE_N(c_, op_select, T,
                 bcol_at(w.score, 0, c.max_blocks, 0, live, T),
-                praw2(atb->block_table, RAD_I32, S, atb->block_table_pitch),
+                bt_op,
                 brows(w.nc, S), praw(batch->positions, RAD_I32, T),
                 praw(batch->cu_seqlens, RAD_I32, S + 1),
                 brows(w.sel, T), brows(w.nsel, T), brows(w.sequ, T));
