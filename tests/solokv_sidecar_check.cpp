@@ -7,6 +7,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -59,15 +60,19 @@ static bool same_bits(const std::vector<uint16_t>& raw, const std::vector<float>
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc < 2) { std::fprintf(stderr, "usage: %s solokv_bf16.safetensors\n", argv[0]); return 2; }
+    const char* tier = argc > 1 ? argv[1] : std::getenv("SOLOKV_TIER");
+    if (!tier || !*tier) {
+        std::printf("no sidecar file: pass solokv_bf16.safetensors or set SOLOKV_TIER (skipped)\n");
+        return 77;
+    }
     std::string err;
     solokv::RawWeights raw;
-    if (!solokv::load_bf16_raw(argv[1], raw, err)) {
+    if (!solokv::load_bf16_raw(tier, raw, err)) {
         std::printf("raw load failed: %s\n", err.c_str());
         return 1;
     }
     solokv::Weights wide;
-    if (!solokv::load_bf16_safetensors(argv[1], wide, err)) {
+    if (!solokv::load_bf16_safetensors(tier, wide, err)) {
         std::printf("wide load failed: %s\n", err.c_str());
         return 1;
     }
@@ -113,7 +118,7 @@ int main(int argc, char** argv) {
     (void)hipSetDevice(0);
     solokv::DeviceTier dev;
     std::printf("uploading...\n");
-    const int rc = solokv::upload_bf16_tier(argv[1], dev, err);
+    const int rc = solokv::upload_bf16_tier(tier, dev, err);
     std::printf("upload rc=%d\n", rc);
     if (rc != RAD_OK) {
         std::printf("upload failed: %s (%d)\n", err.c_str(), rc);

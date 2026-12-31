@@ -144,7 +144,10 @@ int main(int argc, char** argv) {
     int ndev = 0;
     hipError_t he = hipGetDeviceCount(&ndev);
     std::printf("hipGetDeviceCount rc=%d ndev=%d\n", (int)he, ndev);
-    if (he != hipSuccess || ndev < 1) return 2;
+    if (he != hipSuccess || ndev < 1) {
+        std::printf("no GPU: skipped\n");
+        return 77;
+    }
     (void)hipSetDevice(0);   /* make a device current before the runtime's first allocation */
     std::mt19937 rng(20261231u);
     auto fill = [&](std::vector<float>& v, size_t n, float scale) {

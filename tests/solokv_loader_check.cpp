@@ -2,12 +2,17 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: %s solokv_bf16.safetensors\n", argv[0]); return 2; }
+    const char* tier = argc > 1 ? argv[1] : std::getenv("SOLOKV_TIER");
+    if (!tier || !*tier) {
+        std::printf("no sidecar file: pass solokv_bf16.safetensors or set SOLOKV_TIER (skipped)\n");
+        return 77;
+    }
     solokv::Weights w;
     std::string err;
-    if (!solokv::load_bf16_safetensors(argv[1], w, err)) {
+    if (!solokv::load_bf16_safetensors(tier, w, err)) {
         std::fprintf(stderr, "SoloKV loader FAILED: %s\n", err.c_str());
         return 1;
     }
