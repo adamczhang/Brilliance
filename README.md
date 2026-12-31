@@ -63,10 +63,7 @@ The editions below cover RDNA 4 and the CPU preview.
 | **Full** for this PC | `-win64-full.zip` | Chat in Desktop, measure speed with BetterBench, inspect or convert models and use everything in Server. See **Tools** in the extracted `README.txt`. |
 | **Server** for an API host | `-win64-server.zip` | Run the same models, open the Fleet web dashboard, manage downloads, collect reports and run a Windows service. |
 
-For RDNA 4 or CPU use, pick **Full** if you're unsure. Both editions include Python, FFmpeg and an updater.
-**Check the filename ending even when the dates match.** Choose the ZIP ending in `-full.zip` or `-server.zip`.
-If you installed the December 27 Brilliance 2 ZIP, [review the migration steps](win/TROUBLESHOOTING.md#move-from-the-december-27-portable-release) before updating.
-A plain `-win64.zip` for a new release is only for the legacy updater. Choose Full or Server for a manual installation.
+If you're unsure, choose **Full**. Both editions include Python, FFmpeg and an updater.
 
 ## Status
 
@@ -95,8 +92,8 @@ The first line of the extracted `README.txt` names the edition.
 - **[Expert offloading and dynamic expert caching](win/DASHBOARD.md#expert-offloading-and-dynamic-expert-caching)**
   are separate controls in Desktop. On compatible presets, choose where to store
   experts and whether the engine can change which ones stay in VRAM.
-- **One updater per installation.** Update, repair and roll back the whole edition.
-  Stop all its servers and quit Desktop first. [Update instructions](#updating)
+- **One updater per installation.** [Future updates](#updating) keep all the
+  components of your edition together.
 
 For the latest presets, measured gains and regressions, see the
 [speed card](win/PERFORMANCE.md#speed-card-measurements). Check
@@ -355,15 +352,12 @@ backend. Allow more time for generation.
 
 ### Updating
 
-**Coming from Brilliance 2?** Back up your settings and custom profiles first.
-For a manual installation, [use a fresh folder](win/TROUBLESHOOTING.md#install-in-a-fresh-folder-or-change-editions).
-Point it at your existing models and copy only your own profiles into `user\profiles`.
-Leave the old program files and rollback folders untouched. For the December 27 updater,
-[review the migration steps and rollback limits](win/TROUBLESHOOTING.md#move-from-the-december-27-portable-release)
-before accepting any update.
+**Installing this release or switching editions?** [Back up your data](win/TROUBLESHOOTING.md#back-up-your-data)
+and [install in a new folder](win/TROUBLESHOOTING.md#install-in-a-fresh-folder-or-change-editions).
+Select your existing model folder and copy only your custom profiles into `user\profiles`.
 
-**Already using Full or Server?** You can still [update, repair or roll back](win/TROUBLESHOOTING.md#updates-and-recovery)
-within the same edition. To switch between Full and Server, use a separate folder.
+**Future updates** stay within the same edition. See [Updates and recovery](win/TROUBLESHOOTING.md#updates-and-recovery)
+to update, repair or roll back an existing Full or Server installation.
 
 This release removes `flashnext-coder-gguf-1card` and its GGUF tools. Check old scripts and saved defaults.
 See [profile changes](win/SUPPORT.md#what-the-december-29-profile-review-established) for Glimmer, DeepSeek, Qwen4 and Sandbox.

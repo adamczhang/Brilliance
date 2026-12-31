@@ -951,7 +951,7 @@ A service runs the executable it was registered with. For
 [updates and recovery](TROUBLESHOOTING.md#updates-and-recovery) on an installation
 with a registered service, preserve the settings and key as described below.
 Extract a verified Full (`-win64-full.zip`) or Server (`-win64-server.zip`)
-archive into a new protected folder beside the old one. Skip the portable bootstrap.
+archive into a new protected folder beside the old one.
 This migration procedure still needs verification under SCM.
 
 1. In elevated PowerShell, set `$svc` to the actual name and `$dir` as above.

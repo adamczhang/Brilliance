@@ -16,7 +16,7 @@ including GLM, SpecHub and Relic. A supported GGUF converted to a native `.rad` 
 uses Radiance Core. KTQ owns KTQ, HEPH and legacy EXL3. Keep upstream IDs stable across layout changes.
 The manifest maps these providers to components and pins their engine compatibility. Only the
 external updater replaces the complete installation. Updates, repair and rollback stay within
-the installed edition. The [December 27 portable upgrade](SERVER.md#update) targets Full only.
+the installed edition.
 
 The model catalog records the provider, required and optional extensions, and experimental modes
 per profile. Sandbox members retain their individual assignments. Mesh and TP4-Lab are alternate

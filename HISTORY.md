@@ -28,9 +28,7 @@ already contains the draft weights.
   without Desktop. Both use the bundled Python for management commands.
 - [Desktop](README.md#first-chat-in-desktop) opens on Models. Chat and Agent use µPi.
   Agent can read supported files in a folder you choose. Keep your old installation
-  for Goose conversations. Back up user files and older versions before
-  [moving from Brilliance 2](win/TROUBLESHOOTING.md#move-from-the-december-27-portable-release).
-  Activating the migration bootstrap removes older rollback history.
+  for Goose conversations.
 - [Desktop chat](win/DASHBOARD.md#chat) asks before a change of mode or working
   folder starts a new conversation. Browse for a local engine in Settings and
   choose **Select installation** to save it. Only **Clear selection** removes it.

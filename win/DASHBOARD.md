@@ -13,9 +13,6 @@ If you have **standalone Desktop** or see **No local Brilliance engine connected
 [Check memory](#check-memory-before-loading) · [Connect an app](#connect-a-local-api-client) ·
 [Measure speed](#run-betterbench) · [Fix a failed load](#recover-from-a-failed-load)
 
-Upgrading from the 2026.12.27 portable release? Read
-[Updates and recovery](TROUBLESHOOTING.md#updates-and-recovery) before you start.
-
 ## Start with a first model
 
 Try MiniCPM5-2B, a text model for one GPU. The download is 3.04 GiB.
@@ -417,8 +414,8 @@ engine. Standalone Desktop has no updater.
 
 [Back up your Desktop data](#back-up-your-dashboard-data), then follow
 [Updates and recovery](TROUBLESHOOTING.md#updates-and-recovery) to update,
-change editions, repair files, roll back or move from the December 27 portable
-release. After a side-by-side update, find the active guides in `current\docs\`.
+change editions, repair files or roll back. After a side-by-side update,
+find the active guides in `current\docs\`.
 
 ## Observe an existing server
 

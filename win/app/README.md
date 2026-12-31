@@ -77,9 +77,7 @@ different installation, its launcher makes the final choice for the server.
 `Updater.exe` runs the active package's `libexec/brilliance/update.ps1`
 directly. Its source, build and tests live in `win/updater/`.
 It works without launching Desktop, the server or Python. Desktop has no
-update controls, feed checks or installer. On releases with both editions, only
-the [December 27 portable updater](../DASHBOARD.md#update-brilliance) uses the
-plain `-win64.zip` bootstrap. It offers the latest stable Full on reopen.
+update controls, feed checks or installer.
 Choosing another local engine in Desktop leaves the updater pointed at
 its own installation. Updates, repair and rollback apply to the whole
 installation and keep its edition.

@@ -57,7 +57,7 @@ and [stack capture](TROUBLESHOOTING.md#stalls-and-crashes).
 stack resolution, hardware validation and self-tests. For Desktop, open
 `docs\DASHBOARD.md` in Full ([online guide](https://github.com/adamczhang/Brilliance/blob/main/win/DASHBOARD.md))
 or [check startup problems](TROUBLESHOOTING.md#desktop-will-not-open-or-connect).
-Update each installation as a unit. [Upgrade from Brilliance 2 or change editions](TROUBLESHOOTING.md#updates-and-recovery)
+To change editions, [install in a fresh folder](TROUBLESHOOTING.md#install-in-a-fresh-folder-or-change-editions).
 
 ### Windows and GPU requirements
 

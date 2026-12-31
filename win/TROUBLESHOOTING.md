@@ -277,11 +277,10 @@ for your approval before sharing.
 
 | Starting point | What to do |
 |---|---|
-| Full or Server | [Update the complete edition](#update-full-or-server) or [verify, repair or roll back](#check-repair-or-roll-back). If Python fails, [use independent recovery](#recover-without-bundled-python). |
+| Installing 2026.12.31 from an earlier release or switching editions | [Back up your data](#back-up-your-data) and [install in a fresh folder](#install-in-a-fresh-folder-or-change-editions). |
+| Full or Server on 2026.12.31 or later | [Update the complete edition](#update-full-or-server) or [verify, repair or roll back](#check-repair-or-roll-back). If Python fails, [use independent recovery](#recover-without-bundled-python). |
 | Standalone Desktop | It ships without an engine, updater or bundled BetterBench. Update the selected Full or Server installation in its own folder. For a new standalone app, extract it separately and [reconnect the engine](#desktop-will-not-open-or-connect). |
-| Registered Windows service | Follow [moving a service to a new release](SERVER.md#moving-a-service-to-a-new-release). The service uses the registered executable. Skip the portable upgrade. |
-| Brilliance 2 portable from 2026.12.27 | [Upgrade directly to stable Full](#move-from-the-december-27-portable-release) or [install separately](#install-in-a-fresh-folder-or-change-editions) to keep all rollback history. |
-| Older release or changing editions | [Install in a fresh folder](#install-in-a-fresh-folder-or-change-editions). |
+| Registered Windows service | Follow [moving a service to a new release](SERVER.md#moving-a-service-to-a-new-release). The service uses the registered executable. |
 | Scoop | Run `scoop update brilliance`. The built-in updater refuses a Scoop installation. |
 
 ### Back up your data
@@ -304,6 +303,10 @@ have checked the result. Backups can contain private paths and old chat history.
 
 ### Update Full or Server
 
+Use these steps for future updates within the same edition. Brilliance 2026.12.31
+requires a [fresh installation](#install-in-a-fresh-folder-or-change-editions)
+if you have an earlier version.
+
 1. [Stop the installation and back up your data](#back-up-your-data).
 2. Double-click `Updater.exe` in the folder you want to update. Each updater
    maintains its own installation, even if Desktop uses another engine.
@@ -311,8 +314,7 @@ have checked the result. Backups can contain private paths and old chat history.
    If interrupted, run the updater again. Reopen Desktop after it finishes.
 
 Full updates Desktop, its tools and Server together, including KTQ.
-Server stays Server. Updates, repairs and rollbacks keep the installed edition
-and skip the legacy bootstrap. Individual component updates are disabled.
+Server stays Server. You cannot update individual components.
 
 For an optional release notice, run `.\Updater.exe -Notice` from the installation
 root. It checks at most once a day. Launching a model skips the check. Desktop
@@ -377,37 +379,9 @@ the active and previous versions. Keep models outside `versions`.
   `current\docs`. The root folders `bin`, `tools`, `libexec`, `share` and
   `docs` link into the active package.
 
-### Move from the December 27 portable release
-
-The original 2026.12.27 `-win64.zip` contained the whole product. On releases
-with Full and Server, the plain `-win64.zip` is a temporary bootstrap for the
-old updater. **Never install that bootstrap manually.**
-
-**Activating the bootstrap removes all rollback history older than the current
-version, even if you decline Full.** Serving pauses during the handoff. Use a
-[fresh folder](#install-in-a-fresh-folder-or-change-editions) if you want to
-keep all history, switch to Server or proceed without the legacy Goose files.
-
-1. [Stop servers and back up your data](#back-up-your-data), including older
-   versions. Leave the Goose files in place for the old updater.
-2. Reopen the old Desktop and accept its update, or run `.\serve.ps1 -Update`
-   in the old installation. The old updater fetches the bootstrap automatically.
-3. Reopen Desktop from that folder. At **Brilliance upgrade**, choose **Yes**
-   to install the latest stable Full, skipping intervening releases, or **No**
-   to restore the original installation. At the bootstrap you can instead run
-   **one** of the following commands.
-
-```powershell
-.\serve.ps1 -Update -UpgradeFull   # Install the latest stable Full
-.\serve.ps1 -Update -Rollback      # Restore the original installation
-```
-
-Check your models, settings and profiles. Keep the old folder for Goose
-history. µPi cannot import those conversations.
-
 ### Install in a fresh folder or change editions
 
-1. [Stop and back up](#back-up-your-data). Download the official
+1. [Stop Brilliance and back up your data](#back-up-your-data). Download the official
    [release](https://github.com/adamczhang/Brilliance/releases) ending in
    `-win64-full.zip` or `-win64-server.zip` and the matching `.zip.sha256`.
 2. In PowerShell, substitute the actual ZIP path in
