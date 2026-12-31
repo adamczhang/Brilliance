@@ -5,10 +5,10 @@
   <a href="#radiance-and-plugin-developers"><img src="docs/img/radiance-devs.svg" alt="THANK YOU RADIANCE DEVS" width="268" height="36"></a>
 </p>
 
-# Brilliance 3
+# Brilliance
 
 > [!IMPORTANT]
-> **Keep your existing installation while you set up Brilliance 3.**
+> **Keep your existing installation while you set up Brilliance.**
 > Choose your GPU below before downloading. Use a new, empty folder.
 > You can reuse your models. [Back up settings and custom profiles before updating](#updating).
 
@@ -20,8 +20,10 @@ your hardware. Download a verified model in the app or open a local `.rad` file.
 
 ### RDNA 4 | Radeon AI PRO R9700, RX 9070 and RX 9060 series
 
-**[Download Brilliance Full for Windows](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.31)** ·
-[Download Server only](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.31)
+**[Download Brilliance Full for Windows](https://github.com/adamczhang/Brilliance/releases/download/v2026.12.31/Brilliance-2026.12.31-4ff1e0e-win64-full.zip)** ·
+[Download Server only](https://github.com/adamczhang/Brilliance/releases/download/v2026.12.31/Brilliance-2026.12.31-4ff1e0e-win64-server.zip)
+
+[Full SHA-256](https://github.com/adamczhang/Brilliance/releases/download/v2026.12.31/Brilliance-2026.12.31-4ff1e0e-win64-full.zip.sha256) · [Server SHA-256](https://github.com/adamczhang/Brilliance/releases/download/v2026.12.31/Brilliance-2026.12.31-4ff1e0e-win64-server.zip.sha256) · [Release notes](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.31)
 
 [Choose an edition](#choose-an-edition) · [Install](#installation) · [First chat](#first-chat-in-desktop) ·
 [First API request](#4-start-a-server) · [Get help](#getting-help)
@@ -60,8 +62,8 @@ The editions below cover RDNA 4 and the CPU preview.
 | **Server** for an API host | `-win64-server.zip` | Run the same models, open the Fleet web dashboard, manage downloads, collect reports and run a Windows service. |
 
 For RDNA 4 or CPU use, pick **Full** if you're unsure. Both editions include Python, FFmpeg and an updater.
-**Check the filename ending even when the dates match.** Full and Server are Brilliance 3.
-The [original December 27 release](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.27) had only `-win64.zip`, a complete Brilliance 2 installation with its own instructions.
+**Check the filename ending even when the dates match.** Choose the ZIP ending in `-full.zip` or `-server.zip`.
+If you installed the December 27 Brilliance 2 ZIP, [review the migration steps](win/TROUBLESHOOTING.md#move-from-the-december-27-portable-release) before updating.
 A plain `-win64.zip` for a new release is only for the legacy updater. Choose Full or Server for a manual installation.
 
 ## Status
@@ -71,10 +73,10 @@ Built-in profiles now resolve `brl://hf/` under your model folder.
 For example, keep a model in `owner\repository\model.rad` under that folder.
 Choose the folder in Desktop or pass `-ModelDir` to the launcher.
 These references are local. Downloading still requires a separate request.
-Brilliance 3 is the product generation. The first line of the extracted `README.txt` names the edition.
+The first line of the extracted `README.txt` names the edition.
 [Earlier release notes](#release-history) describe the software as it shipped.
 
-## What changed in Brilliance 3
+## What changed in this release
 
 - **Desktop opens on Models.** Its chat client, µPi, handles both ordinary Chat
   and Agent mode, which can read files in a folder you choose. Keep your old
@@ -121,7 +123,7 @@ temporary parts. [Memory planning](win/SUPPORT.md#windows-memory-budget)
 
 ### 2. Get the package
 
-1. Download the ZIP for [Full or Server](#choose-your-windows-download). Save the matching [Full checksum](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.31) or [Server checksum](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.31) in the same folder as the ZIP.
+1. Download the ZIP for [Full or Server](#choose-your-windows-download). Save the matching [Full checksum](https://github.com/adamczhang/Brilliance/releases/download/v2026.12.31/Brilliance-2026.12.31-4ff1e0e-win64-full.zip.sha256) or [Server checksum](https://github.com/adamczhang/Brilliance/releases/download/v2026.12.31/Brilliance-2026.12.31-4ff1e0e-win64-server.zip.sha256) in the same folder as the ZIP.
 2. Open PowerShell there and paste the whole block. Enter the filename or paste Explorer's **Copy as path** result. Continue only if you see `Verified`.
 
 ```powershell
@@ -358,10 +360,10 @@ Leave the old program files and rollback folders untouched. For the December 27 
 [review the migration steps and rollback limits](win/TROUBLESHOOTING.md#move-from-the-december-27-portable-release)
 before accepting any update.
 
-**Already using Brilliance 3?** You can still [update, repair or roll back](win/TROUBLESHOOTING.md#updates-and-recovery)
+**Already using Full or Server?** You can still [update, repair or roll back](win/TROUBLESHOOTING.md#updates-and-recovery)
 within the same edition. To switch between Full and Server, use a separate folder.
 
-Brilliance 3 removed `flashnext-coder-gguf-1card` and its GGUF tools. Check old scripts and saved defaults.
+This release removes `flashnext-coder-gguf-1card` and its GGUF tools. Check old scripts and saved defaults.
 See [profile changes](win/SUPPORT.md#what-the-december-29-profile-review-established) for Glimmer, DeepSeek, Qwen4 and Sandbox.
 
 ### Getting help
@@ -376,7 +378,7 @@ before sharing a report. Review logs for keys, prompts and private paths first.
 
 ## Recommended models
 
-**For current speeds**, see the [Brilliance 3 speed card](win/PERFORMANCE.md#speed-card-measurements).
+**For current speeds**, see the [Brilliance speed card](win/PERFORMANCE.md#speed-card-measurements).
 The launcher's setup wizard (`-Setup`) still uses the **earlier Radiance 2.13.0** results below to suggest profiles.
 Figures are output tokens per second for one request after 5,000 uncached input tokens.
 They exclude prefill and count 256 greedy output tokens, including reasoning. Each entry passed
@@ -457,7 +459,7 @@ The 14 GiB preset remains the default.
 The table pairs each model with a profile and the number of GPUs it uses.
 [Support status definitions](win/SUPPORT.md#at-a-glance) distinguish previews,
 tested configurations and outstanding checks. See the [profile audit](win/SUPPORT.md#profile-coverage)
-for what ran on Brilliance 3.
+for what ran on Brilliance.
 
 <details>
 <summary>Models, status and card counts</summary>
@@ -750,4 +752,4 @@ Thank you to everyone who helped bring Brilliance to Windows. Our release snapsh
 
 For the people and projects behind Radiance, the plugins, models and tools, see [Licence and credits](#licence-and-credits).
 
-[Back to the top](#brilliance-3)
+[Back to the top](#brilliance)
