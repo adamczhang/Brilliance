@@ -1,3 +1,8 @@
+> [!WARNING]
+> **December 30, 2026 — We’ve rolled back Brilliance 3 (v2026.12.30).**
+> We’re sorry for the disruption. Please **[use v2026.12.27](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.27)** for now and wait for the next release before upgrading.
+> If you already installed the December 30 build, see the [rollback announcement](https://github.com/adamczhang/Brilliance/discussions/74).
+
 ![Brilliance](docs/img/banner.png)
 
 <p align="center">
@@ -7,20 +12,13 @@
 
 # Brilliance 3
 
-> [!IMPORTANT]
-> **In-place upgrades from Brilliance 2 are disabled for v2026.12.30.**
-> [Install Full or Server in a new, empty folder](#2-get-the-package) or
-> [build from source](docs/WINDOWS-CORE.md#building-from-source) in a separate checkout.
-> Do not extract the ZIP over Brilliance 2. You can reuse your existing model files.
-> The December 27 updater may say you’re up to date because it doesn’t recognize
-> the new Full and Server ZIPs. [How to move your settings](#updating)
+The instructions below describe the withdrawn Brilliance 3 release. For the previous version, follow the **[December 27 setup guide](https://github.com/adamczhang/Brilliance/blob/v2026.12.27/README.md)**.
 
 Run AI models on Windows 11 x64 with AMD Radeon GPUs. Chat in **Desktop**, connect an
 API client, or run a **Server** for other machines on your network. Inference stays on
 your hardware. Download a verified model in the app or open a local `.rad` file.
 
-**[Download Brilliance Full for Windows](https://github.com/adamczhang/Brilliance/releases/download/v2026.12.30/Brilliance-2026.12.30-c78c9e9-win64-full.zip)** ·
-[Download Server only](https://github.com/adamczhang/Brilliance/releases/download/v2026.12.30/Brilliance-2026.12.30-c78c9e9-win64-server.zip)
+**[Download Brilliance v2026.12.27 for Windows](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.27)**
 
 [Choose an edition](#choose-an-edition) · [Install](#installation) · [First chat](#first-chat-in-desktop) ·
 [First API request](#4-start-a-server) · [Get help](#getting-help)
