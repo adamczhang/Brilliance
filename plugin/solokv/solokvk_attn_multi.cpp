@@ -89,6 +89,10 @@ int solokvk_attn_multi_args(const RadArgs* a, SolokvAttnMultiCall* out) {
     if (!cu && uniform_qlen > SOLOKV_MULTI_QMAX) return RAD_E_SHAPE;
     const double scale = rad_args_getf_or(a, "scale", 0.0625);
     if (!std::isfinite(scale) || scale <= 0.0) return RAD_E_INVAL;
+    const double theta_v = rad_args_getf_or(a, "theta", 0.0);
+    const double rscale_v = rad_args_getf_or(a, "rope_scale", 1.0);
+    if (!std::isfinite(theta_v) || theta_v < 0.0 || !std::isfinite(rscale_v))
+        return RAD_E_INVAL;
     const int64_t max_rows = rad_args_geti_or(a, "max_rows", 0);
     const int64_t max_ctx = rad_args_geti_or(a, "max_ctx", 0);
     if (max_rows <= 0 || max_ctx <= 0 || M > max_rows) return RAD_E_SHAPE;
@@ -146,6 +150,8 @@ int solokvk_attn_multi_args(const RadArgs* a, SolokvAttnMultiCall* out) {
     if (!c.scratch || c.scratch_bytes < need)
         return RAD_E_SCRATCH;
     c.scale = (float)scale;
+    c.theta = (float)theta_v;
+    c.rope_scale = (float)rscale_v;
     *out = c;
     return RAD_OK;
 }

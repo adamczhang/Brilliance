@@ -152,6 +152,7 @@ struct SolokvAttnMultiCall {
     int64_t scratch_bytes;
     int splits;
     float scale;
+    float theta, rope_scale;         /* history-position RoPE for reconstructed/absorbed K (theta<=0: off) */
     int64_t r_dim, d_abs;
     int q_rope, q_abs;
 };

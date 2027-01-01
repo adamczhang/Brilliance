@@ -948,13 +948,12 @@ inline void AttnGatedQ::store_kv(RadCtx* c, const RadBatch* batch) const {
     vp.step(c, w.h, w.v, T, 0, 0, -1, w.h.had > 0);
     if (op_k_norm)
         RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv, brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
-    RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
 #if RAD_QWEN4EXP_SOLOKV
-    /* The last-layer-only prefill fast path (kv_only_last_chunk) stores KV and returns without
-     * running the attention. The shared SoloKV slot must still be sealed here: the prologue
-     * above has just computed this last layer's K/V (post-RoPE) and the earlier full layers
-     * already ran their steps and reset the stage, so accumulate this layer and write it.
-     * Without this an intermediate prefill chunk left its rows out of the shared slot entirely. */
+    /* SoloKV encodes the layer's K (post k_norm, pre-RoPE) and its V; the last-layer-only prefill
+     * fast path (kv_only_last_chunk) stores KV and returns without running the attention. The
+     * shared SoloKV slot must still be sealed here: the prologue above has just computed this
+     * last layer's K/V and the earlier full layers already ran their steps and reset the stage,
+     * so accumulate this layer and write it. The write is independent of the RoPE below. */
     if (sk.on) {
         constexpr int64_t SK_INR = 128, SK_INN = 384, SK_INV = 512;
         RAD_ISSUE_N(c, sk.op_enc, T,
@@ -963,6 +962,11 @@ inline void AttnGatedQ::store_kv(RadCtx* c, const RadBatch* batch) const {
                     praw2(sk.ek_nope, RAD_BF16, sk.d_abs, SK_INN),
                     praw2(sk.ev, RAD_BF16, sk.d_abs, SK_INV),
                     brows(sk.stage_r, T), brows(sk.stage_a, T));
+    }
+#endif
+    RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
+#if RAD_QWEN4EXP_SOLOKV
+    if (sk.on) {
         const RadKVGroupBatch* skwb = kv_batch(batch, sk.kv_solo);
         if (sk.last && skwb && skwb->slot_mapping)
             RAD_ISSUE_N(c, sk.op_write, T, brows(sk.stage_r, T), brows(sk.stage_a, T),
@@ -1153,15 +1157,11 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             RAD_ISSUE_N(c, op_qlift, T * g.n_head,
                         bcol(w.qg, 0, g.head_dim, T), brows(w.q, T));
         }
-        RAD_ISSUE(c, op_rope_q, brows(w.q, T), rope_posmc(g, batch, T));
-        RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
 #if RAD_QWEN4EXP_SOLOKV
-        /* SoloKV encodes the layer's K **after** RoPE and its V. The shared slot's C_rope thus
-         * holds the position-rotated key's latent; the decode and prefill kernels use the
-         * rotated query with the absorbed D_k_rope (q_rot . (D_k C_rope) ~ q_rot . k_rot), the
-         * same score the official engine gets by storing pre-rope K and rotating it back with
-         * per-token cos/sin. The first of the ten full layers resets the stage, the rest
-         * accumulate into it. */
+        /* SoloKV encodes the layer's K (post k_norm, **pre-RoPE**) and its V, matching the
+         * official E_k/D_k fit. The decode/prefill kernels rotate the reconstructed rope dims by
+         * the historical position with the model's theta. The first of the ten full layers resets
+         * the stage, the rest accumulate into it. */
         if (sk.on) {
             constexpr int64_t SK_INR = 128, SK_INN = 384, SK_INV = 512;
             RAD_ISSUE_N(c, sk.op_enc, T,
@@ -1172,6 +1172,8 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                         brows(sk.stage_r, T), brows(sk.stage_a, T));
         }
 #endif
+        RAD_ISSUE(c, op_rope_q, brows(w.q, T), rope_posmc(g, batch, T));
+        RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
     }
 
 #if RAD_QWEN4EXP_SOLOKV

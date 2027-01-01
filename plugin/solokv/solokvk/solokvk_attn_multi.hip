@@ -2062,6 +2062,7 @@ __global__ void reconstruct_kv_kernel32(const uint8_t* kv, const int32_t* btrow,
                                         long long h0, int hlen,
                                         const uint16_t* dkr0, const uint16_t* dkn0,
                                         const uint16_t* dv0, const float* far0,
+                                        float theta, float rope_scale,
                                         uint16_t* kout, uint16_t* vout, uint8_t* vld) {
     constexpr int KCH = 64, CBP = KCH + 8, MP = 2, NP = 16 * MP;
     const int g = (int)blockIdx.y;
@@ -2071,6 +2072,7 @@ __global__ void reconstruct_kv_kernel32(const uint8_t* kv, const int32_t* btrow,
     __shared__ int sok[NP];
     __shared__ uint16_t cb[NP * CBP];
     __shared__ float lut[256];
+    __shared__ float kr[NP * 64];
     if (tid < 256) lut[tid] = e4m3_to_f32((uint8_t)tid);
     if (tid < NP) {
         const long long tt = h0 + base + tid;
@@ -2165,6 +2167,16 @@ __global__ void reconstruct_kv_kernel32(const uint8_t* kv, const int32_t* btrow,
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
             const int pl = 2 * r + half;
+            const int od = warp * 16 + (lane & 15);
+            if (warp < 4) kr[(mt * 16 + pl) * 64 + od] = ef * accR[mt][r];
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int mt = 0; mt < MP; ++mt) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int pl = 2 * r + half;
             const int pos = base + mt * 16 + pl;
             if (pos < hlen) {
                 const int od = warp * 16 + (lane & 15);
@@ -2172,9 +2184,35 @@ __global__ void reconstruct_kv_kernel32(const uint8_t* kv, const int32_t* btrow,
                 const size_t row = (size_t)pos * (G * HD) + (size_t)g * HD;
                 vout[row + od] = ok ? f2bf(accV[mt][r]) : 0;
                 if (warp < 12) kout[row + DR + od] = ok ? f2bf(ef * accK[mt][r]) : 0;
-                if (warp < 4) kout[row + od] = ok ? f2bf(ef * accR[mt][r]) : 0;
             }
         }
+    }
+    /* NeoX RoPE on the reconstructed rope dims: pair i with i+32, angle pos/rope_scale *
+     * theta^(-2i/64). The official E_k/D_k matrices are fitted pre-RoPE, so this rotation is
+     * what turns D_k C_rope(pos) back into the key at the historical position. */
+    for (int p = tid; p < NP * 32; p += 512) {
+        const int pl = p >> 5, i = p & 31;
+        const int pos = base + pl;
+        if (pos >= hlen) continue;
+        const bool ok = sok[pl] != 0;
+        const size_t row = (size_t)pos * (G * HD) + (size_t)g * HD;
+        if (!ok) {
+            kout[row + i] = 0;
+            kout[row + i + 32] = 0;
+            continue;
+        }
+        const float x0 = kr[pl * 64 + i], x1 = kr[pl * 64 + 32 + i];
+        float y0 = x0, y1 = x1;
+        if (theta > 0.f) {
+            const float inv = 1.0f / powf(theta, (float)(2 * i) / 64.0f);
+            const float ang = ((float)pos / (rope_scale != 0.f ? rope_scale : 1.f)) * inv;
+            float sn, cs;
+            sincosf(ang, &sn, &cs);
+            y0 = x0 * cs - x1 * sn;
+            y1 = x0 * sn + x1 * cs;
+        }
+        kout[row + i] = f2bf(y0);
+        kout[row + i + 32] = f2bf(y1);
     }
 }
 
@@ -3492,7 +3530,8 @@ int launch_prefill_native(const SolokvAttnMultiCall& c, hipStream_t s) {
                     <<<dim3((unsigned)((hlen + 31) / 32), G), 512, 0, s>>>(
                         c.kv, btrow, T, (long long)c.block_size, (long long)c.kv_blocks,
                         (long long)c.kv_block_stride, (long long)c.kv_row_stride, h0,
-                        (int)hlen, c.d_k_rope, c.d_k_nope, c.d_v, c.far, kbuf, vbuf, vld);
+                        (int)hlen, c.d_k_rope, c.d_k_nope, c.d_v, c.far, c.theta, c.rope_scale,
+                        kbuf, vbuf, vld);
                 if (use_i8)
                     quantize_k8_kernel<<<(unsigned)hlen, 64, 0, s>>>(
                         kbuf, (long long)G * HD, (int)hlen, kh8, khsc);

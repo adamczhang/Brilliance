@@ -110,6 +110,8 @@ const RadParamSpec kAttnMultiParams[] = {
     { "qfull_rows", RAD_P_INT, RAD_OPTIONAL, 0 },
     { "split_cap", RAD_P_INT, RAD_OPTIONAL, 0 },
     { "scale", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "theta", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "rope_scale", RAD_P_F64, RAD_OPTIONAL, 0 },
 };
 const RadOperandSpec kAttnMultiOps[] = {
     { "q", RAD_OPD_IN, 0 }, { "k", RAD_OPD_IN, 0 }, { "v", RAD_OPD_IN, 0 },
@@ -120,7 +122,7 @@ const RadOperandSpec kAttnMultiOps[] = {
     { "sel", RAD_OPD_IN, 0 }, { "nsel", RAD_OPD_IN, 0 },
 };
 const RadOpSchema kAttnMultiSchema = {
-    "solokv_attn_multi", kAttnMultiParams, 10, kAttnMultiOps, 15,
+    "solokv_attn_multi", kAttnMultiParams, 12, kAttnMultiOps, 15,
     "SoloKV multi-row verify/MTP attention over the shared paged solo-kv slot plus the current "
     "step's own layer K/V rows: past = seqused[seq] - q_len(seq) shared rows (split-KV absorbed "
     "scores and partials, as the decode op), current rows attend causally (or by the tree's "
@@ -129,7 +131,7 @@ const RadOpSchema kAttnMultiSchema = {
     "native head_dim attention row, BF16.",
 };
 const RadOpSchema kAttnPrefillSchema = {
-    "solokv_attn_prefill", kAttnMultiParams, 10, kAttnMultiOps, 15,
+    "solokv_attn_prefill", kAttnMultiParams, 12, kAttnMultiOps, 15,
     "Native-space SoloKV prefill (official dual-path prefill half): reconstructs the shared "
     "slot's past rows to native K/V in the model's HD=256 space with the per-layer folded "
     "matrices and runs flash attention over them plus the current chunk's own K/V rows. Same "
