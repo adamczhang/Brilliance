@@ -3247,7 +3247,7 @@ int launch_multi(const SolokvAttnMultiCall& c, hipStream_t s) {
                 c.q, c.d_k_rope, c.d_k_nope, c.far, qf, (long long)c.q_ld, c.scale);
         }
         const char* wd = std::getenv("RADIANCE_SOLOKV_WMMA_DECODE");
-        if (!wd || wd[0] != '0') {
+        if ((QR != 0 || QA != 0) && (!wd || wd[0] != '0')) {
             SolokvWmmaCbarCall wc{};
             wc.qfull = qf; wc.kv = c.kv; wc.bt = c.block_table; wc.seqused = c.seqused;
             wc.cu = c.cu_seqlens; wc.part = cbpart;
@@ -3287,7 +3287,7 @@ int launch_multi(const SolokvAttnMultiCall& c, hipStream_t s) {
         }();
         const bool can_merge = qf && (size_t)c.qfull_rows * H * D * 4 >=
                                        (size_t)c.M * H * DA * 4;
-        if ((!wd || wd[0] != '0') && wmma_combine && verify_wmma && splits <= 64 && c.M > 1 &&
+        if (((QR != 0 || QA != 0) && (!wd || wd[0] != '0')) && wmma_combine && verify_wmma && splits <= 64 && c.M > 1 &&
             can_merge) {
             combine_merge_cbar_kernel<DA><<<dim3((unsigned)c.M, H), 512, 0, s>>>(
                 cbpart, fml, qf, splits);
@@ -3295,7 +3295,7 @@ int launch_multi(const SolokvAttnMultiCall& c, hipStream_t s) {
                 <<<dim3((unsigned)(HD / 32), (unsigned)((c.M * 8 + 15) / 16), (unsigned)G),
                     64, 0, s>>>(qf, fout, fml, cbpart, c.d_v, c.out,
                                 splits, (int)c.M);
-        } else if ((!wd || wd[0] != '0') && wmma_combine && splits <= 64 && c.M == 1) {
+        } else if (((QR != 0 || QA != 0) && (!wd || wd[0] != '0')) && wmma_combine && splits <= 64 && c.M == 1) {
                 combine_multi_cbar_wmma_kernel<DA><<<dim3(1u, (unsigned)G), 512, 0, s>>>(
                     cbpart, fout, fml, c.d_v, c.out, splits);
         } else {

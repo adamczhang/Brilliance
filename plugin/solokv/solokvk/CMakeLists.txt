@@ -9,7 +9,7 @@ if(NOT COMMAND rad_add_plugin)
 endif()
 
 if(RAD_HIP_FOUND)
-  rad_plugin_gpu_targets(SOLOKVK_GPU_TARGETS "^gfx1")
+  rad_plugin_gpu_targets(SOLOKVK_GPU_TARGETS "^gfx1100(:|$)")
 endif()
 if(NOT RAD_HIP_FOUND OR NOT SOLOKVK_GPU_TARGETS)
   message(STATUS "solokvk: no gfx1 device build")

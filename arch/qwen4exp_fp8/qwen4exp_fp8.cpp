@@ -1317,9 +1317,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_ARCH_TRY(rad_kv_group_zero(b, m.kv_full));
             }
             rad_note(b, "SoloKV %s: shared cross-layer KV from '%s' (%d full layers %lld..%lld, "
-                        "group solo-kv, slot row %d B/token; r_dim %d, d_abs %d, q_rope %d, q_abs %d)",
+                        "group solo-kv, slot row %d B/token; r_dim %d, d_abs %d, q_rope %d, q_abs %d; "
+                        "zero_attn %d)",
                      sk_tier, m.sk.path, solokv::L, (long long)m.sk.first, (long long)m.sk.last,
-                     sh.row_bytes, sh.r_dim, sh.d_abs, sh.q_rope, sh.q_abs);
+                     sh.row_bytes, sh.r_dim, sh.d_abs, sh.q_rope, sh.q_abs, m.sk.zero_attn ? 1 : 0);
         }
     }
 #endif

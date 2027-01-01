@@ -23,8 +23,8 @@ nemotronnano	dll	always	radiance_home	radiance	architectures	nemotronnano.dll
 pearcenator	dll	gfx12	radiance_home	radiance	kernels	pearce_r4d.dll
 looper	dll	always	radiance_home_looper	radiance-looper	kernels	loopk.dll
 looper	shadow-architecture	always	radiance_home_looper	radiance-looper	architectures	qwen4exp_fp8.dll
-solokv	dll	always	radiance_home_solokv	radiance-solokv	kernels	solokvk.dll
-solokv	shadow-architecture	always	radiance_home_solokv	radiance-solokv	architectures	qwen4exp_fp8.dll
+solokv	dll	solokv	radiance_home_solokv	radiance-solokv	kernels	solokvk.dll
+solokv	shadow-architecture	solokv	radiance_home_solokv	radiance-solokv	architectures	qwen4exp_fp8.dll
 tp4lab	shadow-architecture	always	radiance_home_tp4lab	radiance-tp4lab	architectures	mistrallarge5.dll
 mesh	shadow-architecture	always	radiance_home_mesh	radiance-mesh	architectures	mistrallarge5.dll
 mesh	dll	gfx12	radiance_home_mesh	radiance-mesh	kernels	libr4d_mesh.dll

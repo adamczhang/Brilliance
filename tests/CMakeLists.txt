@@ -2141,7 +2141,8 @@ if(TEST vision_cache_test)
   set_property(TEST vision_cache_test APPEND PROPERTY ENVIRONMENT "RADIANCE_DS41_VISION_MIB=16")
 endif()
 
-# SoloKV shared-KV math PoC and plugin checks.
+# SoloKV shared-KV math PoC and plugin checks (only with RAD_BUILD_SOLOKV).
+if(RAD_BUILD_SOLOKV)
 if(RAD_HIP_FOUND)
   add_executable(solokv_bf16_poc solokv_bf16_poc.hip ../plugin/solokv/solokv_weights.cpp)
   target_include_directories(solokv_bf16_poc PRIVATE ../plugin/solokv)
@@ -2193,4 +2194,5 @@ endif()
 if(TARGET solokv_sidecar_check)
   add_test(NAME solokv_sidecar_check COMMAND solokv_sidecar_check)
   set_tests_properties(solokv_sidecar_check PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+endif()
 endif()

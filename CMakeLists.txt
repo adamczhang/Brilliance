@@ -51,6 +51,7 @@ if(NOT RAD_WITH_FFMPEG MATCHES "^(ON|OFF|AUTO)$")
   message(FATAL_ERROR "RAD_WITH_FFMPEG must be ON, OFF, or AUTO (got '${RAD_WITH_FFMPEG}').")
 endif()
 option(RAD_BUILD_TESTS "Build the test suite"                            ON)
+option(RAD_BUILD_SOLOKV "Build the optional SoloKV plugin and Qwen4 SoloKV architecture" OFF)
 option(RAD_ASAN        "Build host code with AddressSanitizer and UBSan"  OFF)
 option(RAD_TSAN        "Build host code with ThreadSanitizer"             OFF)
 # LLVM 24's VOPD pairing is not repeatable unless patched (docker/llvm-vopd-pairing.patch); when

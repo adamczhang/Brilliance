@@ -6,7 +6,9 @@ function(brl_add_projects)
   # A separate home shadows qwen4exp_fp8 only for profiles with Looper options.
   # loopk builds host reference rows everywhere and device code on gfx12.
   add_subdirectory(plugin/looper)
-  add_subdirectory(plugin/solokv)
+  if(RAD_BUILD_SOLOKV)
+    add_subdirectory(plugin/solokv)
+  endif()
   if(WIN32)
     add_subdirectory(plugin/opencast)
   endif()

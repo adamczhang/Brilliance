@@ -816,7 +816,7 @@ int launch_paged(const SolokvAttnPagedCall& c, hipStream_t s) {
             c.q, c.d_k_rope, c.d_k_nope, c.far, qfull, (long long)c.q_ld, c.scale);
     }
     const char* wd = std::getenv("RADIANCE_SOLOKV_WMMA_DECODE");
-    const bool wmma_decode = !wd || wd[0] != '0';
+    const bool wmma_decode = (QR != 0 || QA != 0) && (!wd || wd[0] != '0');
     if (wmma_decode) {
         SolokvWmmaCbarCall wc{};
         wc.qfull = qfull; wc.kv = c.kv; wc.bt = c.block_table; wc.seqused = c.seqused;
