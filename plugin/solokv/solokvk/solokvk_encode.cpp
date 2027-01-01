@@ -80,6 +80,8 @@ const RadParamSpec kAttnPagedParams[] = {
     { "q_rope", RAD_P_INT, RAD_OPTIONAL, 0 },
     { "q_abs", RAD_P_INT, RAD_OPTIONAL, 0 },
     { "scale", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "theta", RAD_P_F64, RAD_OPTIONAL, 0 },
+    { "rope_scale", RAD_P_F64, RAD_OPTIONAL, 0 },
 };
 const RadOperandSpec kAttnPagedOps[] = {
     { "q", RAD_OPD_IN, 0 }, { "k", RAD_OPD_IN, 0 }, { "v", RAD_OPD_IN, 0 },
@@ -89,7 +91,7 @@ const RadOperandSpec kAttnPagedOps[] = {
     { "sel", RAD_OPD_IN, 0 }, { "nsel", RAD_OPD_IN, 0 },
 };
 const RadOpSchema kAttnPagedSchema = {
-    "solokv_attn_paged", kAttnPagedParams, 10, kAttnPagedOps, 13,
+    "solokv_attn_paged", kAttnPagedParams, 12, kAttnPagedOps, 13,
     "SoloKV decode attention over a shared paged KV group of uint8 tier rows (bf16, fp8_e4m3, or "
     "int4_g64 slices per q_rope/q_abs, official SoloKVPagedLayout; r_dim/d_abs from the tier). "
     "q/k/v are the arch's attention buffers (per head: rope 64 then nope 192). M query rows, one "

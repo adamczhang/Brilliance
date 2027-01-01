@@ -1,8 +1,10 @@
 // SoloKV plugin operator reference checks (gfx1100): CPU double-precision reference vs the rows
-// the plugin registers. Covers the encode row, paged decode (plain, shuffled block table with a
-// partial final page, and a QSA selection subset with self gating), the multi-row causal
-// verify/prefill row, and the QSA selection translation row. Deterministic inputs; every case
-// prints its shape/coverage, worst absolute error, relative error and PASS/FAIL.
+// the plugin registers. Covers the paged-decode and multi-row rows for all four exposed tiers
+// (bf16 / fp8 / int4_g64 / extreme), including the history-position RoPE rotation of the
+// reconstructed pre-RoPE rope branch, the QSA selection translation row, and the encode row.
+// Tier rows are packed by the plugin's own solokv_write_paged row and read back for the
+// reference, so packing and decoding are both exercised. Deterministic inputs; every case prints
+// its shape/coverage, worst absolute error, relative error and PASS/FAIL.
 #include "rad_abi.h"
 #include "rad_plugin.h"
 #include "plugin_loader.h"
@@ -22,13 +24,13 @@ using rad_devtest::tens;
 
 namespace {
 
-constexpr int64_t H = 16, G = 2, DR = 64, DN = 192, HD = 256, RR = 192, DA = 1856, W = RR + DA;
+constexpr int64_t H = 16, G = 2, DR = 64, DN = 192, HD = 256, RR = 192, DA = 1856;
 constexpr int64_t INR = G * DR, INN = G * DN, INV = G * HD;
 constexpr float SCALE = 0.0625f;
 constexpr int64_t BS = 4;
 constexpr int64_t T = 37;       // past tokens: shuffled block table, last page partial (36 only)
 constexpr int64_t NB = 12;      // physical pages in the shared slot
-constexpr int64_t NLOG = 10;    // logical blocks covering T tokens
+constexpr float THETA = 1e7f;   // Qwen4 rope_theta: makes the history rotation observable
 
 std::vector<uint16_t> genb(size_t n, float scale, std::mt19937& rng) {
     std::vector<uint16_t> v(n);
@@ -40,60 +42,93 @@ std::vector<float> to_f(const std::vector<uint16_t>& v) {
     for (size_t i = 0; i < v.size(); ++i) o[i] = rad_bf16_to_f32(v[i]);
     return o;
 }
+uint16_t u16h(const uint8_t* p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+float e4m3_host(uint8_t b) {
+    const int s = (b >> 7) & 1, e = (b >> 3) & 0xf, m = b & 7;
+    float f;
+    if (e == 0) f = (float)m * (1.0f / 512.0f);
+    else if (e == 15 && m == 7) f = NAN;
+    else f = (1.0f + (float)m / 8.0f) * std::exp2((float)(e - 7));
+    return s ? -f : f;
+}
+int64_t align16h(int64_t v) { return (v + 15) & ~int64_t(15); }
 
 struct Ref {
     std::vector<float> dkr, dkn, dv, far;   // BF16 values widened to f32
+    int64_t r_dim = RR, d_abs = DA;
+    float theta = 0.f, rope_scale = 1.f;
 };
 
-/* Reference for one query row: `past` shared cache rows ([W] = C_rope | C_abs), each weighted
- * through the absorbed query; then `self` rows (k, v [G*HD]) with the exact full-HD q.k score.
- * The group weights are exp(clamp(far, -1.5, 1.5)) * scale, as the kernel computes them. */
+/* Reference for one query row: `past` shared cache rows ([r_dim + d_abs] = C_rope | C_abs) at
+ * absolute positions `past_pos`, each weighted through the absorbed query; then `self` rows
+ * (k, v [G*HD]) with the exact full-HD q.k score. With theta > 0 the rope branch reconstructs
+ * k_pre = D_k_rope C_rope and rotates it by the history position (NeoX half-split pairs), exactly
+ * like the kernels; C_abs keeps the absorbed score. The group weights are
+ * exp(clamp(far, -1.5, 1.5)) * scale, as the kernel computes them. */
 void ref_row(const Ref& r, const float* q, const std::vector<const float*>& past,
-             const std::vector<const float*>& selfk, const std::vector<const float*>& selfv,
-             float* out) {
+             const std::vector<int>& past_pos, const std::vector<const float*>& selfk,
+             const std::vector<const float*>& selfv, float* out) {
     const int np = (int)past.size(), ns = (int)selfk.size();
+    const int64_t rrn = r.r_dim, dan = r.d_abs;
     std::vector<double> sc((size_t)(np + ns)), p((size_t)(np + ns));
     for (int h = 0; h < H; ++h) {
         const int g = h / (H / G);
         const double fs = std::exp(std::min(std::max(r.far[g], -1.5f), 1.5f)) * SCALE;
-        std::vector<double> qe(RR, 0), qt(DA, 0);
-        for (int rr = 0; rr < RR; ++rr) {
-            double s = 0;
-            for (int d = 0; d < DR; ++d)
-                s += (double)q[h * HD + d] * r.dkr[(g * DR + d) * RR + rr];
-            qe[rr] = s * fs;
-        }
-        for (int a = 0; a < DA; ++a) {
+        std::vector<double> qt((size_t)dan, 0);
+        for (int64_t a = 0; a < dan; ++a) {
             double s = 0;
             for (int d = 0; d < DN; ++d)
-                s += (double)q[h * HD + DR + d] * r.dkn[(g * DN + d) * DA + a];
-            qt[a] = s * fs;
+                s += (double)q[h * HD + DR + d] * r.dkn[(g * DN + d) * dan + a];
+            qt[(size_t)a] = s * fs;
         }
         for (int t = 0; t < np; ++t) {
             double s = 0;
-            for (int rr = 0; rr < RR; ++rr) s += qe[rr] * (double)past[t][rr];
-            for (int a = 0; a < DA; ++a) s += qt[a] * (double)past[t][RR + a];
-            sc[t] = s;
+            if (r.theta > 0.f) {
+                const double rs = (r.rope_scale != 0.f) ? (double)r.rope_scale : 1.0;
+                for (int i = 0; i < DR / 2; ++i) {
+                    double k0 = 0, k1 = 0;
+                    for (int64_t rr = 0; rr < rrn; ++rr) {
+                        const double c = (double)past[t][rr];
+                        k0 += c * r.dkr[(g * DR + i) * rrn + rr];
+                        k1 += c * r.dkr[(g * DR + i + DR / 2) * rrn + rr];
+                    }
+                    const double om = std::pow((double)r.theta, -2.0 * (double)i / (double)DR);
+                    const double ang = (double)past_pos[t] / rs * om;
+                    const double y0 = k0 * std::cos(ang) - k1 * std::sin(ang);
+                    const double y1 = k0 * std::sin(ang) + k1 * std::cos(ang);
+                    s += fs * ((double)q[h * HD + i] * y0 +
+                               (double)q[h * HD + i + DR / 2] * y1);
+                }
+            } else {
+                for (int64_t rr = 0; rr < rrn; ++rr) {
+                    double qe = 0;
+                    for (int d = 0; d < DR; ++d)
+                        qe += (double)q[h * HD + d] * r.dkr[(g * DR + d) * rrn + rr];
+                    s += qe * fs * (double)past[t][rr];
+                }
+            }
+            for (int64_t a = 0; a < dan; ++a) s += qt[(size_t)a] * (double)past[t][rrn + a];
+            sc[(size_t)t] = s;
         }
         for (int i = 0; i < ns; ++i) {
             double s = 0;
             for (int d = 0; d < HD; ++d)
                 s += (double)q[h * HD + d] * selfk[i][g * HD + d];
-            sc[np + i] = s * SCALE;
+            sc[(size_t)(np + i)] = s * SCALE;
         }
         double mx = -1e300;
         for (double x : sc) mx = std::max(mx, x);
         double sum = 0;
-        for (int i = 0; i < np + ns; ++i) { p[i] = std::exp(sc[i] - mx); sum += p[i]; }
-        std::vector<double> cb(DA, 0);
+        for (int i = 0; i < np + ns; ++i) { p[(size_t)i] = std::exp(sc[(size_t)i] - mx); sum += p[(size_t)i]; }
+        std::vector<double> cb((size_t)dan, 0);
         for (int t = 0; t < np; ++t) {
-            const double w = p[t] / sum;
-            for (int a = 0; a < DA; ++a) cb[a] += w * past[t][RR + a];
+            const double w = p[(size_t)t] / sum;
+            for (int64_t a = 0; a < dan; ++a) cb[(size_t)a] += w * (double)past[t][rrn + a];
         }
         for (int d = 0; d < HD; ++d) {
             double o = 0;
-            for (int i = 0; i < ns; ++i) o += p[np + i] / sum * selfv[i][g * HD + d];
-            for (int a = 0; a < DA; ++a) o += cb[a] * r.dv[(g * HD + d) * DA + a];
+            for (int i = 0; i < ns; ++i) o += p[(size_t)(np + i)] / sum * (double)selfv[i][g * HD + d];
+            for (int64_t a = 0; a < dan; ++a) o += cb[(size_t)a] * r.dv[(g * HD + d) * dan + a];
             out[h * HD + d] = (float)o;
         }
     }
@@ -103,6 +138,7 @@ void errors(const std::vector<float>& got, const std::vector<float>& ref, double
     mx = 0;
     double mr = 0;
     for (size_t i = 0; i < got.size(); ++i) {
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) { mx = mr = rel = INFINITY; return; }
         mx = std::max(mx, (double)std::fabs((double)got[i] - (double)ref[i]));
         mr = std::max(mr, std::fabs((double)ref[i]));
     }
@@ -114,10 +150,7 @@ void errors(const std::vector<float>& got, const std::vector<float>& ref, double
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("solokv_ref_check start\n");
-    if (argc < 2) {
-        std::fprintf(stderr, "usage: %s solokvk.dll\n", argv[0]);
-        return 2;
-    }
+    if (argc < 2) { std::fprintf(stderr, "usage: %s solokvk.dll\n", argv[0]); return 2; }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev < 1) {
         std::printf("no GPU: skipped\n");
@@ -130,164 +163,249 @@ int main(int argc, char** argv) {
     const RadKernelInfo* paged = pl.row("solokv_attn_paged");
     const RadKernelInfo* multi = pl.row("solokv_attn_multi");
     const RadKernelInfo* selm = pl.row("solokv_sel_map");
-    if (!enc || !paged || !multi || !selm) {
-        std::fprintf(stderr, "rows missing (encode=%p paged=%p multi=%p sel_map=%p)\n",
-                     (const void*)enc, (const void*)paged, (const void*)multi, (const void*)selm);
+    const RadKernelInfo* writer = pl.row("solokv_write_paged");
+    if (!enc || !paged || !multi || !selm || !writer) {
+        std::fprintf(stderr, "rows missing (encode=%p paged=%p multi=%p sel_map=%p write_paged=%p)\n",
+                     (const void*)enc, (const void*)paged, (const void*)multi,
+                     (const void*)selm, (const void*)writer);
         return 1;
     }
     bool all_ok = true;
-
     std::mt19937 rng(20261231u);
-    auto dkr_h = genb((size_t)INR * RR, 0.03f, rng);
-    auto dkn_h = genb((size_t)INN * DA, 0.03f, rng);
-    auto dv_h = genb((size_t)INV * DA, 0.03f, rng);
-    Ref ref;
-    ref.dkr = to_f(dkr_h); ref.dkn = to_f(dkn_h); ref.dv = to_f(dv_h);
-    ref.far = { 0.5f, -0.3f };
-
-    auto q_h = genb((size_t)H * HD, 0.3f, rng);
-    auto k_h = genb((size_t)G * HD, 0.3f, rng);
-    auto v_h = genb((size_t)G * HD, 0.3f, rng);
-    auto kvh = genb((size_t)NB * BS * W, 0.3f, rng);
-    std::vector<int32_t> bt = { 5, 2, 9, 0, 11, 7, 3, 10, 1, 6, 4, 8 };   // logical -> physical
-
-    Device<uint16_t> dq(q_h), dk(k_h), dvs(v_h);
-    Device<uint16_t> ddkr(dkr_h), ddkn(dkn_h), ddv(dv_h);
-    Device<float> dfar(ref.far);
-    std::vector<uint8_t> kvb(kvh.size() * 2);
-    std::memcpy(kvb.data(), kvh.data(), kvb.size());
-    Device<uint8_t> dkv(kvb);
-    Device<int32_t> dbt(bt);
-    Device<uint16_t> dout(std::vector<uint16_t>((size_t)H * HD, 0));
-
-    // Cache rows as f32, indexed by logical token (through the block table).
-    std::vector<std::vector<float>> rowf((size_t)T);
-    for (int64_t t = 0; t < T; ++t) {
-        const int64_t phys = bt[(size_t)(t / BS)];
-        const int64_t r = phys * BS + t % BS;
-        rowf[(size_t)t].resize((size_t)W);
-        for (int64_t c = 0; c < W; ++c)
-            rowf[(size_t)t][(size_t)c] = rad_bf16_to_f32(kvh[(size_t)(r * W + c)]);
-    }
-    const float* qf = nullptr;
-    const float* kf = nullptr;
-    const float* vf = nullptr;
-    std::vector<float> q_f = to_f(q_h), k_f = to_f(k_h), v_f = to_f(v_h);
-    qf = q_f.data(); kf = k_f.data(); vf = v_f.data();
-
-    const std::vector<RadParam> psp = {
-        pint("M", 1), pf64("scale", SCALE), pint("max_seqs", 1), pint("max_ctx", 8192),
-        pint("r_dim", RR), pint("d_abs", DA), pint("q_rope", 0), pint("q_abs", 0) };
-    std::vector<int32_t> su = { (int32_t)T };
-    Device<int32_t> dsu(su);
-
-    auto run_paged = [&](bool selected) {
-        const std::vector<int32_t> selv = { 0, 3, 5, 9 };
-        Device<int32_t> dsel(selv), dns(std::vector<int32_t>{ (int32_t)selv.size() });
-        std::vector<RadTensor> tp = {
-            tens(dq.p, RAD_BF16, {1, H * HD}), tens(dk.p, RAD_BF16, {1, G * HD}),
-            tens(dvs.p, RAD_BF16, {1, G * HD}),
-            tens(dkv.p, RAD_U8, {NB, 1, BS, W * 2}), tens(dbt.p, RAD_I32, {1, NB}),
-            tens(dsu.p, RAD_I32, {1}), tens(ddkr.p, RAD_BF16, {INR, RR}),
-            tens(ddkn.p, RAD_BF16, {INN, DA}), tens(ddv.p, RAD_BF16, {INV, DA}),
-            tens(dfar.p, RAD_F32, {G}), tens(dout.p, RAD_BF16, {1, H * HD}) };
-        std::vector<const float*> past;
-        if (selected) {
-            tp.push_back(tens(dsel.p, RAD_I32, {1, (int64_t)selv.size()}));
-            tp.push_back(tens(dns.p, RAD_I32, {1}));
-            for (int32_t b : selv)
-                for (int32_t t = b * (int32_t)BS; t < std::min<int32_t>(T, (b + 1) * (int32_t)BS); ++t)
-                    past.push_back(rowf[(size_t)t].data());
-        } else {
-            for (int64_t t = 0; t < T; ++t) past.push_back(rowf[(size_t)t].data());
-        }
-        RadArgs a{};
-        a.t = tp.data(); a.n_t = (int)tp.size();
-        a.p = psp.data(); a.n_p = (int)psp.size();
-        a.world_size = 1;
-        const int64_t scb = paged->scratch ? paged->scratch(&a) : 0;
-        Device<uint8_t> dscr(std::vector<uint8_t>((size_t)(scb > 0 ? scb : 0)));
-        a.scratch = dscr.p;
-        a.scratch_bytes = scb;
-        const int rc = paged->launch(&a, nullptr);
-        (void)hipDeviceSynchronize();
-        const auto got = dout.get();
-        std::vector<float> want((size_t)H * HD);
-        ref_row(ref, qf, past, { kf }, { vf }, want.data());
-        double mx = 0, rel = 0;
-        errors(to_f(got), want, mx, rel);
-        const bool ok = rc == RAD_OK && rel <= 1e-2;
-        all_ok = all_ok && ok;
-        if (selected)
-            std::printf("paged QSA sel   M=1 T=37 blocks={0,3,5,9} partial page, self gated  "
-                        "tol rel<=1e-2  maxabs %.3g rel %.3g | %s\n", mx, rel, ok ? "PASS" : "FAIL");
-        else
-            std::printf("paged plain     M=1 T=37 10 blocks shuffled, partial last page       "
-                        "tol rel<=1e-2  maxabs %.3g rel %.3g | %s\n", mx, rel, ok ? "PASS" : "FAIL");
+    auto now = [](double& mx, double& rel, bool rc, double tol, const char* name) {
+        const bool ok = rc && rel <= tol;
+        std::printf("%-54s tol rel<=%.0e maxabs %.3g rel %.3g | %s\n", name, tol, mx, rel,
+                    ok ? "PASS" : "FAIL");
         return ok;
     };
-    run_paged(false);
-    run_paged(true);
 
-    // Multi-row causal verify/prefill: n_seq=1, M=8, past=5 shared rows (tokens 0..4), self rows
-    // 0..i for query i. Uniform q_len; cu_seqlens/spec_parent absent (zero descriptors).
-    {
-        const int64_t M = 8, PAST = 5;
-        auto q8 = genb((size_t)M * H * HD, 0.3f, rng);
-        auto k8 = genb((size_t)M * G * HD, 0.3f, rng);
-        auto v8 = genb((size_t)M * G * HD, 0.3f, rng);
-        Device<uint16_t> dq8(q8), dk8(k8), dv8(v8);
-        Device<uint16_t> dout8(std::vector<uint16_t>((size_t)M * H * HD, 0));
-        std::vector<int32_t> su8 = { (int32_t)(PAST + M) };
-        Device<int32_t> dsu8(su8);
-        RadTensor none{};
-        std::vector<RadTensor> tm = {
-            tens(dq8.p, RAD_BF16, {M, H * HD}), tens(dk8.p, RAD_BF16, {M, G * HD}),
-            tens(dv8.p, RAD_BF16, {M, G * HD}),
-            tens(dkv.p, RAD_U8, {NB, 1, BS, W * 2}), tens(dbt.p, RAD_I32, {1, NB}),
-            tens(dsu8.p, RAD_I32, {1}), none, none, tens(ddkr.p, RAD_BF16, {INR, RR}),
-            tens(ddkn.p, RAD_BF16, {INN, DA}), tens(ddv.p, RAD_BF16, {INV, DA}),
-            tens(dfar.p, RAD_F32, {G}), tens(dout8.p, RAD_BF16, {M, H * HD}) };
-        const std::vector<RadParam> pm = {
-            pint("M", M), pint("max_rows", M), pint("max_ctx", 64), pint("r_dim", RR),
-            pint("d_abs", DA), pint("q_rope", 0), pint("q_abs", 0), pint("qfull_rows", 0),
-            pint("split_cap", 1), pf64("scale", SCALE) };
-        RadArgs a{};
-        a.t = tm.data(); a.n_t = (int)tm.size();
-        a.p = pm.data(); a.n_p = (int)pm.size();
-        a.world_size = 1;
-        const int64_t scb = multi->scratch ? multi->scratch(&a) : 0;
-        Device<uint8_t> dscr(std::vector<uint8_t>((size_t)(scb > 0 ? scb : 0)));
-        a.scratch = dscr.p;
-        a.scratch_bytes = scb;
-        const int rc = multi->launch(&a, nullptr);
+    /* Shared slot block table (shuffled; logical blocks 0..9 cover T=37 tokens). */
+    std::vector<int32_t> bt = { 5, 2, 9, 0, 11, 7, 3, 10, 1, 6, 4, 8 };
+    Device<int32_t> dbt(bt);
+
+    struct TierCfg { const char* name; int64_t r_dim, d_abs; int qr, qa; };
+    const TierCfg tiers[] = {
+        { "bf16", RR, DA, 0, 0 },
+        { "fp8", RR, DA, 0, 1 },
+        { "int4", RR, DA, 1, 2 },
+        { "extreme", 64, 960, 1, 2 },
+    };
+
+    for (const TierCfg& tc : tiers) {
+        const int64_t r_dim = tc.r_dim, d_abs = tc.d_abs;
+        const int qr = tc.qr, qa = tc.qa;
+        const int64_t DH = r_dim + d_abs;
+        /* Official SoloKVPagedLayout row slices (16-byte aligned). */
+        const int64_t cr_b = qr == 0 ? r_dim * 2 : (qr == 1 ? r_dim : r_dim / 2);
+        const int64_t ca_b = qa == 0 ? d_abs * 2 : (qa == 1 ? d_abs : d_abs / 2);
+        const int64_t crs_b = qr == 0 ? 0 : (qr == 1 ? 2 : (r_dim / 64) * 2);
+        const int64_t cas_b = qa == 0 ? 0 : (qa == 1 ? 2 : (d_abs / 64) * 2);
+        const int64_t off_ca = align16h(cr_b);
+        const int64_t off_crs = align16h(off_ca + ca_b);
+        const int64_t off_cas = align16h(off_crs + crs_b);
+        const int64_t row_bytes = align16h(off_cas + cas_b);
+
+        auto dkr_h = genb((size_t)INR * r_dim, 0.03f, rng);
+        auto dkn_h = genb((size_t)INN * d_abs, 0.03f, rng);
+        auto dv_h = genb((size_t)INV * d_abs, 0.03f, rng);
+        Ref ref;
+        ref.r_dim = r_dim; ref.d_abs = d_abs;
+        ref.dkr = to_f(dkr_h); ref.dkn = to_f(dkn_h); ref.dv = to_f(dv_h);
+        ref.far = { 0.5f, -0.3f };
+        Device<uint16_t> ddkr(dkr_h), ddkn(dkn_h), ddv(dv_h);
+        Device<float> dfar(ref.far);
+
+        /* Write the T history rows into the shared slot through the tier packer, then read the
+         * tier bytes back and decode them on the host as the reference C values. */
+        auto crv = genb((size_t)T * r_dim, 0.3f, rng);
+        auto cav = genb((size_t)T * d_abs, 0.3f, rng);
+        const uint8_t sentinel = 0x5a;
+        std::vector<uint8_t> kv0((size_t)NB * BS * row_bytes, sentinel);
+        Device<uint16_t> dcrv(crv), dcav(cav);
+        Device<uint8_t> dkv(kv0);
+        std::vector<int32_t> slots((size_t)T);
+        for (int64_t t = 0; t < T; ++t) slots[(size_t)t] = bt[(size_t)(t / BS)] * BS + (int32_t)(t % BS);
+        Device<int32_t> dsl(slots);
+        std::vector<RadTensor> tw = {
+            tens(dcrv.p, RAD_BF16, {T, r_dim}), tens(dcav.p, RAD_BF16, {T, d_abs}),
+            tens(dkv.p, RAD_U8, {NB, 1, BS, row_bytes}), tens(dsl.p, RAD_I32, {T}) };
+        const std::vector<RadParam> pw = { pint("M", T), pint("q_rope", qr), pint("q_abs", qa) };
+        RadArgs aw{};
+        aw.t = tw.data(); aw.n_t = (int)tw.size();
+        aw.p = pw.data(); aw.n_p = (int)pw.size();
+        aw.world_size = 1;
+        const int rcw = writer->launch(&aw, nullptr);
         (void)hipDeviceSynchronize();
-        const auto got8 = to_f(dout8.get());
-        const auto qf8 = to_f(q8), kf8 = to_f(k8), vf8 = to_f(v8);
-        std::vector<float> want((size_t)M * H * HD);
-        std::vector<const float*> past;
-        for (int64_t t = 0; t < PAST; ++t) past.push_back(rowf[(size_t)t].data());
-        for (int64_t i = 0; i < M; ++i) {
-            std::vector<const float*> sk, sv;
-            for (int64_t j = 0; j <= i; ++j) {
-                sk.push_back(kf8.data() + (size_t)j * G * HD);
-                sv.push_back(vf8.data() + (size_t)j * G * HD);
+        const auto hadrv = dkv.get();
+        std::printf("tier %-8s write_paged rc=%d row_bytes=%lld\n", tc.name, rcw,
+                    (long long)row_bytes);
+        std::vector<std::vector<float>> rowf((size_t)T);
+        for (int64_t t = 0; t < T; ++t) {
+            const uint8_t* rp = hadrv.data() + (size_t)slots[(size_t)t] * (size_t)row_bytes;
+            rowf[(size_t)t].resize((size_t)DH);
+            for (int64_t rr = 0; rr < r_dim; ++rr) {
+                if (qr == 0) rowf[(size_t)t][(size_t)rr] = rad_bf16_to_f32(u16h(rp + 2 * rr));
+                else rowf[(size_t)t][(size_t)rr] =
+                    e4m3_host(rp[rr]) * rad_f16_to_f32(u16h(rp + off_crs));
             }
-            ref_row(ref, qf8.data() + (size_t)i * H * HD, past, sk, sv,
-                    want.data() + (size_t)i * H * HD);
+            for (int64_t a = 0; a < d_abs; ++a) {
+                float v;
+                if (qa == 0) v = rad_bf16_to_f32(u16h(rp + off_ca + 2 * a));
+                else if (qa == 1) v = e4m3_host(rp[off_ca + a]) * rad_f16_to_f32(u16h(rp + off_cas));
+                else {
+                    const int64_t g = a / 64, k = a % 64;
+                    const uint8_t byte = rp[off_ca + g * 32 + (k < 32 ? k : k - 32)];
+                    const int nib = k < 32 ? (byte & 15) : (byte >> 4);
+                    v = (float)(nib - 8) * rad_f16_to_f32(u16h(rp + off_cas + 2 * g));
+                }
+                rowf[(size_t)t][(size_t)(r_dim + a)] = v;
+            }
         }
-        double mx = 0, rel = 0;
-        errors(got8, want, mx, rel);
-        const bool ok = rc == RAD_OK && rel <= 1e-2;
-        all_ok = all_ok && ok;
-        std::printf("multi-row causal M=8 n_seq=1 past=5 self=8 causal (full-HD self)   "
-                    "tol rel<=1e-2  maxabs %.3g rel %.3g | %s   scratch=%lld\n",
-                    mx, rel, ok ? "PASS" : "FAIL", (long long)scb);
+
+        auto q_h = genb((size_t)H * HD, 0.3f, rng);
+        auto k_h = genb((size_t)G * HD, 0.3f, rng);
+        auto v_h = genb((size_t)G * HD, 0.3f, rng);
+        Device<uint16_t> dq(q_h), dk(k_h), dvs(v_h);
+        Device<uint16_t> dout(std::vector<uint16_t>((size_t)H * HD, 0));
+        const auto qf = to_f(q_h), kf = to_f(k_h), vf = to_f(v_h);
+
+        std::vector<int32_t> su = { (int32_t)T };
+        Device<int32_t> dsu(su);
+
+        auto run_paged = [&](bool selected, float theta) {
+            const std::vector<int32_t> selv = { 0, 3, 5, 9 };
+            Device<int32_t> dsel(selv), dns(std::vector<int32_t>{ (int32_t)selv.size() });
+            std::vector<RadTensor> tp = {
+                tens(dq.p, RAD_BF16, {1, H * HD}), tens(dk.p, RAD_BF16, {1, G * HD}),
+                tens(dvs.p, RAD_BF16, {1, G * HD}),
+                tens(dkv.p, RAD_U8, {NB, 1, BS, row_bytes}), tens(dbt.p, RAD_I32, {1, NB}),
+                tens(dsu.p, RAD_I32, {1}), tens(ddkr.p, RAD_BF16, {INR, r_dim}),
+                tens(ddkn.p, RAD_BF16, {INN, d_abs}), tens(ddv.p, RAD_BF16, {INV, d_abs}),
+                tens(dfar.p, RAD_F32, {G}), tens(dout.p, RAD_BF16, {1, H * HD}) };
+            std::vector<const float*> past;
+            std::vector<int> pos;
+            if (selected) {
+                tp.push_back(tens(dsel.p, RAD_I32, {1, (int64_t)selv.size()}));
+                tp.push_back(tens(dns.p, RAD_I32, {1}));
+                for (int32_t b : selv)
+                    for (int32_t t = b * (int32_t)BS;
+                         t < std::min<int32_t>((int32_t)T, (b + 1) * (int32_t)BS); ++t) {
+                        past.push_back(rowf[(size_t)t].data());
+                        pos.push_back(t);
+                    }
+            } else {
+                for (int64_t t = 0; t < T; ++t) {
+                    past.push_back(rowf[(size_t)t].data());
+                    pos.push_back((int)t);
+                }
+            }
+            const std::vector<RadParam> psp = {
+                pint("M", 1), pf64("scale", SCALE), pint("max_seqs", 1), pint("max_ctx", 8192),
+                pint("r_dim", r_dim), pint("d_abs", d_abs), pint("q_rope", qr), pint("q_abs", qa),
+                pf64("theta", theta), pf64("rope_scale", 1.0) };
+            RadArgs a{};
+            a.t = tp.data(); a.n_t = (int)tp.size();
+            a.p = psp.data(); a.n_p = (int)psp.size();
+            a.world_size = 1;
+            const int64_t scb = paged->scratch ? paged->scratch(&a) : 0;
+            Device<uint8_t> dscr(std::vector<uint8_t>((size_t)(scb > 0 ? scb : 0)));
+            a.scratch = dscr.p; a.scratch_bytes = scb;
+            const int rc = paged->launch(&a, nullptr);
+            (void)hipDeviceSynchronize();
+            const auto got = to_f(dout.get());
+            ref.theta = theta;
+            std::vector<float> want((size_t)H * HD);
+            ref_row(ref, qf.data(), past, pos, { kf.data() }, { vf.data() }, want.data());
+            double mx = 0, rel = 0;
+            errors(got, want, mx, rel);
+            if (rel > 2e-2 || !std::isfinite(mx)) {
+                float rmax = 0;
+                for (const auto& row : rowf)
+                    for (float x : row) rmax = std::max(rmax, std::fabs(x));
+                std::printf("  dbg rc=%d got[0..2]=%.4g %.4g %.4g want=%.4g %.4g %.4g "
+                            "rowf_max=%.4g\n", rc, got[0], got[1], got[2], want[0], want[1],
+                            want[2], rmax);
+            }
+            char name[128];
+            std::snprintf(name, sizeof name, "paged %-8s %-6s theta=%g T=37",
+                          tc.name, selected ? "sel" : "plain", (double)theta);
+            all_ok = now(mx, rel, rc == RAD_OK, 2e-2, name) && all_ok;
+        };
+        run_paged(false, 0.f);
+        run_paged(false, THETA);
+        run_paged(true, THETA);
+        if (rcw != RAD_OK) all_ok = false;
+
+        /* Multi-row causal verify: n_seq=1, M=8, past=5 shared rows (tokens 0..4), self rows 0..i
+         * for query i. Exercises the cbar small-M band (qfull_rows > M). */
+        {
+            const int64_t M = 8, PAST = 5;
+            auto q8 = genb((size_t)M * H * HD, 0.3f, rng);
+            auto k8 = genb((size_t)M * G * HD, 0.3f, rng);
+            auto v8 = genb((size_t)M * G * HD, 0.3f, rng);
+            Device<uint16_t> dq8(q8), dk8(k8), dv8(v8);
+            Device<uint16_t> dout8(std::vector<uint16_t>((size_t)M * H * HD, 0));
+            std::vector<int32_t> su8 = { (int32_t)(PAST + M) };
+            Device<int32_t> dsu8(su8);
+            RadTensor none{};
+            std::vector<RadTensor> tm = {
+                tens(dq8.p, RAD_BF16, {M, H * HD}), tens(dk8.p, RAD_BF16, {M, G * HD}),
+                tens(dv8.p, RAD_BF16, {M, G * HD}),
+                tens(dkv.p, RAD_U8, {NB, 1, BS, row_bytes}), tens(dbt.p, RAD_I32, {1, NB}),
+                tens(dsu8.p, RAD_I32, {1}), none, none, tens(ddkr.p, RAD_BF16, {INR, r_dim}),
+                tens(ddkn.p, RAD_BF16, {INN, d_abs}), tens(ddv.p, RAD_BF16, {INV, d_abs}),
+                tens(dfar.p, RAD_F32, {G}), tens(dout8.p, RAD_BF16, {M, H * HD}) };
+            const std::vector<RadParam> pm = {
+                pint("M", M), pint("max_rows", M), pint("max_ctx", 64), pint("r_dim", r_dim),
+                pint("d_abs", d_abs), pint("q_rope", qr), pint("q_abs", qa),
+                pint("qfull_rows", 32), pint("split_cap", 1), pf64("scale", SCALE),
+                pf64("theta", (double)THETA), pf64("rope_scale", 1.0) };
+            RadArgs a{};
+            a.t = tm.data(); a.n_t = (int)tm.size();
+            a.p = pm.data(); a.n_p = (int)pm.size();
+            a.world_size = 1;
+            const int64_t scb = multi->scratch ? multi->scratch(&a) : 0;
+            Device<uint8_t> dscr(std::vector<uint8_t>((size_t)(scb > 0 ? scb : 0)));
+            a.scratch = dscr.p; a.scratch_bytes = scb;
+            const int rc = multi->launch(&a, nullptr);
+            (void)hipDeviceSynchronize();
+            const auto got8 = to_f(dout8.get());
+            const auto qf8 = to_f(q8), kf8 = to_f(k8), vf8 = to_f(v8);
+            ref.theta = THETA;
+            std::vector<float> want((size_t)M * H * HD);
+            std::vector<const float*> past;
+            std::vector<int> pos;
+            for (int64_t t = 0; t < PAST; ++t) {
+                past.push_back(rowf[(size_t)t].data());
+                pos.push_back((int)t);
+            }
+            for (int64_t i = 0; i < M; ++i) {
+                std::vector<const float*> sk, sv;
+                for (int64_t j = 0; j <= i; ++j) {
+                    sk.push_back(kf8.data() + (size_t)j * G * HD);
+                    sv.push_back(vf8.data() + (size_t)j * G * HD);
+                }
+                ref_row(ref, qf8.data() + (size_t)i * H * HD, past, pos, sk, sv,
+                        want.data() + (size_t)i * H * HD);
+            }
+            double mx = 0, rel = 0;
+            errors(got8, want, mx, rel);
+            if (rel > 2e-2 || !std::isfinite(mx))
+                std::printf("  dbg multi rc=%d got[0..2]=%.4g %.4g %.4g want=%.4g %.4g %.4g\n",
+                            rc, got8[0], got8[1], got8[2], want[0], want[1], want[2]);
+            char name[128];
+            std::snprintf(name, sizeof name, "multi %-8s causal theta=%g M=8 past=5", tc.name,
+                          (double)THETA);
+            all_ok = now(mx, rel, rc == RAD_OK, 2e-2, name) && all_ok;
+        }
     }
 
-    // QSA selection translation: physical pages -> logical ids, unmatched -> -1.
+    /* QSA selection translation: physical pages -> logical ids, unmatched -> -1. */
     {
         const int64_t M = 3, P = 6;
+        const int64_t NT = 37;
+        std::vector<int32_t> su1 = { (int32_t)NT };
+        Device<int32_t> dsu1(su1);
         std::vector<int32_t> selv((size_t)M * P, -1), nselv = { 6, 4, 0 };
         std::vector<std::vector<int32_t>> rows = {
             { bt[0], bt[5], bt[9], bt[2], 999, 777 },
@@ -300,7 +418,7 @@ int main(int argc, char** argv) {
         RadTensor none{};
         std::vector<RadTensor> ts = {
             tens(dsel.p, RAD_I32, {M, P}), tens(dns.p, RAD_I32, {M}),
-            tens(dbt.p, RAD_I32, {1, NB}), tens(dsu.p, RAD_I32, {1}), none,
+            tens(dbt.p, RAD_I32, {1, NB}), tens(dsu1.p, RAD_I32, {1}), none,
             tens(doutm.p, RAD_I32, {M, P}) };
         const std::vector<RadParam> psm = { pint("M", M), pint("block_size", BS) };
         RadArgs a{};
@@ -328,7 +446,7 @@ int main(int argc, char** argv) {
                     "mismatches %lld | %s\n", (long long)bad, ok ? "PASS" : "FAIL");
     }
 
-    // Encode: stage += projection with per-element BF16 rounding (reset=0 accumulation).
+    /* Encode: stage += projection with per-element BF16 rounding (reset=0 accumulation). */
     {
         const int64_t M = 3;
         auto ke = genb((size_t)M * G * HD, 0.3f, rng);

@@ -333,7 +333,7 @@ __global__ void split_multi_kernel(const uint16_t* q, const uint8_t* kv, const i
                                    const int32_t* sel, const int32_t* nsel, long long sel_pitch,
                                    const uint16_t* dkr0, const uint16_t* dkn0,
                                    const uint16_t* dv0, const float* far0, long long q_ld,
-                                   float scale, const float* qf) {
+                                   float scale, const float* qf, float theta, float rope_scale) {
     constexpr int D = RD + DA;
     constexpr int DPT = D / THR;          /* THR=512: 4/2; THR=256: 8/4 */
     constexpr int NW = THR / 32;          /* warps in the block */
@@ -386,6 +386,19 @@ __global__ void split_multi_kernel(const uint16_t* q, const uint8_t* kv, const i
     __shared__ float sc[NH][R];
     __shared__ float sfull[D];
     __shared__ float lut[256];
+    __shared__ float skr[R * DR];
+    __shared__ float srope[NH * R];
+    __shared__ float sqr[NH * DR];
+    __shared__ int spos[R];
+    __shared__ double somega[DR / 2];
+    const uint16_t* dkr_rot = dkr0 + (size_t)blockIdx.z * DR * RD;
+    const float fsh_rot = expf(fminf(fmaxf(far0[blockIdx.z], -1.5f), 1.5f)) * scale;
+    if (tid < DR / 2)
+        somega[tid] = (theta > 0.f) ? pow((double)theta, -2.0 * (double)tid / (double)DR) : 1.0;
+    for (int idx = tid; idx < NH * DR; idx += THR) {
+        const int hh = idx / DR, d = idx % DR;
+        sqr[hh * DR + d] = bf2f(q[(size_t)m * q_ld + (size_t)(hbase + hh) * HD + d]);
+    }
     if (tid < 256) lut[tid] = e4m3_to_f32((uint8_t)tid);
     float qreg[NH][DPT];
     if constexpr (QF) {
@@ -393,7 +406,7 @@ __global__ void split_multi_kernel(const uint16_t* q, const uint8_t* kv, const i
         for (int hh = 0; hh < NH; ++hh) {
             const float* qsrc = qf + ((size_t)m * H + (hbase + hh)) * D + d0;
             #pragma unroll
-            for (int i = 0; i < DPT; ++i) qreg[hh][i] = qsrc[i];
+            for (int i = 0; i < DPT; ++i) qreg[hh][i] = (d0 >= RD) ? qsrc[i] : 0.f;
         }
     } else {
         #pragma unroll
@@ -404,15 +417,7 @@ __global__ void split_multi_kernel(const uint16_t* q, const uint8_t* kv, const i
             const uint16_t* dkn = dkn0 + (size_t)gh * DN * DA;
             const uint16_t* qr = q + (size_t)m * q_ld + (size_t)(hbase + hh) * HD;
             const uint16_t* qn = qr + DR;
-            if (d0 < RD) {
-                #pragma unroll
-                for (int i = 0; i < DPT; ++i) {
-                    const int r = d0 + i;
-                    float s = 0.f;
-                    for (int d = 0; d < DR; ++d) s += bf2f(qr[d]) * bf2f(dkr[(size_t)d * RD + r]);
-                    qreg[hh][i] = s * fsh;
-                }
-            } else {
+            if (d0 >= RD) {
                 #pragma unroll
                 for (int i = 0; i < DPT; ++i) {
                     const int a = d0 - RD + i;
@@ -420,6 +425,9 @@ __global__ void split_multi_kernel(const uint16_t* q, const uint8_t* kv, const i
                     for (int d = 0; d < DN; ++d) s += bf2f(qn[d]) * bf2f(dkn[(size_t)d * DA + a]);
                     qreg[hh][i] = s * fsh;
                 }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < DPT; ++i) qreg[hh][i] = 0.f;
             }
         }
     }
@@ -451,6 +459,7 @@ __global__ void split_multi_kernel(const uint16_t* q, const uint8_t* kv, const i
         for (int r = 0; r < R; ++r) {
             valid[r] = false;
             rp[r] = nullptr;
+            spos[r] = 0;
             if (r < nr) {
                 const long long tt = t + r;
                 const int32_t ent = selrow ? selrow[(size_t)(tt / block_size)]
@@ -467,6 +476,7 @@ __global__ void split_multi_kernel(const uint16_t* q, const uint8_t* kv, const i
                 if (page >= 0 && page < kv_blocks) {
                     rp[r] = kv + (size_t)page * kv_block_stride + (size_t)j * kv_row_stride;
                     valid[r] = true;
+                    spos[r] = (int)((long long)ent * block_size + j);
                 }
             }
         }
@@ -483,6 +493,38 @@ __global__ void split_multi_kernel(const uint16_t* q, const uint8_t* kv, const i
                 for (int i = 0; i < DPT; ++i)
                     srow[r][d0 + i] = decode_dim<RD, DA, QR, QA>(rp[r], d0 + i, lut);
             }
+        }
+        __syncthreads();
+        if (tid < R * DR) {
+            const int kk = tid / DR, d = tid % DR;
+            float s = 0.f;
+            for (int rr = 0; rr < RD; ++rr)
+                s += srow[kk][rr] * bf2f(dkr_rot[(size_t)d * RD + rr]);
+            skr[kk * DR + d] = s;
+        }
+        __syncthreads();
+        if (tid < R * (DR / 2)) {
+            const int kk = tid / (DR / 2), i = tid % (DR / 2);
+            float y1 = skr[kk * DR + i], y2 = skr[kk * DR + i + DR / 2];
+            if (theta > 0.f) {
+                const double rs = (rope_scale != 0.f) ? (double)rope_scale : 1.0;
+                const double ang = fmod((double)spos[kk] / rs * somega[i],
+                                        6.283185307179586476925286766559);
+                float sn, cs;
+                sincosf((float)ang, &sn, &cs);
+                const float t1 = y1 * cs - y2 * sn;
+                const float t2 = y1 * sn + y2 * cs;
+                y1 = t1; y2 = t2;
+            }
+            skr[kk * DR + i] = y1;
+            skr[kk * DR + i + DR / 2] = y2;
+        }
+        __syncthreads();
+        if (tid < NH * R) {
+            const int hh = tid / R, kk = tid % R;
+            float s = 0.f;
+            for (int d = 0; d < DR; ++d) s += sqr[hh * DR + d] * skr[kk * DR + d];
+            srope[hh * R + kk] = s * fsh_rot;
         }
         __syncthreads();
         __half2 sh[R][DPT / 2];
@@ -511,7 +553,7 @@ __global__ void split_multi_kernel(const uint16_t* q, const uint8_t* kv, const i
             float v = 0.f;
             #pragma unroll
             for (int w = 0; w < NW; ++w) v += red[w][hh][r];
-            sc[hh][r] = (r < nr && valid[r]) ? v : -INFINITY;
+            sc[hh][r] = (r < nr && valid[r]) ? v + srope[hh * R + r] : -INFINITY;
         }
         __syncthreads();
         #pragma unroll
@@ -1510,7 +1552,9 @@ __global__ void wmma_cbar_kernel(const float* qfull, const uint8_t* kv, const in
                                  long long kv_row_stride, int splits, int d_splits, int n_seq,
                                  int uqlen,
                                  int past, int paged, const int32_t* sel, const int32_t* nsel,
-                                 long long sel_pitch, int use_dp4a) {
+                                 long long sel_pitch, int use_dp4a,
+                                 const uint16_t* q, const uint16_t* dkr0, const float* far0,
+                                 long long q_ld, float scale, float theta, float rope_scale) {
     constexpr int D = RD + DA;
     constexpr int DPT = D / 512;
     constexpr int CHUNK = (D <= 1024) ? D : 512;
@@ -1633,6 +1677,8 @@ __global__ void wmma_cbar_kernel(const float* qfull, const uint8_t* kv, const in
     __shared__ float lut[256];
     __shared__ const uint8_t* srp[16];
     __shared__ int svalid[16];
+    __shared__ int spos[16];
+    __shared__ float srope[8 * 16];
     __shared__ int sqp[NPG * 32], ssumq[NPG * 8];
     __shared__ float spsc[NPG * 8];
     if (tid < 256) lut[tid] = e4m3_to_f32((uint8_t)tid);
@@ -1658,6 +1704,11 @@ __global__ void wmma_cbar_kernel(const float* qfull, const uint8_t* kv, const in
     __syncthreads();
     const int d0 = tid * DPT;
     const bool has_abs = d0 >= RD && d0 >= d_lo && d0 < d_hi;
+    const uint16_t* qrow = q + (size_t)m * q_ld;
+    const uint16_t* dkr = dkr0 + (size_t)g * DR * RD;
+    const float fs = expf(fminf(fmaxf(far0[g], -1.5f), 1.5f)) * scale;
+    const double omega_d = (theta > 0.f)
+        ? pow((double)theta, -2.0 * (double)(tid & 31) / (double)DR) : 1.0;
     for (long long t0 = t_lo; t0 < t_hi; t0 += 16) {
         if (tid < 16) {
             const long long tt = t0 + tid;
@@ -1683,6 +1734,7 @@ __global__ void wmma_cbar_kernel(const float* qfull, const uint8_t* kv, const in
                 }
             }
             svalid[tid] = ok ? 1 : 0;
+            spos[tid] = ok ? (int)((long long)ent * block_size + j) : 0;
             srp[tid] = ok ? kv + (size_t)page * kv_block_stride + (size_t)j * kv_row_stride
                           : nullptr;
         }
@@ -1710,6 +1762,7 @@ __global__ void wmma_cbar_kernel(const float* qfull, const uint8_t* kv, const in
             }
             __syncthreads();
             for (int c = warp; c < CHUNK / 16; c += NW) {
+                if (win == 0 && c * 16 < RD) continue;   /* rope K is reconstructed below */
                 const int row = lane & 15;
                 const v16i16 ai = (row < 8)
                     ? wmma_load16(sq + (size_t)row * SQP + dim_base + c * 16)
@@ -1718,6 +1771,41 @@ __global__ void wmma_cbar_kernel(const float* qfull, const uint8_t* kv, const in
                 cacc = wmma_f16(ai, bi, cacc);
             }
             __syncthreads();
+            if (win == 0) {
+                /* Pre-RoPE C_rope holds the latent: reconstruct k_pre = D_k_rope C_rope (64 dims
+                 * per group), rotate by the history position, and score it with the query's own
+                 * rotated rope half. The pair (i, i+32) is owned by lane i of the key's warp, so
+                 * the 64-dim score reduces across the warp without round-tripping through the
+                 * fp16 score tile (which would overflow on large C). C_abs keeps the absorbed
+                 * WMMA score above. */
+                const int key = tid >> 5, i = tid & 31;
+                float k1 = 0.f, k2 = 0.f;
+                for (int r = 0; r < RD; ++r) {
+                    const float cv = f16_to_f32(wt.sb[(size_t)key * SBP + r]);
+                    k1 += cv * bf2f(dkr[(size_t)i * RD + r]);
+                    k2 += cv * bf2f(dkr[(size_t)(i + 32) * RD + r]);
+                }
+                float y1 = k1, y2 = k2;
+                if (theta > 0.f) {
+                    const double pos = (double)spos[key];
+                    const double rs = (rope_scale != 0.f) ? (double)rope_scale : 1.0;
+                    const double ang = fmod(pos / rs * omega_d, 6.283185307179586476925286766559);
+                    float sn, cs;
+                    sincosf((float)ang, &sn, &cs);
+                    y1 = k1 * cs - k2 * sn;
+                    y2 = k1 * sn + k2 * cs;
+                }
+                #pragma unroll
+                for (int hh = 0; hh < 8; ++hh) {
+                    const uint16_t* qrh = qrow + (size_t)(hbase + hh) * HD;
+                    float s = bf2f(qrh[i]) * y1 + bf2f(qrh[i + 32]) * y2;
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1)
+                        s += __shfl_down_sync(0xffffffffffffffffull, s, off);
+                    if (lane == 0) srope[hh * 16 + key] = s * fs;
+                }
+                __syncthreads();
+            }
         }
         {
             const int key = lane & 15, half = lane >> 4;
@@ -1742,7 +1830,7 @@ __global__ void wmma_cbar_kernel(const float* qfull, const uint8_t* kv, const in
                 else
                     s += wt.spf[(size_t)w * 128 + head * 16 + key];
             }
-            sc[head * 16 + key] = svalid[key] ? s : -INFINITY;
+            sc[head * 16 + key] = svalid[key] ? s + srope[head * 16 + key] : -INFINITY;
         }
         __syncthreads();
         if (tid < 8) {
@@ -3289,6 +3377,8 @@ int launch_multi(const SolokvAttnMultiCall& c, hipStream_t s) {
             SolokvWmmaCbarCall wc{};
             wc.qfull = qf; wc.kv = c.kv; wc.bt = c.block_table; wc.seqused = c.seqused;
             wc.cu = c.cu_seqlens; wc.part = cbpart;
+            wc.q = c.q; wc.d_k_rope = c.d_k_rope; wc.far = c.far;
+            wc.q_ld = c.q_ld; wc.scale = c.scale; wc.theta = c.theta; wc.rope_scale = c.rope_scale;
             wc.max_blocks = c.max_blocks; wc.block_size = c.block_size;
             wc.kv_blocks = c.kv_blocks; wc.kv_block_stride = c.kv_block_stride;
             wc.kv_row_stride = c.kv_row_stride; wc.splits = splits;
@@ -3305,7 +3395,8 @@ int launch_multi(const SolokvAttnMultiCall& c, hipStream_t s) {
                     (long long)c.max_blocks, (long long)c.block_size, (long long)c.kv_blocks,
                     (long long)c.kv_block_stride, (long long)c.kv_row_stride, splits,
                     (int)c.n_seq, (int)c.uniform_qlen, c.sel, c.nsel, (long long)c.sel_pitch,
-                    c.d_k_rope, c.d_k_nope, c.d_v, c.far, (long long)c.q_ld, c.scale, qf);
+                    c.d_k_rope, c.d_k_nope, c.d_v, c.far, (long long)c.q_ld, c.scale, qf,
+                    c.theta, c.rope_scale);
         }
         if (use_wmma)
             fresh_wmma_kernel<<<(unsigned)c.M, FTHR, 0, s>>>(
@@ -3373,7 +3464,7 @@ int launch_multi(const SolokvAttnMultiCall& c, hipStream_t s) {
                     (long long)c.kv_block_stride, (long long)c.kv_row_stride, 1,
                     (int)c.n_seq, (int)c.uniform_qlen, c.sel, c.nsel,
                     (long long)c.sel_pitch, c.d_k_rope, c.d_k_nope, c.d_v, c.far,
-                    (long long)c.q_ld, c.scale, nullptr);
+                    (long long)c.q_ld, c.scale, nullptr, c.theta, c.rope_scale);
         }
         if (use_wmma)
             fresh_wmma_kernel<<<(unsigned)c.M, FTHR, 0, s>>>(
@@ -3563,7 +3654,8 @@ int launch_wmma_cbar(const SolokvWmmaCbarCall& c, hipStream_t s) {
             c.qfull, c.kv, c.bt, c.seqused, c.cu, c.part, (long long)c.max_blocks,
             (long long)c.block_size, (long long)c.kv_blocks, (long long)c.kv_block_stride,
             (long long)c.kv_row_stride, c.splits, ds, c.n_seq, c.uqlen, c.past, c.paged, c.sel,
-            c.nsel, (long long)c.sel_pitch, use_dp4a);
+            c.nsel, (long long)c.sel_pitch, use_dp4a, c.q, c.d_k_rope, c.far,
+            (long long)c.q_ld, c.scale, c.theta, c.rope_scale);
     return RAD_OK;
 }
 }  // namespace

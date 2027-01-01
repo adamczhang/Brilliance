@@ -77,6 +77,10 @@ int solokvk_attn_paged_args(const RadArgs* a, SolokvAttnPagedCall* out) {
     }
     const double scale = rad_args_getf_or(a, "scale", 0.0625);
     if (!std::isfinite(scale) || scale <= 0.0) return RAD_E_INVAL;
+    const double theta_v = rad_args_getf_or(a, "theta", 0.0);
+    const double rscale_v = rad_args_getf_or(a, "rope_scale", 1.0);
+    if (!std::isfinite(theta_v) || theta_v < 0.0 || !std::isfinite(rscale_v))
+        return RAD_E_INVAL;
     SolokvAttnPagedCall c{};
     c.q = (const uint16_t*)q->data; c.k = (const uint16_t*)k->data;
     c.v = (const uint16_t*)v->data; c.kv = (const uint8_t*)kv->data;
@@ -104,6 +108,8 @@ int solokvk_attn_paged_args(const RadArgs* a, SolokvAttnPagedCall* out) {
         c.scratch_bytes < solokvk_paged_scratch_bytes(M, c.splits, d_abs, r_dim + d_abs))
         return RAD_E_SCRATCH;
     c.scale = (float)scale;
+    c.theta = (float)theta_v;
+    c.rope_scale = (float)rscale_v;
     *out = c;
     return RAD_OK;
 }

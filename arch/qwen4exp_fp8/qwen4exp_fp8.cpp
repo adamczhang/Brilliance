@@ -2051,7 +2051,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                     RAD_INT("q_rope", S.q_rope),
                                                     RAD_INT("q_abs", S.q_abs),
                                                     RAD_INT("past", 1),
-                                                    RAD_F64("scale", 1.0 / std::sqrt((double)g.head_dim))),
+                                                    RAD_F64("scale", 1.0 / std::sqrt((double)g.head_dim)),
+                                                    RAD_F64("theta", (double)g.theta),
+                                                    RAD_F64("rope_scale", (double)g.rope_scale)),
                                          RAD_NOWEIGHTS),
                                {A.w.q, A.w.k, A.w.v, S.sel_map, A.qsa_nsel}, {A.w.attn.x});
                 S.op_multi = rw(b, RAD_OP(b, "solokv_attn_multi",

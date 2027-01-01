@@ -470,7 +470,9 @@ __global__ void split_kernel_bf16(const float* qfull, const uint8_t* kv, const i
                                   long long block_size, long long kv_blocks,
                                   long long kv_block_stride, long long kv_row_stride, int splits,
                                   int past, const int32_t* sel, const int32_t* nsel,
-                                  long long sel_pitch) {
+                                  long long sel_pitch, const uint16_t* q,
+                                  const uint16_t* dkr0, const float* far0, long long q_ld,
+                                  float scale, float theta, float rope_scale) {
     static_assert(RD + DA == 2048, "the BF16 tier row is 2048 bf16");
     constexpr int D = RD + DA;
     constexpr int DPT = D / 512;
@@ -517,12 +519,25 @@ __global__ void split_kernel_bf16(const float* qfull, const uint8_t* kv, const i
     __shared__ float srow[R][D];
     __shared__ float red[16][NH][R];
     __shared__ float sc[NH][R];
+    __shared__ float skr[R * DR];
+    __shared__ float srope[NH * R];
+    __shared__ float sqr[NH * DR];
+    __shared__ int spos[R];
+    __shared__ double somega[DR / 2];
+    const uint16_t* dkr = dkr0 + (size_t)g * DR * RD;
+    const float fsh = expf(fminf(fmaxf(far0[g], -1.5f), 1.5f)) * scale;
+    if (tid < DR / 2)
+        somega[tid] = (theta > 0.f) ? pow((double)theta, -2.0 * (double)tid / (double)DR) : 1.0;
+    for (int idx = tid; idx < NH * DR; idx += 512) {
+        const int hh = idx / DR, d = idx % DR;
+        sqr[hh * DR + d] = bf2f(q[(size_t)m * q_ld + (size_t)(hbase + hh) * HD + d]);
+    }
     float qreg[NH][DPT];
     #pragma unroll
     for (int hh = 0; hh < NH; ++hh) {
         const float* qs = qfull + ((size_t)m * H + (hbase + hh)) * D + d0;
         #pragma unroll
-        for (int i = 0; i < DPT; ++i) qreg[hh][i] = qs[i];
+        for (int i = 0; i < DPT; ++i) qreg[hh][i] = (d0 >= RD) ? qs[i] : 0.f;
     }
     float cbar[NH][DPT];
     #pragma unroll
@@ -542,6 +557,7 @@ __global__ void split_kernel_bf16(const float* qfull, const uint8_t* kv, const i
         for (int r = 0; r < R; ++r) {
             valid[r] = false;
             rp[r] = nullptr;
+            spos[r] = 0;
             if (r < nr) {
                 const long long tt = t + r;
                 const int32_t ent = selrow ? selrow[(size_t)(tt / block_size)]
@@ -551,6 +567,7 @@ __global__ void split_kernel_bf16(const float* qfull, const uint8_t* kv, const i
                     rp[r] = kv + (size_t)page * kv_block_stride +
                             (size_t)(tt % block_size) * kv_row_stride;
                     valid[r] = true;
+                    spos[r] = (int)((long long)ent * block_size + tt % block_size);
                 }
             }
         }
@@ -562,6 +579,40 @@ __global__ void split_kernel_bf16(const float* qfull, const uint8_t* kv, const i
             srow[r][d0 + 1] = bf2f((uint16_t)(w.x >> 16));
             srow[r][d0 + 2] = bf2f((uint16_t)(w.y & 0xffffu));
             srow[r][d0 + 3] = bf2f((uint16_t)(w.y >> 16));
+        }
+        __syncthreads();
+        /* Rope part: reconstruct k_pre = D_k_rope C_rope for the 4 keys, rotate by the history
+         * position, then score with the query's rotated rope half. */
+        if (tid < R * DR) {
+            const int kk = tid / DR, d = tid % DR;
+            float s = 0.f;
+            for (int rr = 0; rr < RD; ++rr)
+                s += srow[kk][rr] * bf2f(dkr[(size_t)d * RD + rr]);
+            skr[kk * DR + d] = s;
+        }
+        __syncthreads();
+        if (tid < R * (DR / 2)) {
+            const int kk = tid / (DR / 2), i = tid % (DR / 2);
+            float y1 = skr[kk * DR + i], y2 = skr[kk * DR + i + DR / 2];
+            if (theta > 0.f) {
+                const double rs = (rope_scale != 0.f) ? (double)rope_scale : 1.0;
+                const double ang = fmod((double)spos[kk] / rs * somega[i],
+                                        6.283185307179586476925286766559);
+                float sn, cs;
+                sincosf((float)ang, &sn, &cs);
+                const float t1 = y1 * cs - y2 * sn;
+                const float t2 = y1 * sn + y2 * cs;
+                y1 = t1; y2 = t2;
+            }
+            skr[kk * DR + i] = y1;
+            skr[kk * DR + i + DR / 2] = y2;
+        }
+        __syncthreads();
+        if (tid < NH * R) {
+            const int hh = tid / R, kk = tid % R;
+            float s = 0.f;
+            for (int d = 0; d < DR; ++d) s += sqr[hh * DR + d] * skr[kk * DR + d];
+            srope[hh * R + kk] = s * fsh;
         }
         __syncthreads();
         #pragma unroll
@@ -583,7 +634,7 @@ __global__ void split_kernel_bf16(const float* qfull, const uint8_t* kv, const i
             float v = 0.f;
             #pragma unroll
             for (int w = 0; w < 16; ++w) v += red[w][hh][r];
-            sc[hh][r] = (r < nr && valid[r]) ? v : -INFINITY;
+            sc[hh][r] = (r < nr && valid[r]) ? v + srope[hh * R + r] : -INFINITY;
         }
         __syncthreads();
         #pragma unroll
@@ -821,6 +872,8 @@ int launch_paged(const SolokvAttnPagedCall& c, hipStream_t s) {
         SolokvWmmaCbarCall wc{};
         wc.qfull = qfull; wc.kv = c.kv; wc.bt = c.block_table; wc.seqused = c.seqused;
         wc.cu = nullptr; wc.part = part;
+        wc.q = c.q; wc.d_k_rope = c.d_k_rope; wc.far = c.far;
+        wc.q_ld = c.q_ld; wc.scale = c.scale; wc.theta = c.theta; wc.rope_scale = c.rope_scale;
         wc.max_blocks = c.max_blocks; wc.block_size = c.block_size;
         wc.kv_blocks = c.kv_blocks; wc.kv_block_stride = c.kv_block_stride;
         wc.kv_row_stride = c.kv_row_stride; wc.splits = splits;
@@ -834,7 +887,8 @@ int launch_paged(const SolokvAttnPagedCall& c, hipStream_t s) {
         split_kernel_bf16<RD, DA><<<dim3((unsigned)splits, (unsigned)c.M, G), 512, 0, s>>>(
             qfull, c.kv, c.block_table, c.seqused, part, (long long)c.max_blocks,
             (long long)c.block_size, (long long)c.kv_blocks, (long long)c.kv_block_stride,
-            (long long)c.kv_row_stride, splits, c.past, c.sel, c.nsel, (long long)c.sel_pitch);
+            (long long)c.kv_row_stride, splits, c.past, c.sel, c.nsel, (long long)c.sel_pitch,
+            c.q, c.d_k_rope, c.far, (long long)c.q_ld, c.scale, c.theta, c.rope_scale);
     } else {
         split_kernel<RD, DA, QR, QA><<<dim3((unsigned)splits, (unsigned)c.M, G), 512, 0, s>>>(
             qfull, c.kv, c.block_table, c.seqused, part, (long long)c.max_blocks,

@@ -84,6 +84,7 @@ struct SolokvAttnPagedCall {
     int64_t scratch_bytes;
     int     splits;
     float scale;
+    float theta, rope_scale;
     int64_t r_dim, d_abs;
     int     q_rope, q_abs;
 };
@@ -213,6 +214,9 @@ extern "C" int solokvk_dev_attn_prefill(const RadArgs* a, RadStream stream);
  * RADIANCE_SOLOKV_WMMA_DECODE=1 in the launchers. */
 struct SolokvWmmaCbarCall {
     const float* qfull;
+    const uint16_t* q;
+    const uint16_t* d_k_rope;
+    const float* far;
     const uint8_t* kv;
     const int32_t* bt;
     const int32_t* seqused;
@@ -226,6 +230,8 @@ struct SolokvWmmaCbarCall {
     int64_t r_dim, d_abs;
     int q_rope, q_abs;
     int M;
+    int64_t q_ld;
+    float scale, theta, rope_scale;
 };
 int solokvk_wmma_cbar_launch(const SolokvWmmaCbarCall* c, void* stream);
 
