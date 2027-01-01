@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -397,6 +398,86 @@ int main(int argc, char** argv) {
             std::snprintf(name, sizeof name, "multi %-8s causal theta=%g M=8 past=5", tc.name,
                           (double)THETA);
             all_ok = now(mx, rel, rc == RAD_OK, 2e-2, name) && all_ok;
+        }
+
+        if (std::strcmp(tc.name, "int4") == 0) {
+            auto setenvv = [](const char* n, const char* v) {
+#ifdef _WIN32
+                _putenv_s(n, v);
+#else
+                setenv(n, v, 1);
+#endif
+            };
+            /* Focused coverage of the remaining decode bands on the quantized tier:
+             * the M > qfull_rows WMMA and scalar absorbed paths, the opt-in merge-groups variant,
+             * the scalar cbar band, and the paged kernel with WMMA decode disabled. */
+            auto run_multi_case = [&](int64_t M, const char* label, const char* en, const char* ev) {
+                const int64_t PAST = 5;
+                auto qm = genb((size_t)M * H * HD, 0.3f, rng);
+                auto km = genb((size_t)M * G * HD, 0.3f, rng);
+                auto vm = genb((size_t)M * G * HD, 0.3f, rng);
+                Device<uint16_t> dqm(qm), dkm(km), dvm(vm);
+                Device<uint16_t> doutm(std::vector<uint16_t>((size_t)M * H * HD, 0));
+                std::vector<int32_t> sum = { (int32_t)(PAST + M) };
+                Device<int32_t> dsum(sum);
+                RadTensor none{};
+                std::vector<RadTensor> tm = {
+                    tens(dqm.p, RAD_BF16, {M, H * HD}), tens(dkm.p, RAD_BF16, {M, G * HD}),
+                    tens(dvm.p, RAD_BF16, {M, G * HD}),
+                    tens(dkv.p, RAD_U8, {NB, 1, BS, row_bytes}), tens(dbt.p, RAD_I32, {1, NB}),
+                    tens(dsum.p, RAD_I32, {1}), none, none,
+                    tens(ddkr.p, RAD_BF16, {INR, r_dim}), tens(ddkn.p, RAD_BF16, {INN, d_abs}),
+                    tens(ddv.p, RAD_BF16, {INV, d_abs}), tens(dfar.p, RAD_F32, {G}),
+                    tens(doutm.p, RAD_BF16, {M, H * HD}) };
+                const std::vector<RadParam> pm = {
+                    pint("M", M), pint("max_rows", M), pint("max_ctx", 64),
+                    pint("r_dim", r_dim), pint("d_abs", d_abs), pint("q_rope", qr),
+                    pint("q_abs", qa), pint("qfull_rows", 32), pint("split_cap", 1),
+                    pf64("scale", SCALE), pf64("theta", (double)THETA), pf64("rope_scale", 1.0) };
+                RadArgs a{};
+                a.t = tm.data(); a.n_t = (int)tm.size();
+                a.p = pm.data(); a.n_p = (int)pm.size();
+                a.world_size = 1;
+                const int64_t scb = multi->scratch ? multi->scratch(&a) : 0;
+                Device<uint8_t> dscr(std::vector<uint8_t>((size_t)(scb > 0 ? scb : 0)));
+                a.scratch = dscr.p; a.scratch_bytes = scb;
+                if (en) setenvv(en, ev);
+                const int rc = multi->launch(&a, nullptr);
+                (void)hipDeviceSynchronize();
+                if (en) setenvv(en, "");
+                const auto gotm = to_f(doutm.get());
+                const auto qfm = to_f(qm), kfm = to_f(km), vfm = to_f(vm);
+                ref.theta = THETA;
+                std::vector<float> want((size_t)M * H * HD);
+                std::vector<const float*> past;
+                std::vector<int> pos;
+                for (int64_t t = 0; t < PAST; ++t) {
+                    past.push_back(rowf[(size_t)t].data());
+                    pos.push_back((int)t);
+                }
+                for (int64_t i = 0; i < M; ++i) {
+                    std::vector<const float*> sk, sv;
+                    for (int64_t j = 0; j <= i; ++j) {
+                        sk.push_back(kfm.data() + (size_t)j * G * HD);
+                        sv.push_back(vfm.data() + (size_t)j * G * HD);
+                    }
+                    ref_row(ref, qfm.data() + (size_t)i * H * HD, past, pos, sk, sv,
+                            want.data() + (size_t)i * H * HD);
+                }
+                double mx = 0, rel = 0;
+                errors(gotm, want, mx, rel);
+                char name[128];
+                std::snprintf(name, sizeof name, "multi %-8s %-15s theta=%g M=%lld",
+                              tc.name, label, (double)THETA, (long long)M);
+                all_ok = now(mx, rel, rc == RAD_OK, 2e-2, name) && all_ok;
+            };
+            run_multi_case(40, "wmma", nullptr, nullptr);
+            run_multi_case(40, "scalar", "RADIANCE_SOLOKV_WMMA", "0");
+            run_multi_case(40, "merge-groups", "RADIANCE_SOLOKV_ABSORBED_MERGE_GROUPS", "1");
+            run_multi_case(8, "cbar-scalar", "RADIANCE_SOLOKV_WMMA_DECODE", "0");
+            setenvv("RADIANCE_SOLOKV_WMMA_DECODE", "0");
+            run_paged(false, THETA);
+            setenvv("RADIANCE_SOLOKV_WMMA_DECODE", "");
         }
     }
 

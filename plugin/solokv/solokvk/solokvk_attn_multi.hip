@@ -646,7 +646,7 @@ __global__ void wmma_multi_kernel(const uint16_t* q, const uint8_t* kv, const in
                                   const int32_t* sel, const int32_t* nsel, long long sel_pitch,
                                   const uint16_t* dkr0, const uint16_t* dkn0,
                                   const uint16_t* dv0, const float* far0, long long q_ld,
-                                  float scale) {
+                                  float scale, float theta, float rope_scale) {
     constexpr int D = RD + DA;
     constexpr int DPT = D / 512;
     constexpr int CHUNK = (D <= 1024) ? D : 512;
@@ -712,6 +712,12 @@ __global__ void wmma_multi_kernel(const uint16_t* q, const uint8_t* kv, const in
     __shared__ float lut[256];
     __shared__ const uint8_t* srp[16];
     __shared__ int svalid[16];
+    __shared__ int spos[16];
+    __shared__ float srope[8 * 16];
+    const uint16_t* dkr_rot = dkr0 + (size_t)g * DR * RD;
+    const float fsh_rot = expf(fminf(fmaxf(far0[g], -1.5f), 1.5f)) * scale;
+    const double omega_d = (theta > 0.f)
+        ? pow((double)theta, -2.0 * (double)(tid & 31) / (double)DR) : 1.0;
     if (tid < 256) lut[tid] = e4m3_to_f32((uint8_t)tid);
     if (tid < 8) { sml[tid] = -INFINITY; sll[tid] = 0.f; }
     /* Absorbed query plane, rounded to f16 once per (row, head, dim). */
@@ -782,6 +788,7 @@ __global__ void wmma_multi_kernel(const uint16_t* q, const uint8_t* kv, const in
                 }
             }
             svalid[tid] = ok ? 1 : 0;
+            spos[tid] = ok ? (int)((long long)ent * block_size + j) : 0;
             srp[tid] = ok ? kv + (size_t)page * kv_block_stride + (size_t)j * kv_row_stride
                           : nullptr;
         }
@@ -809,6 +816,7 @@ __global__ void wmma_multi_kernel(const uint16_t* q, const uint8_t* kv, const in
             }
             __syncthreads();
             for (int c = warp; c < CHUNK / 16; c += NW) {
+                if (win == 0 && c * 16 < RD) continue;   /* rope K is reconstructed below */
                 const int row = lane & 15;
                 v16i16 ai = (row < 8) ? wmma_load16(sq + (size_t)row * SQP + dim_base + c * 16)
                                       : wmma_zero16();
@@ -816,6 +824,36 @@ __global__ void wmma_multi_kernel(const uint16_t* q, const uint8_t* kv, const in
                 cacc = wmma_f16(ai, bi, cacc);
             }
             __syncthreads();
+            if (win == 0) {
+                const int key = tid >> 5, i = tid & 31;
+                float k1 = 0.f, k2 = 0.f;
+                for (int r = 0; r < RD; ++r) {
+                    const float cv = f16_to_f32(wt.sb[(size_t)key * SBP + r]);
+                    k1 += cv * bf2f(dkr_rot[(size_t)i * RD + r]);
+                    k2 += cv * bf2f(dkr_rot[(size_t)(i + 32) * RD + r]);
+                }
+                float y1 = k1, y2 = k2;
+                if (theta > 0.f) {
+                    const double pos = (double)spos[key];
+                    const double rs = (rope_scale != 0.f) ? (double)rope_scale : 1.0;
+                    const double ang = fmod(pos / rs * omega_d, 6.283185307179586476925286766559);
+                    float sn, cs;
+                    sincosf((float)ang, &sn, &cs);
+                    y1 = k1 * cs - k2 * sn;
+                    y2 = k1 * sn + k2 * cs;
+                }
+                const uint16_t* qrow = q + (size_t)m * q_ld;
+                #pragma unroll
+                for (int hh = 0; hh < 8; ++hh) {
+                    const uint16_t* qrh = qrow + (size_t)(hbase + hh) * HD;
+                    float s = bf2f(qrh[i]) * y1 + bf2f(qrh[i + 32]) * y2;
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1)
+                        s += __shfl_down_sync(0xffffffffffffffffull, s, off);
+                    if (lane == 0) srope[hh * 16 + key] = s * fsh_rot;
+                }
+                __syncthreads();
+            }
         }
         {
             const int key = lane & 15, half = lane >> 4;
@@ -829,7 +867,7 @@ __global__ void wmma_multi_kernel(const uint16_t* q, const uint8_t* kv, const in
             float s = 0.f;
             #pragma unroll
             for (int w = 0; w < NW; ++w) s += spart[(size_t)w * 128 + head * 16 + key];
-            sc[head * 16 + key] = svalid[key] ? s : -INFINITY;
+            sc[head * 16 + key] = svalid[key] ? s + srope[head * 16 + key] : -INFINITY;
         }
         __syncthreads();
         if (tid < 8) {
@@ -964,7 +1002,8 @@ __global__ void wmma_multi_merge_kernel(const uint16_t* q, const uint8_t* kv, co
                                         const int32_t* sel, const int32_t* nsel,
                                         long long sel_pitch, const uint16_t* dkr0,
                                         const uint16_t* dkn0, const uint16_t* dv0,
-                                        const float* far0, long long q_ld, float scale) {
+                                        const float* far0, long long q_ld, float scale,
+                                        float theta, float rope_scale) {
     constexpr int D = RD + DA;
     constexpr int THR = 1024, NW = 32, DPT = D / THR;
     constexpr int CHUNK = 512, Q4 = CHUNK / 4, KSTEP = THR / Q4;
@@ -1021,6 +1060,10 @@ __global__ void wmma_multi_merge_kernel(const uint16_t* q, const uint8_t* kv, co
     __shared__ float lut[256];
     __shared__ const uint8_t* srp[16];
     __shared__ int svalid[16];
+    __shared__ int spos[16];
+    __shared__ float srope[16 * 16];
+    const double omega_d = (theta > 0.f)
+        ? pow((double)theta, -2.0 * (double)(tid & 31) / (double)DR) : 1.0;
     if (tid < 256) lut[tid] = e4m3_to_f32((uint8_t)tid);
     if (tid < 16) { sml[tid] = -INFINITY; sll[tid] = 0.f; }
     for (int idx = tid; idx < H * HD; idx += THR) sqin[idx] = q[(size_t)m * q_ld + idx];
@@ -1096,6 +1139,7 @@ __global__ void wmma_multi_merge_kernel(const uint16_t* q, const uint8_t* kv, co
                 }
             }
             svalid[tid] = ok ? 1 : 0;
+            spos[tid] = ok ? (int)((long long)ent * block_size + j) : 0;
             srp[tid] = ok ? kv + (size_t)page * kv_block_stride + (size_t)j * kv_row_stride
                           : nullptr;
         }
@@ -1121,7 +1165,7 @@ __global__ void wmma_multi_merge_kernel(const uint16_t* q, const uint8_t* kv, co
                 }
             }
             __syncthreads();
-            {
+            if (!(win == 0 && warp * 16 < RD)) {
                 v16i16 ai;
                 #pragma unroll
                 for (int e = 0; e < 16; ++e) {
@@ -1134,6 +1178,45 @@ __global__ void wmma_multi_merge_kernel(const uint16_t* q, const uint8_t* kv, co
                 cacc = wmma_f16(ai, bi, cacc);
             }
             __syncthreads();
+            if (win == 0) {
+                if (warp < 16) {
+                    const int key = warp, i = lane;
+                    const uint16_t* qrow = q + (size_t)m * q_ld;
+                    #pragma unroll
+                    for (int gp = 0; gp < 2; ++gp) {
+                        const uint16_t* dkr = dkr0 + (size_t)gp * DR * RD;
+                        const float fsh = expf(fminf(fmaxf(far0[gp], -1.5f), 1.5f)) * scale;
+                        float k1 = 0.f, k2 = 0.f;
+                        for (int r = 0; r < RD; ++r) {
+                            const float cv = f16_to_f32(wt.sb[(size_t)key * SBP + r]);
+                            k1 += cv * bf2f(dkr[(size_t)i * RD + r]);
+                            k2 += cv * bf2f(dkr[(size_t)(i + 32) * RD + r]);
+                        }
+                        float y1 = k1, y2 = k2;
+                        if (theta > 0.f) {
+                            const double pos = (double)spos[key];
+                            const double rs = (rope_scale != 0.f) ? (double)rope_scale : 1.0;
+                            const double ang = fmod(pos / rs * omega_d,
+                                                    6.283185307179586476925286766559);
+                            float sn, cs;
+                            sincosf((float)ang, &sn, &cs);
+                            y1 = k1 * cs - k2 * sn;
+                            y2 = k1 * sn + k2 * cs;
+                        }
+                        #pragma unroll
+                        for (int hh = 0; hh < 8; ++hh) {
+                            const int head = gp * 8 + hh;
+                            const uint16_t* qrh = qrow + (size_t)head * HD;
+                            float s = bf2f(qrh[i]) * y1 + bf2f(qrh[i + 32]) * y2;
+                            #pragma unroll
+                            for (int off = 16; off > 0; off >>= 1)
+                                s += __shfl_down_sync(0xffffffffffffffffull, s, off);
+                            if (lane == 0) srope[head * 16 + key] = s * fsh;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
         }
         {
             const int key = lane & 15, half = lane >> 4;
@@ -1147,7 +1230,7 @@ __global__ void wmma_multi_merge_kernel(const uint16_t* q, const uint8_t* kv, co
             float s = 0.f;
             #pragma unroll
             for (int w = 0; w < NW; ++w) s += spart[(size_t)w * 256 + head * 16 + key];
-            sc[head * 16 + key] = svalid[key] ? s : -INFINITY;
+            sc[head * 16 + key] = svalid[key] ? s + srope[head * 16 + key] : -INFINITY;
         }
         __syncthreads();
         if (tid < 16) {
@@ -3448,14 +3531,15 @@ int launch_multi(const SolokvAttnMultiCall& c, hipStream_t s) {
                     (long long)c.kv_blocks, (long long)c.kv_block_stride,
                     (long long)c.kv_row_stride, (int)c.n_seq, (int)c.uniform_qlen,
                     c.sel, c.nsel, (long long)c.sel_pitch, c.d_k_rope, c.d_k_nope,
-                    c.d_v, c.far, (long long)c.q_ld, c.scale);
+                    c.d_v, c.far, (long long)c.q_ld, c.scale, c.theta, c.rope_scale);
         } else if (use_wmma) {
             wmma_multi_kernel<RD, DA, QR, QA><<<dim3((unsigned)c.M, G), 512, 0, s>>>(
                 c.q, c.kv, c.block_table, c.seqused, c.cu_seqlens, hdpart,
                 (long long)c.max_blocks, (long long)c.block_size, (long long)c.kv_blocks,
                 (long long)c.kv_block_stride, (long long)c.kv_row_stride,
                 (int)c.n_seq, (int)c.uniform_qlen, c.sel, c.nsel, (long long)c.sel_pitch,
-                c.d_k_rope, c.d_k_nope, c.d_v, c.far, (long long)c.q_ld, c.scale);
+                c.d_k_rope, c.d_k_nope, c.d_v, c.far, (long long)c.q_ld, c.scale,
+                c.theta, c.rope_scale);
         } else {
             split_multi_kernel<RD, DA, QR, QA, 8, 512, false, false>
                 <<<dim3(1u, (unsigned)c.M, G), 512, 0, s>>>(
