@@ -7,6 +7,10 @@ bool rows_of(const RadTensor* t, int64_t rows, int64_t cols) {
     return t && t->data && t->dtype == RAD_BF16 && t->rank == 2 && t->shape[0] == rows &&
            t->shape[1] == cols && t->stride[0] == cols && t->stride[1] == 1;
 }
+bool rows_f32(const RadTensor* t, int64_t rows, int64_t cols) {
+    return t && t->data && t->dtype == RAD_F32 && t->rank == 2 && t->shape[0] == rows &&
+           t->shape[1] == cols && t->stride[0] == cols && t->stride[1] == 1;
+}
 }  // namespace
 
 int solokvk_write_paged_args(const RadArgs* a, SolokvWritePagedCall* out) {
@@ -21,7 +25,7 @@ int solokvk_write_paged_args(const RadArgs* a, SolokvWritePagedCall* out) {
     const int64_t r_dim = sr->shape[1], d_abs = sa->shape[1];
     if (M <= 0 || M > 65535 || r_dim <= 0 || d_abs <= 0 || (r_dim % 64) || (d_abs % 64))
         return RAD_E_SHAPE;
-    if (!rows_of(sr, M, r_dim) || !rows_of(sa, M, d_abs)) return RAD_E_SHAPE;
+    if (!rows_f32(sr, M, r_dim) || !rows_f32(sa, M, d_abs)) return RAD_E_SHAPE;
     const int qr = (int)rad_args_geti_or(a, "q_rope", 0);
     const int qa = (int)rad_args_geti_or(a, "q_abs", 0);
     if (qr < 0 || qr > 2 || qa < 0 || qa > 2) return RAD_E_SHAPE;
@@ -43,8 +47,8 @@ int solokvk_write_paged_args(const RadArgs* a, SolokvWritePagedCall* out) {
         sl->stride[0] != 1)
         return RAD_E_SHAPE;
     SolokvWritePagedCall c{};
-    c.stage_r = (const uint16_t*)sr->data;
-    c.stage_a = (const uint16_t*)sa->data;
+    c.stage_r = (const float*)sr->data;
+    c.stage_a = (const float*)sa->data;
     c.kv = (uint8_t*)kv->data;
     c.slot = (const int32_t*)sl->data;
     c.M = M;

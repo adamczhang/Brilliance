@@ -12,8 +12,8 @@ struct SolokvEncodeCall {
     const uint16_t* ek_rope;  // [r_dim, G*DR] BF16
     const uint16_t* ek_nope;  // [d_abs, G*DN] BF16
     const uint16_t* ev;       // [d_abs, G*HD] BF16
-    uint16_t* stage_r;        // [M, r_dim] BF16 inout
-    uint16_t* stage_a;        // [M, d_abs] BF16 inout
+    float* stage_r;           // [M, r_dim] F32 inout (accumulated across all full layers)
+    float* stage_a;           // [M, d_abs] F32 inout
     int64_t M, r_dim, d_abs;
     int reset;
 };
@@ -37,18 +37,18 @@ struct SolokvAttnCall {
 int solokvk_attn_args(const RadArgs* a, SolokvAttnCall* out);
 
 struct SolokvWriteCall {
-    const uint16_t* stage_r;   // [M, r_dim] BF16
-    const uint16_t* stage_a;   // [M, d_abs] BF16
+    const float* stage_r;      // [M, r_dim] F32
+    const float* stage_a;      // [M, d_abs] F32
     uint16_t* cache;           // [Tmax, W] BF16 inout (dense BF16 test path)
     int64_t M, row0, r_dim, d_abs;
 };
 int solokvk_write_args(const RadArgs* a, SolokvWriteCall* out);
 
-/* Paged writer / packer: stage (BF16 run-time accumulators, as the official pack-scatter kernel
- * reads them) -> the tier's aligned uint8 slot row, per the official SoloKVPagedLayout. */
+/* Paged writer / packer: stage (F32 run-time accumulators, quantised only here) -> the tier's
+ * aligned uint8 slot row, per the official SoloKVPagedLayout. */
 struct SolokvWritePagedCall {
-    const uint16_t* stage_r;   // [M, r_dim] BF16
-    const uint16_t* stage_a;   // [M, d_abs] BF16
+    const float* stage_r;      // [M, r_dim] F32
+    const float* stage_a;      // [M, d_abs] F32
     uint8_t* kv;               // [blocks, 1, block_size, row_bytes] uint8 KV group operand
     const int32_t* slot;       // [M] I32 slot mapping; negative skips the row
     int64_t M, kv_blocks, block_size, kv_block_stride, kv_row_stride;

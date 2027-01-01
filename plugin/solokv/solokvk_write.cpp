@@ -4,7 +4,7 @@
 namespace {
 constexpr int64_t RR = 192, DA = 1856, W = RR + DA;
 bool rows_of(const RadTensor* t, int64_t rows, int64_t cols, bool rows_eq) {
-    return t && t->data && t->dtype == RAD_BF16 && t->rank == 2 &&
+    return t && t->data && t->dtype == RAD_F32 && t->rank == 2 &&
            (!rows_eq || t->shape[0] == rows) && t->shape[1] == cols &&
            t->stride[0] == cols && t->stride[1] == 1 && (rows_eq || t->shape[0] >= 0);
 }
@@ -29,7 +29,7 @@ int solokvk_write_args(const RadArgs* a, SolokvWriteCall* out) {
         cache->shape[1] != W || cache->stride[0] != W || cache->stride[1] != 1 ||
         cache->shape[0] < row0 + M) return RAD_E_SHAPE;
     SolokvWriteCall c{};
-    c.stage_r = (const uint16_t*)sr->data; c.stage_a = (const uint16_t*)sa->data;
+    c.stage_r = (const float*)sr->data; c.stage_a = (const float*)sa->data;
     c.cache = (uint16_t*)cache->data; c.M = M; c.row0 = row0; c.r_dim = r_dim; c.d_abs = d_abs;
     *out = c;
     return RAD_OK;

@@ -19,9 +19,9 @@ const RadOperandSpec kEncodeOps[] = {
 };
 const RadOpSchema kEncodeSchema = {
     "solokv_encode", kEncodeParams, 2, kEncodeOps, 7,
-    "SoloKV BF16 encode for one Qwen4 full-attention layer: stage_r += k_rope @ E_k_rope^T, "
-    "stage_a += [k_nope, v] @ E_kv_abs^T; each contribution and the running sum rounded to BF16 "
-    "(reset=1 starts at this layer's contribution).",
+    "SoloKV F32 encode for one Qwen4 full-attention layer: stage_r += k_rope @ E_k_rope^T, "
+    "stage_a += [k_nope, v] @ E_kv_abs^T into F32 accumulators (reset=1 starts at this layer's "
+    "contribution); the tier quantisation happens only in the final writer.",
 };
 const RadParamSpec kAttnParams[] = {
     { "M", RAD_P_INT, RAD_REQUIRED, 0 },
@@ -51,8 +51,8 @@ const RadOperandSpec kWriteOps[] = {
 };
 const RadOpSchema kWriteSchema = {
     "solokv_write", kWriteParams, 2, kWriteOps, 3,
-    "Copy M encoded BF16 rows (stage_r[RR] | stage_a[DA]) into the dense shared cache at "
-    "[row0, row0+M); the paged KV group writer is later.",
+    "Copy M encoded F32 stage rows (stage_r[RR] | stage_a[DA], rounded to BF16) into the dense "
+    "shared cache at [row0, row0+M).",
 };
 const RadParamSpec kWritePagedParams[] = {
     { "M", RAD_P_INT, RAD_REQUIRED, 0 },
@@ -65,8 +65,9 @@ const RadOperandSpec kWritePagedOps[] = {
 };
 const RadOpSchema kWritePagedSchema = {
     "solokv_write_paged", kWritePagedParams, 3, kWritePagedOps, 4,
-    "Pack M encoded BF16 rows (stage_r[M,r_dim] | stage_a[M,d_abs]) into the tier's aligned uint8 "
-    "shared slot row (official SoloKVPagedLayout; q_rope/q_abs: 0 bf16, 1 fp8_e4m3, 2 int4_g64) of "
+    "Pack M encoded F32 stage rows (stage_r[M,r_dim] | stage_a[M,d_abs], quantised only here) "
+    "into the tier's aligned uint8 shared slot row (official SoloKVPagedLayout; q_rope/q_abs: "
+    "0 bf16, 1 fp8_e4m3, 2 int4_g64) of "
     "the paged KV group [blocks,1,block_size,row_bytes] at slot[M] (I32; negative skips).",
 };
 const RadParamSpec kAttnPagedParams[] = {
@@ -181,6 +182,13 @@ bool rows_of(const RadTensor* t, int64_t cols, int64_t* rows, int64_t* ld) {
     *ld = t->stride[0];
     return true;
 }
+bool rows_f32(const RadTensor* t, int64_t cols, int64_t* rows, int64_t* ld) {
+    if (!t || !t->data || t->dtype != RAD_F32 || t->rank != 2 || t->shape[0] <= 0 ||
+        t->shape[1] != cols || t->stride[1] != 1 || t->stride[0] < cols) return false;
+    *rows = t->shape[0];
+    *ld = t->stride[0];
+    return true;
+}
 }  // namespace
 
 int solokvk_encode_args(const RadArgs* a, SolokvEncodeCall* out) {
@@ -204,8 +212,8 @@ int solokvk_encode_args(const RadArgs* a, SolokvEncodeCall* out) {
     int64_t rk = 0, rv = 0, r1 = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0, ld = 0;
     if (!rows_of(k, G * HD, &rk, &ld) || !rows_of(v, G * HD, &rv, &ld) ||
         !rows_of(ekr, INR, &r1, &ld) || r1 != r_dim || !rows_of(ekn, INN, &r2, &ld) || r2 != d_abs ||
-        !rows_of(ev, INV, &r3, &ld) || r3 != d_abs || !rows_of(sr, r_dim, &r4, &ld) ||
-        !rows_of(sa, d_abs, &r5, &ld)) return RAD_E_SHAPE;
+        !rows_of(ev, INV, &r3, &ld) || r3 != d_abs || !rows_f32(sr, r_dim, &r4, &ld) ||
+        !rows_f32(sa, d_abs, &r5, &ld)) return RAD_E_SHAPE;
     if (rk != M || rv != M || r4 != M || r5 != M)
         return RAD_E_SHAPE;
     if (k->stride[0] != G * HD || v->stride[0] != G * HD ||
@@ -216,7 +224,7 @@ int solokvk_encode_args(const RadArgs* a, SolokvEncodeCall* out) {
     c.k = (const uint16_t*)k->data; c.v = (const uint16_t*)v->data;
     c.ek_rope = (const uint16_t*)ekr->data; c.ek_nope = (const uint16_t*)ekn->data;
     c.ev = (const uint16_t*)ev->data;
-    c.stage_r = (uint16_t*)sr->data; c.stage_a = (uint16_t*)sa->data;
+    c.stage_r = (float*)sr->data; c.stage_a = (float*)sa->data;
     c.M = M; c.r_dim = r_dim; c.d_abs = d_abs;
     c.reset = rad_args_geti_or(a, "reset", 0) != 0 ? 1 : 0;
     *out = c;
@@ -231,7 +239,7 @@ RadKernelInfo row(const char* name, const char* op, const char* doc, RadLaunchFn
     r.name = name; r.op = op; r.family = "attn";
     r.computes = doc;
     r.shape = "Qwen4-35B-A3B: G=2, hd=256, d_rot=64, d_nope=192, r=192, d_abs=1856";
-    r.dtypes = "bf16 operands, f32 dot, bf16 per-layer rounded accumulation";
+    r.dtypes = "bf16 projection inputs, f32 accumulation (F32 stage buffers), tier quantisation at the final write";
     r.domain = RAD_DOMAIN_DEVICE;
     r.priority = 100;
     r.launch = launch;

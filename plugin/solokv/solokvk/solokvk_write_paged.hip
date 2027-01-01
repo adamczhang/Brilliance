@@ -3,7 +3,8 @@
 #include <hip/hip_fp16.h>
 
 /* Paged slot writer / packer, following the official SoloKV paged pack-scatter kernel:
- *   - stage_r [M, r_dim], stage_a [M, d_abs] are the BF16-rounded run-time encodings;
+ *   - stage_r [M, r_dim], stage_a [M, d_abs] are the F32 run-time encodings (all full layers
+ *     accumulated in FP32; the tier quantisation is applied here, at the final write);
  *   - the tier's quantisation (q_rope / q_abs: 0 bf16, 1 fp8_e4m3, 2 int4_g64) packs them into
  *     the aligned uint8 slot row of the KV group (offsets computed on the host per the official
  *     SoloKVPagedLayout: rope data, abs data, rope scales, abs scales, each 16-byte aligned);
@@ -61,7 +62,7 @@ __device__ __forceinline__ void store_u16(uint8_t* p, uint16_t v) {
     p[1] = (uint8_t)(v >> 8);
 }
 
-__global__ void pack_kernel(const uint16_t* sr, const uint16_t* sa, uint8_t* kv,
+__global__ void pack_kernel(const float* sr, const float* sa, uint8_t* kv,
                             const int32_t* slot, long long blocks, long long block_size,
                             long long block_stride, long long row_stride, int r_dim, int d_abs,
                             int qr, int qa, int off_cr, int off_ca, int off_crs, int off_cas) {
@@ -73,20 +74,16 @@ __global__ void pack_kernel(const uint16_t* sr, const uint16_t* sa, uint8_t* kv,
     const long long b = s / block_size, o = s % block_size;
     if (b >= blocks) return;
     uint8_t* dst = kv + b * block_stride + o * row_stride;
-    const uint16_t* rrow = sr + (size_t)m * r_dim;
-    const uint16_t* arow = sa + (size_t)m * d_abs;
+    const float* rrow = sr + (size_t)m * r_dim;
+    const float* arow = sa + (size_t)m * d_abs;
 
     /* ---- C_rope [r_dim] ---- */
     if (qr == 0) {
-        const int base = tid * 8;
-        for (int i = base; i + 8 <= r_dim; i += blockDim.x * 8)
-            *reinterpret_cast<uint4*>(dst + off_cr + 2 * i) =
-                *reinterpret_cast<const uint4*>(rrow + i);
-        if (base < r_dim && base + 8 > r_dim)
-            for (int j = base; j < r_dim; ++j) store_u16(dst + off_cr + 2 * j, rrow[j]);
+        for (int i = tid; i < r_dim; i += blockDim.x)
+            store_u16(dst + off_cr + 2 * i, f2bf(rrow[i]));
     } else if (qr == 1) {
         float amax = 0.f;
-        for (int i = tid; i < r_dim; i += blockDim.x) amax = fmaxf(amax, fabsf(bf2f(rrow[i])));
+        for (int i = tid; i < r_dim; i += blockDim.x) amax = fmaxf(amax, fabsf(rrow[i]));
         amax = warp_max(amax);
         if (lane == 0) s_w[warp] = amax;
         __syncthreads();
@@ -97,12 +94,12 @@ __global__ void pack_kernel(const uint16_t* sr, const uint16_t* sa, uint8_t* kv,
         if (tid == 0) store_u16(dst + off_crs, sc);
         const float inv = 1.0f / fmaxf(f16_to_f32(sc), 1e-12f);
         for (int i = tid; i < r_dim; i += blockDim.x)
-            dst[off_cr + i] = f32_to_e4m3(bf2f(rrow[i]) * inv);
+            dst[off_cr + i] = f32_to_e4m3(rrow[i] * inv);
         __syncthreads();
     } else {
         for (int g = warp; g < r_dim / 64; g += 8) {
             const int base = g * 64;
-            const float v0 = bf2f(rrow[base + lane]), v1 = bf2f(rrow[base + 32 + lane]);
+            const float v0 = rrow[base + lane], v1 = rrow[base + 32 + lane];
             float amax = warp_max(fmaxf(fabsf(v0), fabsf(v1)));
             amax = fmaxf(amax, 1e-8f);
             const uint16_t sc = f32_to_f16(amax / 7.0f);
@@ -117,15 +114,11 @@ __global__ void pack_kernel(const uint16_t* sr, const uint16_t* sa, uint8_t* kv,
 
     /* ---- C_abs [d_abs] ---- */
     if (qa == 0) {
-        const int base = tid * 8;
-        for (int i = base; i + 8 <= d_abs; i += blockDim.x * 8)
-            *reinterpret_cast<uint4*>(dst + off_ca + 2 * i) =
-                *reinterpret_cast<const uint4*>(arow + i);
-        if (base < d_abs && base + 8 > d_abs)
-            for (int j = base; j < d_abs; ++j) store_u16(dst + off_ca + 2 * j, arow[j]);
+        for (int i = tid; i < d_abs; i += blockDim.x)
+            store_u16(dst + off_ca + 2 * i, f2bf(arow[i]));
     } else if (qa == 1) {
         float amax = 0.f;
-        for (int i = tid; i < d_abs; i += blockDim.x) amax = fmaxf(amax, fabsf(bf2f(arow[i])));
+        for (int i = tid; i < d_abs; i += blockDim.x) amax = fmaxf(amax, fabsf(arow[i]));
         amax = warp_max(amax);
         if (lane == 0) s_w[warp] = amax;
         __syncthreads();
@@ -136,12 +129,12 @@ __global__ void pack_kernel(const uint16_t* sr, const uint16_t* sa, uint8_t* kv,
         if (tid == 0) store_u16(dst + off_cas, sc);
         const float inv = 1.0f / fmaxf(f16_to_f32(sc), 1e-12f);
         for (int i = tid; i < d_abs; i += blockDim.x)
-            dst[off_ca + i] = f32_to_e4m3(bf2f(arow[i]) * inv);
+            dst[off_ca + i] = f32_to_e4m3(arow[i] * inv);
         __syncthreads();
     } else {
         for (int g = warp; g < d_abs / 64; g += 8) {
             const int base = g * 64;
-            const float v0 = bf2f(arow[base + lane]), v1 = bf2f(arow[base + 32 + lane]);
+            const float v0 = arow[base + lane], v1 = arow[base + 32 + lane];
             float amax = warp_max(fmaxf(fabsf(v0), fabsf(v1)));
             amax = fmaxf(amax, 1e-8f);
             const uint16_t sc = f32_to_f16(amax / 7.0f);

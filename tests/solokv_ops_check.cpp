@@ -115,10 +115,14 @@ int main(int argc, char** argv) {
     std::printf("solokv_ops_test dense=%d paged=%d max|diff|=%.3g %s\n",
                 rc1, rc2, max_err, ok ? "PASS" : "FAIL");
     if (!writer) { std::fprintf(stderr, "solokv_write missing\n"); return 1; }
-    auto wr = gen(RR, 0.3f), wa = gen(DA, 0.3f), wc = gen(5 * W, 0.2f);
-    Device<uint16_t> dsr(wr), dsa(wa), dc(wc);
+    auto wr16 = gen(RR, 0.3f), wa16 = gen(DA, 0.3f), wc = gen(5 * W, 0.2f);
+    std::vector<float> wr(RR), wa(DA);
+    for (int64_t i = 0; i < RR; ++i) wr[(size_t)i] = rad_bf16_to_f32(wr16[(size_t)i]);
+    for (int64_t i = 0; i < DA; ++i) wa[(size_t)i] = rad_bf16_to_f32(wa16[(size_t)i]);
+    Device<float> dsr(wr), dsa(wa);
+    Device<uint16_t> dc(wc);
     std::vector<RadTensor> tw = {
-        tens(dsr.p, RAD_BF16, {1, RR}), tens(dsa.p, RAD_BF16, {1, DA}),
+        tens(dsr.p, RAD_F32, {1, RR}), tens(dsa.p, RAD_F32, {1, DA}),
         tens(dc.p, RAD_BF16, {5, W}),
     };
     std::vector<RadParam> pw = { pint("M", 1), pint("row0", 2) };
@@ -129,23 +133,26 @@ int main(int argc, char** argv) {
     (void)hipDeviceSynchronize();
     const auto got_w = dc.get();
     bool wok = rcw == RAD_OK;
-    for (int i = 0; i < RR && wok; ++i) wok = got_w[2 * W + i] == wr[i];
-    for (int i = 0; i < DA && wok; ++i) wok = got_w[2 * W + RR + i] == wa[i];
+    for (int i = 0; i < RR && wok; ++i) wok = got_w[2 * W + i] == rad_f32_to_bf16(wr[i]);
+    for (int i = 0; i < DA && wok; ++i) wok = got_w[2 * W + RR + i] == rad_f32_to_bf16(wa[i]);
     std::printf("solokv_write rc=%d %s\n", rcw, wok ? "PASS" : "FAIL");
     const RadKernelInfo* wp = pl.row("solokv_write_paged");
     if (!wp) { std::fprintf(stderr, "solokv_write_paged missing\n"); return 1; }
     const int64_t BL = 3, BSP = 4, M2 = 2;
     const uint8_t sentinel = 0x5a;
-    auto wr2 = gen(M2 * RR, 0.3f), wa2 = gen(M2 * DA, 0.3f);
+    auto wr2_16 = gen(M2 * RR, 0.3f), wa2_16 = gen(M2 * DA, 0.3f);
+    std::vector<float> wr2(M2 * RR), wa2(M2 * DA);
+    for (int64_t i = 0; i < M2 * RR; ++i) wr2[(size_t)i] = rad_bf16_to_f32(wr2_16[(size_t)i]);
+    for (int64_t i = 0; i < M2 * DA; ++i) wa2[(size_t)i] = rad_bf16_to_f32(wa2_16[(size_t)i]);
     /* BF16-tier row bytes: [192 bf16 | 1856 bf16] = 4096 B (official SoloKVPagedLayout). */
     const size_t RB = (size_t)W * 2, OFF_A = (size_t)RR * 2;
     std::vector<uint8_t> kv0((size_t)BL * BSP * RB, sentinel);
-    Device<uint16_t> dsr2(wr2), dsa2(wa2);
+    Device<float> dsr2(wr2), dsa2(wa2);
     Device<uint8_t> dkvw(kv0);
     std::vector<int32_t> slots = {5, 9};
     Device<int32_t> dsl(slots);
     std::vector<RadTensor> twp = {
-        tens(dsr2.p, RAD_BF16, {M2, RR}), tens(dsa2.p, RAD_BF16, {M2, DA}),
+        tens(dsr2.p, RAD_F32, {M2, RR}), tens(dsa2.p, RAD_F32, {M2, DA}),
         tens(dkvw.p, RAD_U8, {BL, 1, BSP, (int64_t)RB}), tens(dsl.p, RAD_I32, {M2}),
     };
     std::vector<RadParam> pwp = { pint("M", M2), pint("q_rope", 0), pint("q_abs", 0) };
@@ -159,12 +166,12 @@ int main(int argc, char** argv) {
     for (int d = 0; d < 2 && wpok; ++d) {
         const size_t base = ((size_t)(slots[d] / BSP) * BSP + (size_t)(slots[d] % BSP)) * RB;
         for (int i = 0; i < RR && wpok; ++i) {
-            const uint16_t v = wr2[(size_t)d * RR + i];
+            const uint16_t v = rad_f32_to_bf16(wr2[(size_t)d * RR + i]);
             wpok = got_kv[base + 2 * i] == (uint8_t)(v & 0xff) &&
                    got_kv[base + 2 * i + 1] == (uint8_t)(v >> 8);
         }
         for (int i = 0; i < DA && wpok; ++i) {
-            const uint16_t v = wa2[(size_t)d * DA + i];
+            const uint16_t v = rad_f32_to_bf16(wa2[(size_t)d * DA + i]);
             wpok = got_kv[base + OFF_A + 2 * i] == (uint8_t)(v & 0xff) &&
                    got_kv[base + OFF_A + 2 * i + 1] == (uint8_t)(v >> 8);
         }

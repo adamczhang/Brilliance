@@ -1299,9 +1299,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             sg.state_dim[0] = sh.row_bytes;
             m.sk.kv = rad_decl_kv_group(b, nm.f("solo-kv"), &sg);
             if (!m.sk.kv) return RAD_E_INVAL;
-            m.sk.stage_r = decl_b(b, nm.f("solo-stage-r"), RAD_BF16,
+            m.sk.stage_r = decl_b(b, nm.f("solo-stage-r"), RAD_F32,
                                   {g.max_tok, (int64_t)sh.r_dim});
-            m.sk.stage_a = decl_b(b, nm.f("solo-stage-a"), RAD_BF16,
+            m.sk.stage_a = decl_b(b, nm.f("solo-stage-a"), RAD_F32,
                                   {g.max_tok, (int64_t)sh.d_abs});
             if (!m.sk.stage_r || !m.sk.stage_a) return RAD_E_INVAL;
             m.sk.on = true;

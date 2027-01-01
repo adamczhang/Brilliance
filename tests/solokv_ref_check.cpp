@@ -218,17 +218,17 @@ int main(int argc, char** argv) {
 
         /* Write the T history rows into the shared slot through the tier packer, then read the
          * tier bytes back and decode them on the host as the reference C values. */
-        auto crv = genb((size_t)T * r_dim, 0.3f, rng);
-        auto cav = genb((size_t)T * d_abs, 0.3f, rng);
+        const auto crv = to_f(genb((size_t)T * r_dim, 0.3f, rng));
+        const auto cav = to_f(genb((size_t)T * d_abs, 0.3f, rng));
         const uint8_t sentinel = 0x5a;
         std::vector<uint8_t> kv0((size_t)NB * BS * row_bytes, sentinel);
-        Device<uint16_t> dcrv(crv), dcav(cav);
+        Device<float> dcrv(crv), dcav(cav);
         Device<uint8_t> dkv(kv0);
         std::vector<int32_t> slots((size_t)T);
         for (int64_t t = 0; t < T; ++t) slots[(size_t)t] = bt[(size_t)(t / BS)] * BS + (int32_t)(t % BS);
         Device<int32_t> dsl(slots);
         std::vector<RadTensor> tw = {
-            tens(dcrv.p, RAD_BF16, {T, r_dim}), tens(dcav.p, RAD_BF16, {T, d_abs}),
+            tens(dcrv.p, RAD_F32, {T, r_dim}), tens(dcav.p, RAD_F32, {T, d_abs}),
             tens(dkv.p, RAD_U8, {NB, 1, BS, row_bytes}), tens(dsl.p, RAD_I32, {T}) };
         const std::vector<RadParam> pw = { pint("M", T), pint("q_rope", qr), pint("q_abs", qa) };
         RadArgs aw{};
@@ -527,7 +527,7 @@ int main(int argc, char** argv) {
                     "mismatches %lld | %s\n", (long long)bad, ok ? "PASS" : "FAIL");
     }
 
-    /* Encode: stage += projection with per-element BF16 rounding (reset=0 accumulation). */
+    /* Encode: stage += projection into F32 accumulators (reset=0). */
     {
         const int64_t M = 3;
         auto ke = genb((size_t)M * G * HD, 0.3f, rng);
@@ -535,14 +535,15 @@ int main(int argc, char** argv) {
         auto ekr = genb((size_t)RR * INR, 0.03f, rng);
         auto ekn = genb((size_t)DA * INN, 0.03f, rng);
         auto ev = genb((size_t)DA * INV, 0.03f, rng);
-        auto sr0 = genb((size_t)M * RR, 0.2f, rng);
-        auto sa0 = genb((size_t)M * DA, 0.2f, rng);
-        Device<uint16_t> dke(ke), dve(ve), dekr(ekr), dekn(ekn), dev_(ev), dsr(sr0), dsa(sa0);
+        const auto sr0f = to_f(genb((size_t)M * RR, 0.2f, rng));
+        const auto sa0f = to_f(genb((size_t)M * DA, 0.2f, rng));
+        Device<uint16_t> dke(ke), dve(ve), dekr(ekr), dekn(ekn), dev_(ev);
+        Device<float> dsr(sr0f), dsa(sa0f);
         std::vector<RadTensor> te = {
             tens(dke.p, RAD_BF16, {M, G * HD}), tens(dve.p, RAD_BF16, {M, G * HD}),
             tens(dekr.p, RAD_BF16, {RR, INR}), tens(dekn.p, RAD_BF16, {DA, INN}),
-            tens(dev_.p, RAD_BF16, {DA, INV}), tens(dsr.p, RAD_BF16, {M, RR}),
-            tens(dsa.p, RAD_BF16, {M, DA}) };
+            tens(dev_.p, RAD_BF16, {DA, INV}), tens(dsr.p, RAD_F32, {M, RR}),
+            tens(dsa.p, RAD_F32, {M, DA}) };
         const std::vector<RadParam> pe = { pint("M", M), pint("reset", 0) };
         RadArgs a{};
         a.t = te.data(); a.n_t = (int)te.size();
@@ -553,8 +554,7 @@ int main(int argc, char** argv) {
         const auto sr_g = dsr.get(), sa_g = dsa.get();
         const auto kfe = to_f(ke), vfe = to_f(ve);
         const auto ekrf = to_f(ekr), eknf = to_f(ekn), evf = to_f(ev);
-        const auto sr0f = to_f(sr0), sa0f = to_f(sa0);
-        double er = 0, ea = 0;
+        double er = 0, ea = 0, mr = 0, ma = 0;
         for (int64_t m = 0; m < M; ++m) {
             for (int64_t o = 0; o < RR; ++o) {
                 double s = 0;
@@ -562,9 +562,9 @@ int main(int argc, char** argv) {
                     for (int64_t d = 0; d < DR; ++d)
                         s += (double)kfe[(size_t)(m * G * HD + g * HD + d)] *
                              ekrf[(size_t)(o * INR + g * DR + d)];
-                const double c = rad_bf16_to_f32(rad_f32_to_bf16((float)s));
-                const double want = rad_bf16_to_f32(rad_f32_to_bf16((float)((double)sr0f[(size_t)(m * RR + o)] + c)));
-                er = std::max(er, std::fabs((double)rad_bf16_to_f32(sr_g[(size_t)(m * RR + o)]) - want));
+                const double want = (double)sr0f[(size_t)(m * RR + o)] + s;
+                er = std::max(er, std::fabs((double)sr_g[(size_t)(m * RR + o)] - want));
+                mr = std::max(mr, std::fabs(want));
             }
             for (int64_t o = 0; o < DA; ++o) {
                 double s = 0;
@@ -576,15 +576,16 @@ int main(int argc, char** argv) {
                         s += (double)vfe[(size_t)(m * G * HD + g * HD + d)] *
                              evf[(size_t)(o * INV + g * HD + d)];
                 }
-                const double c = rad_bf16_to_f32(rad_f32_to_bf16((float)s));
-                const double want = rad_bf16_to_f32(rad_f32_to_bf16((float)((double)sa0f[(size_t)(m * DA + o)] + c)));
-                ea = std::max(ea, std::fabs((double)rad_bf16_to_f32(sa_g[(size_t)(m * DA + o)]) - want));
+                const double want = (double)sa0f[(size_t)(m * DA + o)] + s;
+                ea = std::max(ea, std::fabs((double)sa_g[(size_t)(m * DA + o)] - want));
+                ma = std::max(ma, std::fabs(want));
             }
         }
-        const bool ok = rc == RAD_OK && er <= 2e-3 && ea <= 2e-3;
+        const double relr = er / (mr > 0 ? mr : 1.0), rela = ea / (ma > 0 ? ma : 1.0);
+        const bool ok = rc == RAD_OK && relr <= 1e-5 && rela <= 1e-5;
         all_ok = all_ok && ok;
         std::printf("encode          M=3 reset=0 (stage += layer), r=192 abs=1856       "
-                    "C_rope maxabs %.3g C_abs maxabs %.3g | %s\n", er, ea, ok ? "PASS" : "FAIL");
+                    "C_rope rel %.3g C_abs rel %.3g | %s\n", relr, rela, ok ? "PASS" : "FAIL");
     }
 
     std::printf("solokv_ref_check %s\n", all_ok ? "PASS" : "FAIL");
