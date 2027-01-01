@@ -92,8 +92,11 @@ int main(int argc, char** argv) {
         std::printf("pack failed: %s\n", err.c_str());
         return 1;
     }
-    const solokv::TierOffsets o = solokv::tier_offsets();
-    bool packed = image.size() == (size_t)o.bf16_bytes && far.size() == (size_t)solokv::N_FAR;
+    solokv::TierShape tsh = solokv::tier_shape(solokv::TIER_BF16);
+    tsh.layers = raw.layers;
+    const solokv::TierOffsets o = solokv::tier_offsets(tsh);
+    bool packed = image.size() == (size_t)o.bf16_bytes &&
+                  far.size() == (size_t)raw.layers * solokv::G;
     auto slice_ok = [&](size_t at, const std::vector<uint16_t>& v) {
         return packed && std::memcmp(image.data() + at, v.data(), v.size() * 2) == 0;
     };
@@ -135,7 +138,7 @@ int main(int argc, char** argv) {
     bool up = crc >= 0 && back == image &&
               std::memcmp(far_back.data(), far.data(), far.size() * 4) == 0;
     // The per-layer accessors must land on each layer's slice.
-    for (int l = 0; up && l < solokv::L; ++l) {
+    for (int l = 0; up && l < dev.sh.layers; ++l) {
         const uint16_t* p = solokv::tier_e_k_rope(dev, l);
         up = p == (const uint16_t*)((const char*)dev.bf16 + o.ek_rope) +
                       (int64_t)l * solokv::RR * solokv::INR;

@@ -22,9 +22,10 @@ struct TierOffsets {
 inline TierOffsets tier_offsets(const TierShape& sh) {
     TierOffsets o{};
     const int64_t R = sh.r_dim, A = sh.d_abs;
-    const int64_t n_kr = (int64_t)L * R * INR, n_knot = (int64_t)L * INR * R;
-    const int64_t n_kn = (int64_t)L * A * INN, n_dkn = (int64_t)L * INN * A;
-    const int64_t n_ev = (int64_t)L * A * INV, n_dv = (int64_t)L * INV * A;
+    const int64_t LL = sh.layers;
+    const int64_t n_kr = LL * R * INR, n_knot = LL * INR * R;
+    const int64_t n_kn = LL * A * INN, n_dkn = LL * INN * A;
+    const int64_t n_ev = LL * A * INV, n_dv = LL * INV * A;
     o.ek_rope = 0;
     o.dk_rope = o.ek_rope + n_kr * 2;
     o.ek_nope = o.dk_rope + n_knot * 2;
@@ -32,7 +33,7 @@ inline TierOffsets tier_offsets(const TierShape& sh) {
     o.ev = o.dk_nope + n_dkn * 2;
     o.dv = o.ev + n_ev * 2;
     o.bf16_bytes = o.dv + n_dv * 2;
-    o.far_bytes = N_FAR * 4;
+    o.far_bytes = LL * G * 4;
     return o;
 }
 inline TierOffsets tier_offsets() { return tier_offsets(tier_shape(TIER_BF16)); }

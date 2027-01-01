@@ -1272,11 +1272,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     m.sk.last = l;
                     ++nfull;
                 }
-            if (nfull != solokv::L) {
-                fprintf(stderr, "radiance: qwen4exp: SoloKV's sidecar carries %d full-attention "
-                                "layers; this model has %lld\n", solokv::L, (long long)nfull);
-                return RAD_E_UNSUPPORTED;
-            }
             m.sk.count = nfull;
             std::string sk_err;
             const int sk_rc = solokv::upload_tier(sk_path, sk_tier_id, m.sk.dev, sk_err);
@@ -1286,6 +1281,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 return sk_rc;
             }
             m.sk.sh = m.sk.dev.sh;
+            const int64_t sk_layers = (int64_t)m.sk.dev.sh.layers;
+            if (nfull != sk_layers) {
+                fprintf(stderr, "radiance: qwen4exp: SoloKV's sidecar carries %lld full-attention "
+                                "layers; this model has %lld\n", (long long)sk_layers,
+                        (long long)nfull);
+                solokv::release_tier(m.sk.dev);
+                return RAD_E_UNSUPPORTED;
+            }
             const solokv::TierShape& sh = m.sk.sh;
             snprintf(m.sk.path, sizeof m.sk.path, "%s", sk_path);
             RadKVGroupDecl sg{};
@@ -1319,7 +1322,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             rad_note(b, "SoloKV %s: shared cross-layer KV from '%s' (%d full layers %lld..%lld, "
                         "group solo-kv, slot row %d B/token; r_dim %d, d_abs %d, q_rope %d, q_abs %d; "
                         "zero_attn %d)",
-                     sk_tier, m.sk.path, solokv::L, (long long)m.sk.first, (long long)m.sk.last,
+                     sk_tier, m.sk.path, (int)sk_layers, (long long)m.sk.first,
+                     (long long)m.sk.last,
                      sh.row_bytes, sh.r_dim, sh.d_abs, sh.q_rope, sh.q_abs, m.sk.zero_attn ? 1 : 0);
         }
     }

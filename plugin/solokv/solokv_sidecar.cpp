@@ -6,7 +6,8 @@ namespace solokv {
 
 bool pack_tier_image(const RawWeights& w, std::vector<uint8_t>& bf16, std::vector<float>& far,
                      std::string& err) {
-    const TierShape sh = tier_shape(w.tier);
+    TierShape sh = tier_shape(w.tier);
+    sh.layers = w.layers;
     if (w.r_dim != sh.r_dim || w.d_abs != sh.d_abs) {
         err = "tier geometry mismatch in the loaded tensors";
         return false;
@@ -20,10 +21,11 @@ bool pack_tier_image(const RawWeights& w, std::vector<uint8_t>& bf16, std::vecto
     have += w.d_k_nope.size();
     have += w.e_v.size();
     have += w.d_v.size();
-    if (have != n || w.far_k_log_scale.size() != (size_t)N_FAR) {
+    const size_t n_far = (size_t)w.layers * G;
+    if (have != n || w.far_k_log_scale.size() != n_far) {
         err = "sidecar size mismatch: " + std::to_string(have) + " BF16 values, expected " +
               std::to_string(n) + "; far " + std::to_string(w.far_k_log_scale.size()) + " expected " +
-              std::to_string(N_FAR);
+              std::to_string(n_far);
         return false;
     }
     bf16.assign((size_t)o.bf16_bytes, 0);
@@ -42,7 +44,7 @@ bool pack_tier_image(const RawWeights& w, std::vector<uint8_t>& bf16, std::vecto
 
 namespace {
 const uint16_t* at(const DeviceTier& d, int l, int64_t base, int64_t rows, int64_t cols) {
-    if (!d.bf16 || l < 0 || l >= L) return nullptr;
+    if (!d.bf16 || l < 0 || l >= d.sh.layers) return nullptr;
     return (const uint16_t*)((const char*)d.bf16 + base) + (int64_t)l * rows * cols;
 }
 }  // namespace
@@ -66,7 +68,7 @@ const uint16_t* tier_d_v(const DeviceTier& d, int l) {
     return at(d, l, tier_offsets(d.sh).dv, INV, d.sh.d_abs);
 }
 const float* tier_far(const DeviceTier& d, int l) {
-    if (!d.far || l < 0 || l >= L) return nullptr;
+    if (!d.far || l < 0 || l >= d.sh.layers) return nullptr;
     return (const float*)d.far + (int64_t)l * G;
 }
 

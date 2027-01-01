@@ -107,46 +107,6 @@ bool read_raw16(std::ifstream& f, const Tensor& t, uint64_t base, int64_t n,
     if (!f) { err = std::string("read ") + name; return false; }
     return true;
 }
-}  // namespace
-
-bool load_bf16_safetensors(const std::string& path, Weights& out, std::string& err) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) { err = "cannot open " + path; return false; }
-    char lenb[8];
-    f.read(lenb, 8);
-    if (!f) { err = "short file"; return false; }
-    uint64_t hlen = 0;
-    for (int i = 0; i < 8; ++i) hlen |= (uint64_t)(uint8_t)lenb[i] << (8 * i);
-    if (hlen < 2 || hlen > (1ull << 28)) { err = "bad header length"; return false; }
-    std::string header((size_t)hlen, '\0');
-    f.read(header.data(), (std::streamsize)hlen);
-    if (!f) { err = "short header"; return false; }
-    const uint64_t base = 8 + hlen;
-    Tensor t;
-    auto get = [&](const char* name, std::vector<float>& v, int64_t n, bool fp32,
-                   std::initializer_list<int64_t> shape) {
-        if (!find_tensor(header, name, t, err)) return false;
-        if (t.dtype != (fp32 ? "F32" : "BF16") || !all_of(t.shape, shape)) {
-            err = std::string("dtype/shape mismatch ") + name + " dtype=" + t.dtype + " shape=";
-            for (int64_t x : t.shape) err += std::to_string(x) + ",";
-            return false;
-        }
-        return read_floats(f, t, base, n, fp32, v, err, name);
-    };
-    if (!get("far_k_log_scale", out.far_k_log_scale, N_FAR, true, {L, G})) return false;
-    if (!get("E_k_rope", out.e_k_rope, N_KR, false, {L, RR, INR})) return false;
-    if (!get("D_k_rope", out.d_k_rope, N_KNOT, false, {L, INR, RR})) return false;
-    if (!get("E_k_nope", out.e_k_nope, N_KN, false, {L, DA, INN})) return false;
-    if (!get("D_k_nope", out.d_k_nope, N_DKN, false, {L, INN, DA})) return false;
-    if (!get("E_v", out.e_v, N_EV, false, {L, DA, INV})) return false;
-    if (!get("D_v", out.d_v, N_DV, false, {L, INV, DA})) return false;
-    for (const auto* v : {&out.far_k_log_scale, &out.e_k_rope, &out.d_k_rope, &out.e_k_nope,
-                          &out.d_k_nope, &out.e_v, &out.d_v})
-        for (float x : *v) if (!std::isfinite(x)) { err = "non-finite weight"; return false; }
-    return true;
-}
-
-namespace {
 /* Metadata of a solokv_v2 safetensors header: a simple `"key":"value"` pair (values are short
  * strings; extra_json is an escaped nested object, so its keys do not match this pattern). */
 bool meta_str(const std::string& h, const char* key, std::string& out) {
@@ -164,7 +124,70 @@ int meta_int(const std::string& h, const char* key, int dflt) {
     if (!meta_str(h, key, v)) return dflt;
     return std::atoi(v.c_str());
 }
+/* L_fa is the number of full-attention layers the sidecar was fitted for. Fall back to the
+ * far_k_log_scale tensor's leading dimension, then to the historical default of 10. */
+bool header_layers(const std::string& h, int& layers, std::string& err) {
+    layers = meta_int(h, "L_fa", -1);
+    if (layers <= 0) {
+        Tensor t;
+        std::string e2;
+        if (find_tensor(h, "far_k_log_scale", t, e2) && t.shape.size() == 2 && t.shape[0] > 0)
+            layers = (int)t.shape[0];
+        else
+            layers = L;
+    }
+    if (layers < 1 || layers > 128) {
+        err = "unsupported L_fa in SoloKV sidecar metadata";
+        return false;
+    }
+    return true;
+}
 }  // namespace
+
+bool load_bf16_safetensors(const std::string& path, Weights& out, std::string& err) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { err = "cannot open " + path; return false; }
+    char lenb[8];
+    f.read(lenb, 8);
+    if (!f) { err = "short file"; return false; }
+    uint64_t hlen = 0;
+    for (int i = 0; i < 8; ++i) hlen |= (uint64_t)(uint8_t)lenb[i] << (8 * i);
+    if (hlen < 2 || hlen > (1ull << 28)) { err = "bad header length"; return false; }
+    std::string header((size_t)hlen, '\0');
+    f.read(header.data(), (std::streamsize)hlen);
+    if (!f) { err = "short header"; return false; }
+    const uint64_t base = 8 + hlen;
+    int layers = 0;
+    if (!header_layers(header, layers, err)) return false;
+    out.layers = layers;
+    Tensor t;
+    auto get = [&](const char* name, std::vector<float>& v, int64_t n, bool fp32,
+                   std::initializer_list<int64_t> shape) {
+        if (!find_tensor(header, name, t, err)) return false;
+        if (t.dtype != (fp32 ? "F32" : "BF16") || !all_of(t.shape, shape)) {
+            err = std::string("dtype/shape mismatch ") + name + " dtype=" + t.dtype + " shape=";
+            for (int64_t x : t.shape) err += std::to_string(x) + ",";
+            return false;
+        }
+        return read_floats(f, t, base, n, fp32, v, err, name);
+    };
+    if (!get("far_k_log_scale", out.far_k_log_scale, (int64_t)layers * G, true, {layers, G}))
+        return false;
+    if (!get("E_k_rope", out.e_k_rope, (int64_t)layers * RR * INR, false, {layers, RR, INR}))
+        return false;
+    if (!get("D_k_rope", out.d_k_rope, (int64_t)layers * INR * RR, false, {layers, INR, RR}))
+        return false;
+    if (!get("E_k_nope", out.e_k_nope, (int64_t)layers * DA * INN, false, {layers, DA, INN}))
+        return false;
+    if (!get("D_k_nope", out.d_k_nope, (int64_t)layers * INN * DA, false, {layers, INN, DA}))
+        return false;
+    if (!get("E_v", out.e_v, (int64_t)layers * DA * INV, false, {layers, DA, INV})) return false;
+    if (!get("D_v", out.d_v, (int64_t)layers * INV * DA, false, {layers, INV, DA})) return false;
+    for (const auto* v : {&out.far_k_log_scale, &out.e_k_rope, &out.d_k_rope, &out.e_k_nope,
+                          &out.d_k_nope, &out.e_v, &out.d_v})
+        for (float x : *v) if (!std::isfinite(x)) { err = "non-finite weight"; return false; }
+    return true;
+}
 
 bool load_tier_raw(const std::string& path, int tier_hint, RawWeights& out, std::string& err) {
     std::ifstream f(path, std::ios::binary);
@@ -179,6 +202,9 @@ bool load_tier_raw(const std::string& path, int tier_hint, RawWeights& out, std:
     f.read(header.data(), (std::streamsize)hlen);
     if (!f) { err = "short header"; return false; }
     const uint64_t base = 8 + hlen;
+    int layers = 0;
+    if (!header_layers(header, layers, err)) return false;
+    out.layers = layers;
     std::string tier_s, qmode, qrope_s, qabs_s;
     meta_str(header, "tier", tier_s);
     meta_str(header, "quant_mode", qmode);
@@ -233,19 +259,20 @@ bool load_tier_raw(const std::string& path, int tier_hint, RawWeights& out, std:
         return read_raw16(f, t, base, n, v, err, name);
     };
     const int64_t R = want.r_dim, A = want.d_abs;
-    if (!get("E_k_rope", out.e_k_rope, (int64_t)L * R * INR, {L, R, INR})) return false;
-    if (!get("D_k_rope", out.d_k_rope, (int64_t)L * INR * R, {L, INR, R})) return false;
-    if (!get("E_k_nope", out.e_k_nope, (int64_t)L * A * INN, {L, A, INN})) return false;
-    if (!get("D_k_nope", out.d_k_nope, (int64_t)L * INN * A, {L, INN, A})) return false;
-    if (!get("E_v", out.e_v, (int64_t)L * A * INV, {L, A, INV})) return false;
-    if (!get("D_v", out.d_v, (int64_t)L * INV * A, {L, INV, A})) return false;
+    if (!get("E_k_rope", out.e_k_rope, (int64_t)layers * R * INR, {layers, R, INR})) return false;
+    if (!get("D_k_rope", out.d_k_rope, (int64_t)layers * INR * R, {layers, INR, R})) return false;
+    if (!get("E_k_nope", out.e_k_nope, (int64_t)layers * A * INN, {layers, A, INN})) return false;
+    if (!get("D_k_nope", out.d_k_nope, (int64_t)layers * INN * A, {layers, INN, A})) return false;
+    if (!get("E_v", out.e_v, (int64_t)layers * A * INV, {layers, A, INV})) return false;
+    if (!get("D_v", out.d_v, (int64_t)layers * INV * A, {layers, INV, A})) return false;
     {
         if (!find_tensor(header, "far_k_log_scale", t, err)) return false;
-        if (t.dtype != "F32" || !all_of(t.shape, {L, G})) {
+        if (t.dtype != "F32" || !all_of(t.shape, {layers, G})) {
             err = "dtype/shape mismatch far_k_log_scale dtype=" + t.dtype;
             return false;
         }
-        if (!read_floats(f, t, base, N_FAR, true, out.far_k_log_scale, err, "far_k_log_scale"))
+        if (!read_floats(f, t, base, (int64_t)layers * G, true, out.far_k_log_scale, err,
+                         "far_k_log_scale"))
             return false;
         for (float x : out.far_k_log_scale)
             if (!std::isfinite(x)) { err = "non-finite weight"; return false; }

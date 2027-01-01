@@ -28,6 +28,7 @@ enum { Q_BF16 = 0, Q_FP8 = 1, Q_INT4 = 2 };
  * earlier BF16-only port wrote. */
 struct TierShape {
     int tier = TIER_BF16;
+    int layers = L;       /* L_fa from the safetensors metadata (full-attention layers) */
     int r_dim = RR;       /* block_rope_dims: 192 for bf16/fp8/int4, 64 for extreme */
     int d_abs = DA;       /* 1856 or 960 */
     int q_rope = Q_BF16;  /* Q_* */
@@ -84,6 +85,7 @@ constexpr int64_t N_EV = (int64_t)L * DA * INV;
 constexpr int64_t N_DV = (int64_t)L * INV * DA;
 
 struct Weights {
+    int layers = L;
     std::vector<float> far_k_log_scale;  // raw f32 [L*G], caller exponentiates/clamps
     std::vector<float> e_k_rope;         // [L, RR, INR]
     std::vector<float> d_k_rope;         // [L, INR, RR]
@@ -100,7 +102,7 @@ bool load_bf16_safetensors(const std::string& path, Weights& out, std::string& e
 // hold the same BF16 matrices, with tier-specific dimensions or folding; the tier only changes the
 // runtime quantisation of the slot row) and the F32 far scales.
 struct RawWeights {
-    int tier = TIER_BF16, r_dim = RR, d_abs = DA, q_rope = Q_BF16, q_abs = Q_BF16;
+    int tier = TIER_BF16, layers = L, r_dim = RR, d_abs = DA, q_rope = Q_BF16, q_abs = Q_BF16;
     std::vector<float> far_k_log_scale;  // [L, G] F32
     std::vector<uint16_t> e_k_rope;      // [L, r_dim, INR] BF16
     std::vector<uint16_t> d_k_rope;      // [L, INR, r_dim] BF16

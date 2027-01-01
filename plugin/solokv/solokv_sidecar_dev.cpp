@@ -9,6 +9,7 @@ int upload_tier(const std::string& path, int tier_hint, DeviceTier& out, std::st
     RawWeights w;
     if (!load_tier_raw(path, tier_hint, w, err)) return RAD_E_INVAL;
     out.sh = tier_shape(w.tier);
+    out.sh.layers = w.layers;
     std::vector<uint8_t> image;
     std::vector<float> far;
     if (!pack_tier_image(w, image, far, err)) return RAD_E_INVAL;
