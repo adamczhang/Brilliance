@@ -2375,10 +2375,15 @@ __global__ void reconstruct_kv_kernel32(const uint8_t* kv, const int32_t* btrow,
         const float x0 = kr[pl * 64 + i], x1 = kr[pl * 64 + 32 + i];
         float y0 = x0, y1 = x1;
         if (theta > 0.f) {
-            const float inv = 1.0f / powf(theta, (float)(2 * i) / 64.0f);
-            const float ang = ((float)pos / (rope_scale != 0.f ? rope_scale : 1.f)) * inv;
+            /* Double-precision phase: float angles lose ~0.03 rad at 500K positions for the
+             * low-frequency pairs, which corrupts long-context recall. */
+            const double inv = pow((double)theta, -2.0 * (double)i / 64.0);
+            const double rs = (rope_scale != 0.f) ? (double)rope_scale : 1.0;
+            /* The row is window-relative, but the rotation uses the absolute history position. */
+            const double apos = (double)(h0 + (long long)pos);
+            const double ang = fmod(apos / rs * inv, 6.283185307179586476925286766559);
             float sn, cs;
-            sincosf(ang, &sn, &cs);
+            sincosf((float)ang, &sn, &cs);
             y0 = x0 * cs - x1 * sn;
             y1 = x0 * sn + x1 * cs;
         }
@@ -3697,7 +3702,10 @@ int launch_prefill_native(const SolokvAttnMultiCall& c, hipStream_t s) {
         if (T < 0) T = 0;
         if (T > max_b) T = max_b;
         const int32_t* btrow = c.block_table + (size_t)seq * c.max_blocks;
-        int first = (T == 0) ? 1 : 0;
+        /* The first launch of this sequence (the first history window, or the final current-chunk
+         * launch when T == 0) must initialize the online-softmax state; every later window folds
+         * into it.  Starting at 0 left the first window reading uninitialised scratch state. */
+        int first = 1;
         for (long long h0 = 0; h0 < T; h0 += HIST) {
             const long long hlen = (T - h0 < HIST) ? (T - h0) : HIST;
             if (!skip_recon) {
