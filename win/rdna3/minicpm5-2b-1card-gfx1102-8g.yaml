@@ -1,0 +1,27 @@
+# Brilliance example profile: MiniCPM5-2B IQ8R on one 8 GB Radeon RX 7650 GRE (gfx1102).
+# A copy of win/profiles/minicpm5-2b-1card with the GPU budget held to 6,656 MiB, the value
+# reported for this card in PR #73. Use it with a gfx1102 source build (README.md, "RDNA 3 on
+# Windows"); the packaged RDNA 4 build has no kernels for this card. Measurements and scope:
+# rx7650gre-validation.md beside this file.
+#
+#   .\win\serve.cmd .\win\rdna3\minicpm5-2b-1card-gfx1102-8g.yaml -Bus 11 -Model D:\models\minicpm5-2b-iq8r.rad
+#
+# -Bus takes the card's decimal PCI bus (Device Manager > Display adapters > Properties >
+# Location); omit it with only one discrete GPU. -Model points at a local copy of the file.
+# Without -Model, -Fetch downloads it from Hugging Face as minicpm5-2b-1card does.
+# The model: StillDeadcode/minicpm5-2b-iq8r, minicpm5-2b-iq8r.rad, 3.04 GiB (3,267,162,112
+# bytes), SHA-256 6048448b1ffbb29df9ed44d5277cc00fc71db686959cc67f678c203e4d1d80ac.
+# Apache 2.0, as OpenBMB's MiniCPM5.
+# brilliance-fetch: StillDeadcode/minicpm5-2b-iq8r 5fdbcc99560829da68659bf4fa6cbf1f356ccfc1 minicpm5-2b-iq8r.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-memory-mib: 6656
+models:
+  minicpm5-2b:
+    model: brl://hf/StillDeadcode/minicpm5-2b-iq8r/minicpm5-2b-iq8r.rad
+    tp: 1
+    max-num-seqs: 8
+    max-model-len: 32768
+    chat-template-kwargs: {"enable_thinking": false}
